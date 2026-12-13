@@ -1925,7 +1925,132 @@ fn should_skip_stale_taken_slot(
 
 #[cfg(test)]
 mod stale_taken_slot_tests {
-    use super::should_skip_stale_taken_slot;
+    use super::{Picked, Picks, should_skip_stale_taken_slot};
+
+    #[test]
+    fn deferred_table_entry_stays_indexed_until_rewritten_or_ended() {
+        let mut picks = Picks::default();
+        let watch = (0x1000, 0x1100);
+        picks.put(7, Picked { copy: None, watch, entry: Some(4) });
+        for _ in 0..2 {
+            assert!(picks.defer_taken(7, false, |_, _| true, |_, _| false, || true));
+            assert!(picks.by_entry.contains(&(4, 7)));
+            assert!(picks.by_watch[&watch].contains(&7));
+        }
+        assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| false, || false));
+        assert!(!picks.defer_taken(7, true, |_, _| unreachable!(), |_, _| unreachable!(), || unreachable!()));
+        assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| true, || unreachable!()));
+        picks.take(7);
+        assert!(picks.by_entry.is_empty() && picks.by_watch.is_empty());
+    }
+
+    // The address registry, pieces reservation and stage log are process-wide.
+    fn isolated(name: &str) -> bool {
+        const CHILD: &str = "LARP_TEST_HEAP_WATCH_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("draw::stale_taken_slot_tests::{name}"), "--include-ignored", "--nocapture"])
+            .env(CHILD, name)
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&output.stdout);
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success() && report.contains("test result: ok. 1 passed;"), "{report}");
+        false
+    }
+
+    #[test]
+    fn release_names_only_overlapping_watches_even_without_a_shadow_row() {
+        if !isolated("release_names_only_overlapping_watches_even_without_a_shadow_row") {
+            return;
+        }
+        let base = 0x7000_0000u64;
+        let size = crate::pieces::LARGE;
+        crate::pieces::open(base as usize, size as usize);
+        assert!(!crate::shadow::keep_mirror(base - 1, 1));
+        assert!(crate::shadow::keep_mirror(base - 1, 2));
+        assert!(crate::shadow::keep_mirror(base + size - 1, 2));
+        assert!(!crate::shadow::keep_mirror(base + size, 1));
+        assert!(!crate::shadow::keep_mirror(u64::MAX, 2));
+        let start = base as usize - 32;
+        assert!(crate::regions::take(start, 16));
+        let mut picks = Picks::default();
+        let taken = |from: u64, to: u64| crate::regions::touches_taken(from as usize, (to - from) as usize);
+        for (slot, watch) in [(7, (base - 20, base - 16)), (8, (base - 16, base))] {
+            picks.put(slot, Picked { copy: None, watch, entry: None });
+        }
+        assert!(picks.defer_taken(7, false, taken, |a, b| crate::shadow::keep_mirror(a, b - a), || unreachable!()));
+        let seq = crate::descriptor::stage::seq();
+        crate::wcheap::released(start, 0);
+        let mut slots = Vec::new();
+        picks.name_changed(&mut slots, crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).unwrap());
+        assert_eq!(slots, [7]);
+        assert!(!picks.defer_taken(7, false, taken, |_, _| unreachable!(), || unreachable!()));
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 and a private buffer registry"]
+    fn reused_watch_refreshes_the_new_mapping_on_later_frames() {
+        if !isolated("reused_watch_refreshes_the_new_mapping_on_later_frames") {
+            return;
+        }
+        assert!(crate::host::host().is_some(), "requires D3D12");
+        const PAGE: usize = 1 << 16;
+        let mut source = vec![0x31u8; 2 * PAGE];
+        let start = source.as_mut_ptr() as usize;
+        let watch = (start as u64, (start + source.len()) as u64);
+        let mut picks = Picks::default();
+        let lookup = || crate::shadow::find(watch.0, watch.1 - watch.0).expect("registered mirror");
+        let publish = |copy| Picked { copy: Some((copy, watch.0, watch.1)), watch, entry: None };
+        let check = |copy: &crate::shadow::Shadow, expected: &[u8]| {
+            assert_eq!(copy.span(), (watch.0, expected.len() as u64));
+            assert!(!copy.carded());
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: this isolated test owns the CPU-visible buffer, queues no
+            // GPU work and reads only the checked span before unmapping it.
+            unsafe {
+                copy.buffer.Map(0, None, Some(&mut mapped)).unwrap();
+                let actual = std::slice::from_raw_parts(mapped.cast::<u8>(), expected.len());
+                let mismatch = actual.iter().zip(expected).position(|(a, b)| a != b);
+                copy.buffer.Unmap(0, None);
+                assert_eq!(mismatch, None, "first differing byte");
+            }
+        };
+        crate::shadow::register(1, watch.0, source.len() as u64);
+        let old = lookup();
+        assert_eq!(old.update(start, source.len()), source.len());
+        check(&old, &source);
+        picks.put(7, publish(old.clone()));
+        crate::shadow::unregister(1, watch.0);
+        assert!(crate::regions::take(start, source.len()));
+        let taken = |from: u64, to: u64| crate::regions::touches_taken(from as usize, (to - from) as usize);
+        let registered = |from, to| crate::shadow::keep_mirror(from, to - from);
+        assert!(picks.defer_taken(7, false, taken, registered, || unreachable!()));
+        assert!(picks.spans.is_empty());
+        assert_eq!(picks.views, 0);
+        let seq = crate::descriptor::stage::seq();
+        crate::wcheap::released(start, 0);
+        let mut slots = Vec::new();
+        picks.name_changed(&mut slots, crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).unwrap());
+        assert_eq!(slots, [7]);
+        crate::shadow::register(2, watch.0, source.len() as u64);
+        assert!(!picks.defer_taken(7, false, taken, registered, || unreachable!()));
+        picks.take(7);
+        picks.put(7, publish(lookup()));
+        assert_eq!(picks.spans.len(), 1);
+        let span = picks.spans.values().next().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&span.shadow, &old));
+        source.fill(0x52);
+        for (page, byte) in [(0, 0x64), (1, 0x89), (0, 0xab)] {
+            source[page * PAGE..(page + 1) * PAGE].fill(byte);
+            assert_eq!(span.shadow.update(start, source.len()), source.len());
+            check(&span.shadow, &source);
+        }
+        check(&old, &vec![0x31; source.len()]);
+        crate::shadow::unregister(2, watch.0);
+    }
 
     #[test]
     fn skips_untouched_slot_overlapping_taken_without_registered_buffer() {
@@ -2003,6 +2128,44 @@ fn forget_heap_at(host_ptr: usize) {
 }
 
 impl Picks {
+    /// Keep a deferred slot indexed for future releases and registration changes,
+    /// but remove its old copy from the spans refreshed by this pass.
+    fn defer_taken(
+        &mut self,
+        slot: u32,
+        written: bool,
+        touches_taken: impl FnOnce(u64, u64) -> bool,
+        keep_mirror: impl FnOnce(u64, u64) -> bool,
+        live_table_placed: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(pick) = self.slots.get(&slot) else { return false };
+        let (from, to) = pick.watch;
+        if !should_skip_stale_taken_slot(written, pick.watch, || touches_taken(from, to), || keep_mirror(from, to)) {
+            return false;
+        }
+        if pick.entry.is_some() && !live_table_placed() {
+            return false;
+        }
+        if pick.copy.is_some() {
+            let deferred = Picked { copy: None, watch: pick.watch, entry: pick.entry };
+            self.take(slot);
+            self.put(slot, deferred);
+        }
+        true
+    }
+
+    fn name_changed(&self, slots: &mut Vec<u32>, changes: Vec<(u64, u64)>) {
+        if changes.is_empty() {
+            return;
+        }
+        let changes = joined(changes);
+        for (watch, at) in &self.by_watch {
+            if meets(&changes, *watch) {
+                slots.extend(at.iter().copied());
+            }
+        }
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -4527,14 +4690,7 @@ impl State {
                     slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
                 }
                 let released = slots.len();
-                if !changes.is_empty() {
-                    let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
-                }
+                picks.name_changed(&mut slots, changes);
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
                 why[2] = (slots.len() - released) as u64;
@@ -4587,6 +4743,21 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
+            let handle = heap.handle(index);
+            if picks.defer_taken(
+                index,
+                written_slots.binary_search(&index).is_ok(),
+                |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize),
+                |from, to| crate::shadow::keep_mirror(from, to - from),
+                || {
+                    matches!(
+                        handle.and_then(crate::descriptor::view),
+                        Some(crate::descriptor::View::Placed(_, resource, _)) if resource[0] == 1
+                    )
+                },
+            ) {
+                continue;
+            }
             let before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -4594,26 +4765,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
-            let handle = heap.handle(index);
-            let was_written = written_slots.binary_search(&index).is_ok();
-            let skip_stale_taken = before.as_ref().is_some_and(|prev| {
-                should_skip_stale_taken_slot(
-                    was_written,
-                    prev.watch,
-                    || {
-                        crate::regions::touches_taken(
-                            prev.watch.0 as usize,
-                            prev.watch.1.saturating_sub(prev.watch.0) as usize,
-                        )
-                    },
-                    || crate::shadow::has_registered(prev.watch.0, prev.watch.1.saturating_sub(prev.watch.0)),
-                )
-            });
-            let view = if skip_stale_taken {
-                None
-            } else {
-                handle.and_then(|handle| host.mirror(index, handle, true))
-            };
+            let view = handle.and_then(|handle| host.mirror(index, handle, true));
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
