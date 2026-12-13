@@ -574,6 +574,7 @@ const ADVANCE_XMA_READ: u32 = 18;
 
 const BLOCK_BYTES: usize = 256;
 const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
+const XMA_LEAD_MS: usize = 60;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
 
@@ -651,6 +652,7 @@ struct Voice {
     /// Persistent scratch buffers reused across decoded frames and flushes.
     scratch: Vec<i16>,
     frame_buf: Vec<u8>,
+    packet_cursor: xma::PacketCursor,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -860,6 +862,7 @@ impl Xma {
             pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
             scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
             frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
+            packet_cursor: xma::PacketCursor::default(),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -965,7 +968,8 @@ impl Xma {
                     return false;
                 };
                 active += u32::from(first);
-                let more = step(context, voice, &slot.ring);
+                let more = step(context, voice, &slot.ring)
+                    || predecode(context, voice, &slot.ring);
                 let next_state = if voice.ended && voice.pcm.is_empty() {
                     SLOT_DRAINED
                 } else {
@@ -981,6 +985,22 @@ impl Xma {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
     }
+}
+
+/// Keep up to 60 ms of additional PCM ready when the title's ring is full.
+fn predecode(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
+    let mut decoding = DecoderContext::new(context, ring);
+    let target = decoding.rate() as usize * XMA_LEAD_MS / 1000 * decoding.channels();
+    let buffered = voice.pcm.len();
+    if decoding.field(0, 22, 5) == 0
+        || decoding.field(1, 31, 1) != 0
+        || decoding.field(0, 20, 2) == 0
+        || buffered >= target
+    {
+        return false;
+    }
+    decode(&mut decoding, voice);
+    voice.pcm.len() > buffered
 }
 
 /// Decode and publish at most one output block. The mixer can advance its
@@ -1056,6 +1076,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             return false;
         }
         voice.ended = false;
+        voice.packet_cursor = xma::PacketCursor::default();
         if context.field(2, 26, 5) == INPUT_INVALID {
             context.set_field(2, 26, 6, 0);
         }
@@ -1081,6 +1102,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             context.set_field(2, 31, 1, 1);
             return !voice.pcm.is_empty();
         }
+        voice.packet_cursor = xma::PacketCursor::default();
         current = 1 - current;
         context.set_field(4, 31, 1, current);
         context.set_field(2, 0, 26, 0);
@@ -1095,9 +1117,12 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     };
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
+        voice.packet_cursor = xma::PacketCursor::default();
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
+    let Some(frame) = xma::read_frame_into_with_cursor(
+        data, at, &mut voice.frame_buf, &mut voice.packet_cursor,
+    ) else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -1125,6 +1150,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             || (frame.start < loop_end && frame.next.is_none_or(|n| loop_end < n)));
     let looping = loops > 0 && ends_loop;
     if looping {
+        voice.packet_cursor = xma::PacketCursor::default();
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
         voice.scratch.truncate(keep);
         next = context.field(3, 0, 26) as usize;
@@ -1229,36 +1255,17 @@ fn voice_log(xma: &Xma) {
     }
 }
 
-/// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from. The thread runs at
-/// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
-/// helper and submission threads run above normal too
-/// (`LARP_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
-/// threads starved the decoder: a voice's output ring ran dry under a
-/// submission's load and the audio lagged and stuttered (#1970). At the
-/// helpers' level it takes its turn again; a user of many cores who
-/// rather keeps the decoder out of the way of everything sets 0. If the
-/// thread does not start, the log says so and there is nothing to wake.
+/// Wakes the decoder when a voice starts or its ring has space again.
 fn wake_decoder() {
     static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
     static PARKED: AtomicBool = AtomicBool::new(false);
     static DIRTY: AtomicBool = AtomicBool::new(false);
     let Some(thread) = DECODER.get_or_init(|| {
-        let priority = std::env::var("LARP_XMA_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
-        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
-                crate::modules::placement::slow_thread();
                 #[cfg(windows)]
-                if priority != 0 {
-                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                    // SAFETY: this thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                }
+                super::audio_thread::configure_xma();
                 let mut busy = Vec::new();
                 loop {
                     DIRTY.store(false, Ordering::SeqCst);
@@ -1891,6 +1898,7 @@ mod tests {
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            packet_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: true,
             trace: Trace {
@@ -2243,6 +2251,7 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            packet_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2402,6 +2411,7 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            packet_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2567,6 +2577,7 @@ mod tests {
             pcm,
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            packet_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: true,
             trace: Trace {

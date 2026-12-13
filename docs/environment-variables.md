@@ -103,6 +103,10 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_DSP_REVERB` | `0`, `1` | `1` | Set `0` to bypass the CPU convolution reverb. Convolution streams pass their dry input through with the DSP command's gain ramp; useful for comparing audio stutter, but changes the sound. |
+| `LARP_AUDIO_ASYNC` | `0`, `1` | `1` | Runs Opus, PCM conversion and convolution reverb on audio worker threads. Set `0` to process commands on the calling thread. |
+| `LARP_AUDIO_PRIORITY` | `0`, `1` | `1` | Requests Windows MMCSS Pro Audio and time-critical scheduling for the XMA decoder. Set `0` to use `LARP_XMA_PRIORITY` instead. |
+| `LARP_XMA_PRIORITY` | `-2` to `2` | `1` | Sets the Windows XMA decoder thread priority when `LARP_AUDIO_PRIORITY=0`. |
+| `LARP_DENORMALS` | `keep` | flush | Set `keep` to retain Windows' floating-point handling for subnormal values on audio worker threads. |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |

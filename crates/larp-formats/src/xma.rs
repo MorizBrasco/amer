@@ -73,6 +73,12 @@ pub struct FrameMeta {
     pub next: Option<usize>,
 }
 
+/// Remembers the index of the expected next frame within the same packet.
+#[derive(Default)]
+pub struct PacketCursor {
+    next: Option<(usize, u32)>,
+}
+
 /// One frame's bits gathered out of its packets.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -152,6 +158,18 @@ impl Cursor<'_> {
 /// Reads the frame starting at bit `start` into `out` (cleared and reused),
 /// returning its length and next-frame offset.
 pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+    read_frame_into_with_cursor(data, start, out, &mut PacketCursor::default())
+}
+
+/// Reads a frame with the previous frame's position as a hint. Reset the cursor
+/// when switching buffers, even when the title reuses the same allocation.
+pub fn read_frame_into_with_cursor(
+    data: &[u8],
+    start: usize,
+    out: &mut Vec<u8>,
+    packet_cursor: &mut PacketCursor,
+) -> Option<FrameMeta> {
+    let known = packet_cursor.next.take().filter(|&(position, _)| position == start);
     out.clear();
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
@@ -197,7 +215,13 @@ pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<F
         out.push((cursor.bits(tail)? << (8 - tail)) as u8);
     }
     let end = cursor.pos;
-    let next = next_frame(data, start, end);
+    let next = frame_index(data, start, known.map(|(_, index)| index)).and_then(|(index, aligned)| {
+        let next = following_frame(data, start, end, index)?;
+        if aligned && next / PACKET_BITS == start / PACKET_BITS {
+            packet_cursor.next = Some((next, index + 1));
+        }
+        Some(next)
+    });
     Some(FrameMeta { bits, start, next })
 }
 
@@ -214,10 +238,10 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     })
 }
 
-/// Where the frame after the one at `start`..`end` begins: right after it,
-/// unless it was the last frame to begin in its packet and the rest of that
-/// packet is padding.
-fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
+fn frame_index(data: &[u8], start: usize, known: Option<u32>) -> Option<(u32, bool)> {
+    if let Some(index) = known {
+        return Some((index, true));
+    }
     let index = start / PACKET_BITS;
     let header = packet(data, index)?;
     let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
@@ -243,6 +267,14 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
         at += bits;
         number += 1;
     }
+    Some((number, at == start))
+}
+
+/// The next frame normally follows this one. At a packet boundary or padding,
+/// find the next packet in this stream that has a frame start.
+fn following_frame(data: &[u8], start: usize, end: usize, number: u32) -> Option<usize> {
+    let index = start / PACKET_BITS;
+    let header = packet(data, index)?;
     let last = number + 1 >= header.frames;
     let mut end = end;
     let end_packet = end / PACKET_BITS;
@@ -2436,11 +2468,15 @@ mod tests {
         assert_eq!((m0.bits, m0.start, m0.next), (f0.bits, f0.start, f0.next));
         assert_eq!(scratch, f0.data);
         let cap = scratch.capacity();
-        let m1 = read_frame_into(&data, m0.next.unwrap(), &mut scratch).unwrap();
+        let mut cursor = PacketCursor::default();
+        read_frame_into_with_cursor(&data, 32, &mut scratch, &mut cursor).unwrap();
+        assert_eq!(cursor.next, Some((72, 1)));
+        let m1 = read_frame_into_with_cursor(&data, m0.next.unwrap(), &mut scratch, &mut cursor).unwrap();
         let f1 = read_frame(&data, f0.next.unwrap()).unwrap();
         assert_eq!((m1.bits, m1.start, m1.next), (f1.bits, f1.start, f1.next));
         assert_eq!(scratch, f1.data);
         assert_eq!(scratch.capacity(), cap);
+        assert_eq!(cursor.next, None, "the next frame is in a different packet");
     }
 
     #[test]
@@ -2561,7 +2597,7 @@ mod tests {
         put_bits(&mut data, HEADER_BITS, LENGTH_BITS, 0x7fff);
         put_bits(&mut data, HEADER_BITS + 64, LENGTH_BITS, 40);
 
-        assert_eq!(next_frame(&data, HEADER_BITS + 64, HEADER_BITS + 104), None);
+        assert_eq!(frame_index(&data, HEADER_BITS + 64, None), None);
         assert_eq!(read_frame(&data, HEADER_BITS + 64).unwrap().next, None);
     }
 }

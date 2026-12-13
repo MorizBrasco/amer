@@ -275,7 +275,7 @@ pub fn start() {
 
 /// The host's background/efficiency cores (`allowed & !bound`): E-cores on
 /// hybrid CPUs (e.g. `12-15` on `i7-13620H`), where background streaming,
-/// decompression, audio decode, and compaction workers run without preempting
+/// decompression and compaction workers run without preempting
 /// P-core title & recording threads.
 fn slow_to() -> Option<usize> {
     static SLOW: OnceLock<Option<usize>> = OnceLock::new();
@@ -293,7 +293,7 @@ fn slow_to() -> Option<usize> {
         }
         tracing::info!(
             slow = listed(slow as u64),
-            "thread placement: background workers (dstorage, XMA, texture/mip/reaper/pipeline helpers) \
+            "thread placement: background workers (dstorage, texture/mip/reaper/pipeline helpers) \
              are steered to efficiency cores so P-core recording threads run uncontended"
         );
         Some(slow)
