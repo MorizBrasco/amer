@@ -1113,6 +1113,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 && let Some((_, Some(twin))) = crate::resource::host_side(b.first)
             {
                 list.holds_twin(&twin);
+                list.twin_written(&twin);
                 twin.note_uav();
                 if twin.enhanced {
                     // Enhanced-barrier twin: emit scoped Enhanced Texture barriers

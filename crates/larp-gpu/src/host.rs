@@ -4332,6 +4332,14 @@ const DIRTY_CARD_CONSTANTS: u16 = 1 << 5;
 const DIRTY_NOTES: u16 = 1 << 6;
 const DIRTY_SCRATCH: u16 = 1 << 7;
 
+/// [`HostList::twin_marks`]: the list took the depth texture into unordered access.
+const TWIN_OPENED: u8 = 1;
+/// [`HostList::twin_marks`]: a command or barrier of the list may write the twin.
+const TWIN_WRITTEN: u8 = 2;
+/// `LARP_DEPTH_TWIN_DIRTY`: depth plane passes left out, and drawn, while it is on.
+static PLANE_PASSES_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLANE_PASSES_DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -4399,6 +4407,11 @@ pub(crate) struct HostList {
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
+    /// `LARP_DEPTH_TWIN_DIRTY` (`crate::perfwave`): by twin, [`TWIN_OPENED`]
+    /// once the list took its depth texture into unordered access
+    /// ([`HostList::twin_in`]) and [`TWIN_WRITTEN`] once a command of the
+    /// list could write it ([`HostList::twin_written`]). Emptied with `twins`.
+    twin_marks: Mutex<FastMap<usize, u8>>,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -9127,6 +9140,7 @@ impl Host {
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
+                twin_marks: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -13715,6 +13729,7 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         if dirty & DIRTY_TWINS != 0 {
             self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.twin_marks.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.pass_state.store(false, Ordering::Relaxed);
         if dirty & DIRTY_PIPELINES != 0 {
@@ -13973,6 +13988,49 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
     }
 
+    /// `LARP_DEPTH_TWIN_DIRTY`: a command of the list binds `twin` for
+    /// unordered access, or a barrier of the title's orders writes to it:
+    /// from here the list may have written it.
+    pub(crate) fn twin_written(&self, twin: &std::sync::Arc<crate::resource::Twin>) {
+        if twin.plane.is_some() && crate::perfwave::depth_twin_dirty() {
+            self.twin_mark(twin, TWIN_WRITTEN);
+        }
+    }
+
+    fn twin_mark(&self, twin: &std::sync::Arc<crate::resource::Twin>, mark: u8) {
+        self.mark_dirty(DIRTY_TWINS);
+        let mut marks = self.twin_marks.lock().unwrap_or_else(|e| e.into_inner());
+        *marks.entry(std::sync::Arc::as_ptr(twin) as usize).or_insert(0) |= mark;
+    }
+
+    /// `LARP_DEPTH_TWIN_DIRTY`: whether the pass that draws `twin`'s depth
+    /// plane twin into the plane can be left out at a barrier out of
+    /// unordered access. Only when this list took the texture into unordered
+    /// access itself and nothing of the list could have written the twin, at
+    /// any point of the list: the twin then holds what it held when the plane
+    /// was last drawn from it (nothing but that pass writes the plane in the
+    /// title, `record_twin_copy`), so drawing it again changes nothing.
+    /// Conservative: a window opened in another list, or any binding of the
+    /// twin for unordered access in this one, draws as before.
+    fn plane_unchanged(&self, twin: &std::sync::Arc<crate::resource::Twin>) -> bool {
+        if twin.plane.is_none() || !crate::perfwave::depth_twin_dirty() {
+            return false;
+        }
+        let marks = self.twin_marks.lock().unwrap_or_else(|e| e.into_inner());
+        let unchanged = marks.get(&(std::sync::Arc::as_ptr(twin) as usize)).is_some_and(|&m| m == TWIN_OPENED);
+        drop(marks);
+        let n = if unchanged { &PLANE_PASSES_SKIPPED } else { &PLANE_PASSES_DRAWN };
+        let count = n.fetch_add(1, Ordering::Relaxed) + 1;
+        if unchanged && (count == 1 || count % 100_000 == 0) {
+            tracing::info!(
+                skipped = count,
+                drawn = PLANE_PASSES_DRAWN.load(Ordering::Relaxed),
+                "depth twin dirty flag (LARP_DEPTH_TWIN_DIRTY): depth plane passes left out for twins no shader of the list wrote"
+            );
+        }
+        unchanged
+    }
+
     /// Records the copy of the subresources `sub` of depth texture `depth`
     /// into its colour twin (`colour`) or of the twin's into the depth
     /// texture, the depth texture in the common layout
@@ -14040,6 +14098,9 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        if twin.plane.is_some() && crate::perfwave::depth_twin_dirty() {
+            self.twin_mark(twin, TWIN_OPENED);
+        }
         if self.twin_copy(depth, twin, sub, true) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
@@ -14068,6 +14129,9 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
+        if self.plane_unchanged(twin) {
+            return;
+        }
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             if twin.enhanced {
@@ -14135,6 +14199,9 @@ impl HostList {
         let mut back_barriers = Vec::with_capacity(count);
         for (_, _, twin, _) in twins.iter().filter(|t| t.0) {
             self.holds_twin(twin);
+            if twin.plane.is_some() && crate::perfwave::depth_twin_dirty() {
+                self.twin_mark(twin, TWIN_OPENED);
+            }
             let [to, back] = crate::barriers::around(
                 &twin.colour.texture,
                 crate::barriers::WHOLE,
@@ -14205,9 +14272,15 @@ impl HostList {
         let mut to_barriers = Vec::with_capacity(count);
         let mut back_barriers = Vec::with_capacity(count);
         let mut has_plane = false;
-        for (_, _, twin, _) in twins.iter().filter(|t| !t.0) {
+        // (`LARP_DEPTH_TWIN_DIRTY`: the twins whose plane needs no pass, by index into `twins`)
+        let mut unchanged: Vec<usize> = Vec::new();
+        for (i, (_, _, twin, _)) in twins.iter().enumerate().filter(|(_, t)| !t.0) {
             if twin.plane.is_some() {
-                has_plane = true;
+                if self.plane_unchanged(twin) {
+                    unchanged.push(i);
+                } else {
+                    has_plane = true;
+                }
             }
             let [to, back] = crate::barriers::around(
                 &twin.colour.texture,
@@ -14230,7 +14303,7 @@ impl HostList {
             crate::query::outside(self, || {
                 let mut plane_before = Vec::with_capacity(count * 2);
                 let mut plane_after = Vec::with_capacity(count * 2);
-                for (_, at, twin, _) in twins.iter().filter(|t| !t.0) {
+                for (_, (_, at, twin, _)) in twins.iter().enumerate().filter(|(i, t)| !t.0 && !unchanged.contains(i)) {
                     let Some(plane) = &twin.plane else { continue };
                     let [write, back] = crate::barriers::depth_written(&copies[*at]);
                     let [plane_to, plane_back] = crate::barriers::around(
@@ -14245,7 +14318,7 @@ impl HostList {
                     plane_after.push(back);
                 }
                 crate::barriers::record_textures(&self.list, &plane_before);
-                for (_, at, twin, sub) in twins.iter().filter(|t| !t.0) {
+                for (_, (_, at, twin, sub)) in twins.iter().enumerate().filter(|(i, t)| !t.0 && !unchanged.contains(i)) {
                     let Some(plane) = &twin.plane else { continue };
                     record_plane_pass(&self.list, &copies[*at].texture, &plane.texture, *sub);
                 }
@@ -21656,6 +21729,7 @@ pub(crate) mod pix_test_support {
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
+            twin_marks: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),

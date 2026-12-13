@@ -8649,7 +8649,10 @@ fn readable(
                     // twin's, which holds what the texture does from the
                     // title's barrier into that layout on
                     // (`HostList::twin_in`).
-                    Some(twin) => list.holds_twin(twin),
+                    Some(twin) => {
+                        list.holds_twin(twin);
+                        list.twin_written(twin);
+                    }
                     None => {
                         CAST_USE_DIRTY.set(true);
                         CAST_USE.with_borrow_mut(|c| c.wrote(*resource));

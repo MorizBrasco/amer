@@ -17,6 +17,7 @@
 
 mod submitzones;
 mod submitahead;
+mod perfwave;
 mod drivercache;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]

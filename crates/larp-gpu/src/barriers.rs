@@ -1768,6 +1768,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         for twin in &read.twin_holds {
             list.holds_twin(twin);
+            list.twin_written(twin);
         }
         read.textures.append(&mut read.twin_barriers);
         if !read.twins.is_empty() {

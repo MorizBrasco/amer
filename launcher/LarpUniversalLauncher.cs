@@ -468,6 +468,7 @@ namespace AmerLauncher
         public bool Optimize6GbVram = false;
         public bool Force60Hz = false;
         public bool NoTearing = false;
+        public bool Perf525 = false;
         public bool HdrOutput = false;
         public bool StrictTiledAlias = false;
         public bool DualSense = false;
@@ -535,6 +536,7 @@ namespace AmerLauncher
                         case "optimize_6gb_vram": c.Optimize6GbVram = b; break;
                         case "force_60hz": c.Force60Hz = b; break;
                         case "no_tearing": c.NoTearing = b; break;
+                        case "perf_525": c.Perf525 = b; break;
                         case "hdr_output": c.HdrOutput = b; break;
                         case "strict_tiled_alias": c.StrictTiledAlias = b; break;
                         case "dualsense": c.DualSense = b; break;
@@ -571,6 +573,7 @@ namespace AmerLauncher
             sb.AppendLine("optimize_6gb_vram = " + (Optimize6GbVram ? "1" : "0"));
             sb.AppendLine("force_60hz = " + (Force60Hz ? "1" : "0"));
             sb.AppendLine("no_tearing = " + (NoTearing ? "1" : "0"));
+            sb.AppendLine("perf_525 = " + (Perf525 ? "1" : "0"));
             sb.AppendLine("hdr_output = " + (HdrOutput ? "1" : "0"));
             sb.AppendLine("strict_tiled_alias = " + (StrictTiledAlias ? "1" : "0"));
             sb.AppendLine("dualsense = " + (DualSense ? "1" : "0"));
@@ -1378,7 +1381,7 @@ namespace AmerLauncher
         private readonly Dictionary<string, AccentButton> _advCatButtons = new Dictionary<string, AccentButton>();
         private SegmentedControl _segConsole, _segDisplayMode, _segForceAf, _segAfterLaunch;
         private ModernDropdown _ddStreamBudget;
-        private ToggleSwitch _tgOpt6Gb, _tgSkipIntro, _tgHdr, _tgForce60, _tgNoTearing, _tgTrainer, _tgStrictAlias;
+        private ToggleSwitch _tgOpt6Gb, _tgSkipIntro, _tgHdr, _tgForce60, _tgNoTearing, _tgTrainer, _tgStrictAlias, _tgPerf525;
         private Label _lblGameDirVal, _lblNvHeapVal, _lblPagefileVal, _lblAdvUpdateVal;
         private AccentButton _btnNvHeap, _btnPagefile, _btnAdvCheckUpdate;
 
@@ -1829,6 +1832,7 @@ namespace AmerLauncher
             _tgHdr = new ToggleSwitch(_dpi);
             _tgForce60 = new ToggleSwitch(_dpi);
             _tgNoTearing = new ToggleSwitch(_dpi);
+            _tgPerf525 = new ToggleSwitch(_dpi);
             _tgTrainer = new ToggleSwitch(_dpi);
             _tgStrictAlias = new ToggleSwitch(_dpi);
 
@@ -1849,6 +1853,7 @@ namespace AmerLauncher
             AddRow(flp, "HDR Output", "Enable HDR10 on HDR displays.", _tgHdr);
             AddRow(flp, "Temporary 60 Hz", "Switch high-Hz display to 60 Hz while playing, auto-restore on exit.", _tgForce60);
             AddRow(flp, "No Tearing (VSync)", "Disable DXGI tearing (LARP_NO_TEARING=1); eliminates mid-screen tear on 60 Hz.", _tgNoTearing);
+            AddRow(flp, "Perf 5.2.5 (A/B test)", "LARP_PERF_525=1: depth twin dirty flag, RT update index reuse (#6364), submit ahead, thin early priority. 0% preload.", _tgPerf525);
             AddRow(flp, "Skip Intro Video", "Boot straight to the title screen.", _tgSkipIntro);
             AddRow(flp, "On Launch", "What AMER does after launching the game.", _segAfterLaunch);
             AddRow(flp, "In-Game Trainer", "Enable trainer menu in F10 overlay.", _tgTrainer);
@@ -1874,6 +1879,7 @@ namespace AmerLauncher
                 _cfg.HdrOutput = _tgHdr.Checked;
                 _cfg.Force60Hz = _tgForce60.Checked;
                 _cfg.NoTearing = _tgNoTearing.Checked;
+                _cfg.Perf525 = _tgPerf525.Checked;
                 _cfg.Trainer = _tgTrainer.Checked;
                 _cfg.StrictTiledAlias = _tgStrictAlias.Checked;
                 _cfg.Reflex = _segReflex.SelectedValue;
@@ -1909,6 +1915,7 @@ namespace AmerLauncher
             _tgHdr.CheckedChanged += sync;
             _tgForce60.CheckedChanged += sync;
             _tgNoTearing.CheckedChanged += sync;
+            _tgPerf525.CheckedChanged += sync;
             _tgTrainer.CheckedChanged += sync;
             _tgStrictAlias.CheckedChanged += sync;
 
@@ -2235,6 +2242,7 @@ namespace AmerLauncher
                 _tgHdr.Checked = _cfg.HdrOutput;
                 _tgForce60.Checked = _cfg.Force60Hz;
                 _tgNoTearing.Checked = _cfg.NoTearing;
+                _tgPerf525.Checked = _cfg.Perf525;
                 _tgTrainer.Checked = _cfg.Trainer;
                 _tgStrictAlias.Checked = _cfg.StrictTiledAlias;
 
@@ -2590,6 +2598,14 @@ namespace AmerLauncher
             if (_cfg.StrictTiledAlias) env["LARP_TILED_STRICT_ALIAS"] = "1";
             if (_cfg.HdrOutput) env["LARP_HDR"] = "1";
             if (_cfg.NoTearing) env["LARP_NO_TEARING"] = "1";
+            if (_cfg.Perf525)
+            {
+                // v5.2.5 A/B set (runtime only, no preload). larp.exe expands LARP_PERF_525 itself;
+                // the two older switches are also set by name for builds that predate it.
+                env["LARP_PERF_525"] = "1";
+                env["LARP_SUBMIT_AHEAD"] = "1";
+                env["LARP_THIN_EARLY_PRIORITY"] = "1";
+            }
             if (_cfg.Trainer) env["LARP_TRAINER"] = "1";
 
             int af;
@@ -2694,12 +2710,19 @@ namespace AmerLauncher
             }
         }
 
+        // v5.2.5 A/B switches kept from the launcher's own environment when set there
+        // (e.g. `set LARP_DEPTH_TWIN_DIRTY=0` before starting AmerLauncher.exe to drop one item).
+        private static readonly HashSet<string> PassThroughEnv = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "LARP_PERF_525", "LARP_DEPTH_TWIN_DIRTY", "LARP_RT_REUSE_INDICES", "LARP_SUBMIT_AHEAD", "LARP_THIN_EARLY_PRIORITY"
+        };
+
         private static void ScrubAndSetEnv(ProcessStartInfo psi, Dictionary<string, string> env)
         {
             List<string> rm = new List<string>();
             foreach (string k in psi.EnvironmentVariables.Keys)
                 if (k.StartsWith("LARP_", StringComparison.OrdinalIgnoreCase) || k.Equals("MIMALLOC_PURGE_DELAY", StringComparison.OrdinalIgnoreCase)) rm.Add(k);
-            foreach (string k in rm) psi.EnvironmentVariables.Remove(k);
+            foreach (string k in rm) if (!PassThroughEnv.Contains(k)) psi.EnvironmentVariables.Remove(k);
             foreach (var kv in env) psi.EnvironmentVariables[kv.Key] = kv.Value;
         }
 

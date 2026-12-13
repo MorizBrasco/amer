@@ -20,6 +20,8 @@ use std::time::Instant;
 const MOST_QUEUED: usize = 64;
 
 /// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
+/// (The switch itself is read by `crate::perfwave::submit_ahead` now.)
+#[cfg_attr(not(test), allow(dead_code))]
 fn opted_value(v: &str) -> bool {
     let v = v.trim();
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
@@ -29,7 +31,8 @@ fn opted_value(v: &str) -> bool {
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        // (`LARP_PERF_525=1` turns it on too, unless `LARP_SUBMIT_AHEAD` says otherwise.)
+        if !crate::perfwave::submit_ahead() {
             return false;
         }
         if !crate::host::late() {

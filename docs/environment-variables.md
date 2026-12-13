@@ -181,3 +181,15 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_FSR_PRE_EXPOSURE` | positive finite float (e.g. `0.25`) | title default | Experimental AMD FSR-only override for `DispatchUpscale::pre_exposure`. Invalid, zero, negative, NaN and infinite values are ignored. Ignored by DLSS and DittoSR. |
 | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Caches up to 16,384 canonicalized `(address, desc)` lookups per thread in `resource::texture_at`. Repeated hits avoid the `PLACED_TEXTURES` mutex at a cost of up to ~1 MiB per recording thread. Tested on RTX 5090 under Linux (Proton / vkd3d-proton) and native Windows D3D12. The Windows run showed no consistent 1% low improvement in a GPU-bound scene. [Windows measurements](https://github.com/gamingwithhomie/larp/pull/1279#issuecomment-7464163000) |
 | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
+
+## v5.2.5 performance A/B switches (runtime only, no preload)
+
+`LARP_PERF_525=1` turns every item below on (launcher: **Settings → Perf 5.2.5 (A/B test)**). An item's own variable, set to `0` or `1`, wins over it. None of them is part of the warm manifest's identity, so switching them never costs a shader preload.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LARP_PERF_525` | off | Master switch for the items below. |
+| `LARP_DEPTH_TWIN_DIRTY` | off | A depth plane is not drawn again from its twin at the title's barrier out of unordered access when this command list took the texture into unordered access itself and nothing in the list bound the twin for unordered access. Log: `depth twin dirty flag (LARP_DEPTH_TWIN_DIRTY): depth plane passes left out ...` |
+| `LARP_RT_REUSE_INDICES` | off | Upstream larp #6364: an update of a bottom-level structure with packed indices (format 53) reuses the indices its build decoded, and an update of an already compacted structure writes no compacted size. Log: `ray tracing (LARP_RT_REUSE_INDICES, #6364): updates took their build's decoded indices`. |
+| `LARP_SUBMIT_AHEAD` | off | Upstream #5706 (existing). Also on with `LARP_PERF_525=1`. |
+| `LARP_THIN_EARLY_PRIORITY` | off | Set by the launcher with the A/B toggle for builds that have it (VODKA port); ignored by builds without it. |

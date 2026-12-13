@@ -1,0 +1,66 @@
+# Test builds for review branches: larp.exe + AmerLauncher.exe as a workflow artifact.
+# Nothing is released or published; download the artifact from the run's page.
+name: AMER test build
+
+on:
+  push:
+    branches: ["claude/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      RUSTFLAGS: "-C target-cpu=x86-64-v3"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Rust toolchain (rust-toolchain.toml)
+        shell: pwsh
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: amer-win-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: amer-win-
+
+      - name: Build larp.exe (release)
+        shell: pwsh
+        run: cargo build --release --bin larp
+
+      - name: Build AmerLauncher.exe
+        shell: pwsh
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\launcher\build-gui.ps1 -OutputPath "$PWD\out\AmerLauncher.exe"
+
+      - name: Collect
+        shell: pwsh
+        run: |
+          Copy-Item target\release\larp.exe out\larp.exe
+          if (Test-Path target\release\larp.pdb) { Copy-Item target\release\larp.pdb out\larp.pdb }
+          Get-FileHash out\*.exe -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path -Leaf $_.Path)" } | Set-Content out\SHA256SUMS.txt
+          "commit: $env:GITHUB_SHA" | Add-Content out\SHA256SUMS.txt
+          Get-Content out\SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amer-test-${{ github.sha }}
+          path: out/
+          retention-days: 14

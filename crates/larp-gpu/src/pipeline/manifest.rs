@@ -50,7 +50,7 @@ const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 71] = [
+const RUNTIME_ONLY: [&str; 75] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -126,6 +126,11 @@ const RUNTIME_ONLY: [&str; 71] = [
     "LARP_HEAP_GROW_ONE",
     "LARP_TEXTURE_ALLOC_INFO_CACHE",
     "LARP_TEXHEAP_FAST_SEARCH",
+    // v5.2.5 performance A/B switches (`crate::perfwave`): runtime only.
+    "LARP_PERF_525",
+    "LARP_DEPTH_TWIN_DIRTY",
+    "LARP_RT_REUSE_INDICES",
+    "LARP_THIN_EARLY_PRIORITY",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -762,6 +767,16 @@ mod tests {
         // Whole names only: a longer name that starts with one still counts.
         assert!(affects_blobs(OsStr::new("LARP_INPUT_SCRIPT_2")));
         assert!(affects_blobs(OsStr::new("LARP_CAPTURE_WORLD")));
+        // The v5.2.5 A/B switches never cost a preload.
+        for knob in [
+            "LARP_PERF_525",
+            "LARP_DEPTH_TWIN_DIRTY",
+            "LARP_RT_REUSE_INDICES",
+            "LARP_SUBMIT_AHEAD",
+            "LARP_THIN_EARLY_PRIORITY",
+        ] {
+            assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
     }
 
     /// A run with its data, captures and input script somewhere else (as a
