@@ -188,7 +188,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 
 | Variable | Default | Effect |
 |---|---|---|
-| `LARP_PERF_525` | off | Master switch for the items below. |
+| `LARP_PERF_525` | off | Master switch for the items below. When unset, an empty file `perf525.on` beside `larp.exe` turns it on (for a launcher that clears `LARP_*`). |
 | `LARP_DEPTH_TWIN_DIRTY` | off | A depth plane is not drawn again from its twin at the title's barrier out of unordered access when this command list took the texture into unordered access itself and nothing in the list bound the twin for unordered access. Log: `depth twin dirty flag (LARP_DEPTH_TWIN_DIRTY): depth plane passes left out ...` |
 | `LARP_RT_REUSE_INDICES` | off | Upstream larp #6364: an update of a bottom-level structure with packed indices (format 53) reuses the indices its build decoded, and an update of an already compacted structure writes no compacted size. Log: `ray tracing (LARP_RT_REUSE_INDICES, #6364): updates took their build's decoded indices`. |
 | `LARP_SUBMIT_AHEAD` | off | Upstream #5706 (existing). Also on with `LARP_PERF_525=1`. |

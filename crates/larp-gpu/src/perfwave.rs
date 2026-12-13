@@ -1,7 +1,8 @@
 //! AMER v5.2.5 performance candidates, each behind its own switch so a build
 //! can be A/B tested in two runs (all off against all on).
 //!
-//! `LARP_PERF_525=1` turns every item on. An item's own variable, when set
+//! `LARP_PERF_525=1`, or a file `perf525.on` beside `larp.exe` when the
+//! variable is unset, turns every item on. An item's own variable, when set
 //! (to an on or off word, `larp_core::switch`), wins over the master switch:
 //!
 //! - `LARP_DEPTH_TWIN_DIRTY`: a depth plane's twin is not drawn into the plane
@@ -23,11 +24,33 @@ use std::sync::OnceLock;
 /// The master switch.
 pub(crate) const MASTER: &str = "LARP_PERF_525";
 
+/// The file beside `larp.exe` that turns the master on as `LARP_PERF_525=1`
+/// does, for a launcher that clears `LARP_*` variables: A/B by renaming it.
+pub(crate) const MASTER_FILE: &str = "perf525.on";
+
+/// Whether the master is on: `LARP_PERF_525` when set, else [`MASTER_FILE`].
+fn master() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os(MASTER) {
+        Some(v) if !v.to_string_lossy().trim().is_empty() => larp_core::switch::on(MASTER),
+        _ => {
+            let file = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join(MASTER_FILE)))
+                .is_some_and(|f| f.is_file());
+            if file {
+                tracing::info!("perf 5.2.5: on by the file {MASTER_FILE} beside larp.exe");
+            }
+            file
+        }
+    })
+}
+
 /// Whether item `name` is on: its own variable when set, else the master.
 fn item(name: &str) -> bool {
     match std::env::var_os(name) {
         Some(v) if !v.to_string_lossy().trim().is_empty() => larp_core::switch::on(name),
-        _ => larp_core::switch::on(MASTER),
+        _ => master(),
     }
 }
 
