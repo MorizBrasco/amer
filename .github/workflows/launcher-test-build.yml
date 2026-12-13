@@ -1,0 +1,19 @@
+name: launcher-test-build
+on:
+  workflow_dispatch:
+  push:
+    branches: ['claude/**']
+    paths: ['launcher/**', '.github/workflows/launcher-test-build.yml']
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build AmerLauncher.exe (csc, .NET Framework)
+        shell: pwsh
+        run: ./launcher/build-gui.ps1 -OutputPath "$PWD/out/AmerLauncher.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AmerLauncher-test
+          path: out/AmerLauncher.exe
+          retention-days: 14

@@ -523,7 +523,7 @@ namespace AmerLauncher
                         case "upscaler": c.Upscaler = v; break;
                         case "upscaler_scale": c.UpscalerScale = v; break;
                         case "dlss_preset": c.DlssPreset = v; break;
-                        case "frame_gen": c.FrameGen = (v == "4x" || v == "5x" || v == "6x") ? "3x" : v; break;
+                        case "frame_gen": c.FrameGen = (v == "5x" || v == "6x") ? "4x" : v; break;
                         case "frame_generator": c.FrameGenerator = v; break;
                         case "reflex": c.Reflex = v.Equals("auto", StringComparison.OrdinalIgnoreCase) ? "Auto" : v.ToLowerInvariant(); break;
                         case "sharpening": c.Sharpening = (v == "0" ? "off" : (v == "1" ? "0.5" : v)); break;
@@ -1612,7 +1612,7 @@ namespace AmerLauncher
             _qFps = new SegmentedControl(new[] { "30", "40", "60", "Uncap" }, _dpi);
             _qUpscaler = new SegmentedControl(new[] { "dlss", "fsr", "off" }, _dpi);
             _qScale = new ModernDropdown(new[] { "0.50", "0.5333", "0.58", "0.667", "0.77", "1.00" }, _dpi, 128, true);
-            _qFg = new SegmentedControl(new[] { "off", "2x", "3x" }, _dpi);
+            _qFg = new SegmentedControl(new[] { "off", "2x", "3x", "4x" }, _dpi);
             _qTex = new SegmentedControl(new[] { "full", "1 level down", "2 levels down" }, _dpi);
             _qOpt6Gb = new ToggleSwitch(_dpi);
 
@@ -1814,8 +1814,8 @@ namespace AmerLauncher
             _segUpscaler = new SegmentedControl(new[] { "dlss", "fsr", "dittosr", "off" }, _dpi);
             _ddScale = new ModernDropdown(new[] { "0.333", "0.50", "0.5333", "0.58", "0.667", "0.77", "1.00" }, _dpi, 155, true);
             _ddDlssPreset = new ModernDropdown(new[] { "M", "K", "L", "J", "E", "Default" }, _dpi, 140);
-            _ddFgGen = new ModernDropdown(new[] { "off", "2x", "3x" }, _dpi, 140);
-            _ddFgBackend = new ModernDropdown(new[] { "Auto", "dlss", "mvfg", "fsr", "ditto" }, _dpi, 155);
+            _ddFgGen = new ModernDropdown(new[] { "off", "2x", "3x", "4x" }, _dpi, 140);
+            _ddFgBackend = new ModernDropdown(new[] { "Auto", "dlss", "dlss-mfg", "mvfg", "fsr", "ditto" }, _dpi, 155);
             _segReflex = new SegmentedControl(new[] { "Auto", "off", "on", "boost" }, _dpi);
             _ddSharpening = new ModernDropdown(new[] { "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1.0" }, _dpi, 140);
 
@@ -1835,8 +1835,8 @@ namespace AmerLauncher
             AddRow(flp, "Upscaler", "NVIDIA DLSS, AMD/Universal FSR, DittoSR, or Off.", _segUpscaler);
             AddRow(flp, "Render Scale", "0.50 Performance, 0.58 Balanced, 0.667 Quality, 1.00 Native.", _ddScale);
             AddRow(flp, "DLSS Preset", "DLSS model preset (M for RTX 40/50, E recommended on RTX 20/30).", _ddDlssPreset);
-            AddRow(flp, "Frame Generation", "2x = standard FG, 3x = MFG Unlocker (experimental).", _ddFgGen);
-            _upFgBackendRow = new SettingRowPanel("", "", "Frame Generator", "Auto: 2x=DLSS (RTX 40/50), 3x=MVFG (Unlocker), FSR elsewhere.", _dpi) { Width = S(680), Pal = _pal };
+            AddRow(flp, "Frame Generation", "2x = standard FG, 3x/4x = MFG Unlocker (experimental).", _ddFgGen);
+            _upFgBackendRow = new SettingRowPanel("", "", "Frame Generator", "Auto: 2x=DLSS (RTX 40/50), 3x=MVFG (Unlocker), FSR elsewhere. dlss-mfg = DLSS FG + built-in Unlocker 2x-4x (RTX 40/50 only).", _dpi) { Width = S(680), Pal = _pal };
             _upFgBackendRow.AttachControl(_ddFgBackend);
             flp.Controls.Add(_upFgBackendRow);
             AddRow(flp, "NVIDIA Reflex", "Auto = ON with Frame Gen, OFF in Native (avoids frametime jitter).", _segReflex);
@@ -1862,7 +1862,7 @@ namespace AmerLauncher
                 _cfg.UpscalerScale = _ddScale.SelectedValue;
                 _cfg.DlssPreset = _ddDlssPreset.SelectedValue;
                 _cfg.FrameGen = _ddFgGen.SelectedValue;
-                bool blockedDlss3x = (_cfg.FrameGen == "3x" && string.Equals(_ddFgBackend.SelectedValue, "dlss", StringComparison.OrdinalIgnoreCase));
+                bool blockedDlss3x = (IsMultiFg(_cfg.FrameGen) && string.Equals(_ddFgBackend.SelectedValue, "dlss", StringComparison.OrdinalIgnoreCase));
                 _cfg.FrameGenerator = blockedDlss3x ? "mvfg" : _ddFgBackend.SelectedValue;
 
                 _cfg.Console = _segConsole.SelectedValue;
@@ -1887,7 +1887,7 @@ namespace AmerLauncher
                 _loadingUi = false;
 
                 if (blockedDlss3x && s == _ddFgBackend)
-                    MessageBox.Show("DLSS Frame Gen only supports 2x on RTX 40 GPUs. Switched to MVFG (MFG Unlocker) for 3x.", "AMER — Frame Generation", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show("DLSS Frame Gen only supports 2x on RTX 40 GPUs. Switched to MVFG (MFG Unlocker) for 3x/4x. On RTX 40/50 you can pick \"dlss-mfg\" (DLSS FG + built-in Unlocker) instead.", "AMER — Frame Generation", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
                 SaveConfigSilent();
                 RefreshReadiness();
@@ -2189,16 +2189,27 @@ namespace AmerLauncher
 
         private void NormalizeFgBackendFor3x()
         {
-            if (_cfg.FrameGen == "3x" && string.Equals(_cfg.FrameGenerator, "dlss", StringComparison.OrdinalIgnoreCase))
+            if (IsMultiFg(_cfg.FrameGen) && string.Equals(_cfg.FrameGenerator, "dlss", StringComparison.OrdinalIgnoreCase))
                 _cfg.FrameGenerator = "Auto";
+        }
+
+        private static bool IsMultiFg(string frameGen) { return frameGen == "3x" || frameGen == "4x"; }
+
+        // "dlss-mfg": DLSS Frame Generation (NGX) + larp's built-in MFG Unlocker (ngx_mfg_gate patch),
+        // 2x-4x. Only RTX 40/50: on RTX 20/30 an unlocker can break DLSS SR (0xBAD00004, #818/#1080).
+        private bool IsDlssMfg()
+        {
+            return string.Equals(_cfg.FrameGenerator, "dlss-mfg", StringComparison.OrdinalIgnoreCase) && _gpu.IsNvidiaAdaOrNewer;
         }
 
         private string GetFgSummaryDesc()
         {
             if (_cfg.FrameGen == "off") return "Off (Native FPS).";
             string b = EffectiveFgBackend();
-            if (_cfg.FrameGen == "3x")
-                return string.Format("Active: {0} 3x via MFG Unlocker (experimental). DLSS FG caps at 2x on RTX 40.", b.ToUpperInvariant());
+            if (b == "dlss-mfg")
+                return string.Format("Active: DLSS FG {0} + built-in MFG Unlocker (RTX 40/50, experimental).", _cfg.FrameGen);
+            if (IsMultiFg(_cfg.FrameGen))
+                return string.Format("Active: {0} {1} via MFG Unlocker (experimental). DLSS FG caps at 2x on RTX 40.", b.ToUpperInvariant(), _cfg.FrameGen);
             return string.Format("Active: {0} 2x.", b == "dlss" ? "DLSS FG" : b.ToUpperInvariant());
         }
 
@@ -2214,7 +2225,7 @@ namespace AmerLauncher
                 _qFps.SelectedValue = _cfg.FpsCap;
                 _qUpscaler.SelectedValue = _cfg.Upscaler == "dittosr" ? "dlss" : _cfg.Upscaler;
                 _qScale.SelectedValue = _cfg.UpscalerScale;
-                _qFg.SelectedValue = (_cfg.FrameGen == "2x" || _cfg.FrameGen == "3x") ? _cfg.FrameGen : "off";
+                _qFg.SelectedValue = (_cfg.FrameGen == "2x" || IsMultiFg(_cfg.FrameGen)) ? _cfg.FrameGen : "off";
                 _qOpt6Gb.Checked = _cfg.Optimize6GbVram;
 
                 _segUpscaler.SelectedValue = _cfg.Upscaler;
@@ -2291,8 +2302,12 @@ namespace AmerLauncher
         private string EffectiveFgBackend()
         {
             if (_cfg.FrameGen == "off") return "off";
+            if (IsDlssMfg()) return "dlss-mfg";
             if (!string.Equals(_cfg.FrameGenerator, "Auto", StringComparison.OrdinalIgnoreCase))
             {
+                // "dlss-mfg" on a GPU older than RTX 40: the unlocker is not safe there -> old path.
+                if (string.Equals(_cfg.FrameGenerator, "dlss-mfg", StringComparison.OrdinalIgnoreCase))
+                    return (_cfg.FrameGen != "2x" && _gpu.IsNvidia) ? "mvfg" : "fsr";
                 // DLSS FG (NGX) only generates 1 frame on RTX 40 -> 3x needs MVFG.
                 if (string.Equals(_cfg.FrameGenerator, "dlss", StringComparison.OrdinalIgnoreCase) && _cfg.FrameGen != "2x") return "mvfg";
                 return _cfg.FrameGenerator;
@@ -2370,7 +2385,7 @@ namespace AmerLauncher
             string fgBack = EffectiveFgBackend();
             bool needDlss = string.Equals(_cfg.Upscaler, "dlss", StringComparison.OrdinalIgnoreCase) && !hasDlss;
             bool needFsr = (string.Equals(_cfg.Upscaler, "fsr", StringComparison.OrdinalIgnoreCase) || fgBack == "fsr") && !hasFsr;
-            bool needFgDll = (fgBack == "dlss" && !hasDlssFg) || (fgBack == "mvfg" && (!hasDlssFg || !hasStreamline));
+            bool needFgDll = ((fgBack == "dlss" || fgBack == "dlss-mfg") && !hasDlssFg) || (fgBack == "mvfg" && (!hasDlssFg || !hasStreamline));
             bool needNvHeap = _gpu.IsNvidia && _nvShaderHeapMb.HasValue && _nvShaderHeapMb.Value < 1024;
 
             int issues = 0;
@@ -2395,7 +2410,7 @@ namespace AmerLauncher
             if (!hasGame) { _missingAction = "game"; _btnMissingFix.Text = "Select Game Folder"; }
             else if (needDlss) { _missingAction = "dlss"; _btnMissingFix.Text = "Download DLSS"; }
             else if (string.Equals(_cfg.Upscaler, "fsr", StringComparison.OrdinalIgnoreCase) && !hasFsr) { _missingAction = "fsr"; _btnMissingFix.Text = "Download FSR"; }
-            else if (fgBack == "dlss" && !hasDlssFg) { _missingAction = "dlss_fg"; _btnMissingFix.Text = "Download DLSS FG"; }
+            else if ((fgBack == "dlss" || fgBack == "dlss-mfg") && !hasDlssFg) { _missingAction = "dlss_fg"; _btnMissingFix.Text = "Download DLSS FG"; }
             else if (fgBack == "mvfg" && (!hasDlssFg || !hasStreamline)) { _missingAction = "dlss_fg"; _btnMissingFix.Text = "Download Streamline"; }
             else if (fgBack == "fsr" && !hasFsr) { _missingAction = "fsr"; _btnMissingFix.Text = "Download FSR"; }
             else if (pfMissing) { _missingAction = "pagefile_missing"; _btnMissingFix.Text = "Fix Pagefile"; }
@@ -2622,6 +2637,13 @@ namespace AmerLauncher
                 env["LARP_FRAME_GENERATOR"] = fgBack;
                 env["LARP_PRESENT_QUEUE"] = "1";
                 if (_cfg.FrameGen != "2x") env["LARP_MFG_UNLOCKER"] = "1";
+                if (fgBack == "dlss-mfg")
+                {
+                    // DLSS FG over NGX with larp's built-in unlocker (log: "ngx_mfg_gate patched").
+                    env["LARP_FRAME_GENERATOR"] = "dlss";
+                    env["LARP_MFG_UNLOCKER"] = "1";
+                    if (effReflex == "off") env["LARP_REFLEX"] = "on";
+                }
             }
             else { env["LARP_PRESENT_QUEUE"] = _gpu.IsNvidia ? "1" : "0"; }
 
