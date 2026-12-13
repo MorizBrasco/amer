@@ -4758,7 +4758,8 @@ impl State {
             ) {
                 continue;
             }
-            let before = picks.take(index);
+            // Hold the old copy through the lookup even without the diagnostic sweep.
+            let _previous = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -4800,7 +4801,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
-                && let before = &before
+                && let before = &_previous
                 && let Some(what) = Picks::unheard(before.as_ref(), view.is_some(), now.as_ref())
                 && !written
             {
