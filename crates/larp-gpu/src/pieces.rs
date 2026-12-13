@@ -167,6 +167,47 @@ pub fn open(base: usize, len: usize) {
     );
 }
 
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires D3D12 and a private pieces reservation"]
+    fn a_lookup_must_fit_the_backing_buffer_even_inside_one_slot() {
+        const CHILD: &str = "LARP_TEST_PIECE_BUFFER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args([
+                    "--exact",
+                    "pieces::lookup_tests::a_lookup_must_fit_the_backing_buffer_even_inside_one_slot",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("the test binary started again");
+            let report = String::from_utf8_lossy(&out.stdout);
+            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && report.contains("test result: ok. 1 passed;"), "{report}");
+            return;
+        }
+        assert!(crate::host::host().is_some(), "requires D3D12");
+        let base = 0x7000_0000u64;
+        let bytes = 64 << 10;
+        open(base as usize, LARGE as usize);
+        let mut table = State::default();
+        assert_eq!(table.new_buffer(1, bytes, false), Some(0));
+        let last = base + bytes - 16;
+        let copy = crate::shadow::find(last, 16).expect("a view ending at the buffer boundary");
+        assert_eq!(copy.span(), (base, bytes));
+        assert!(crate::shadow::find(last, 17).is_none());
+        assert!(crate::shadow::find(base + bytes, 1).is_none());
+        assert!(crate::shadow::find_with_span(last, 16).is_some());
+        assert!(crate::shadow::find_with_span(last, 17).is_none());
+        assert!(crate::shadow::find_with_span(base - 1, 2).is_none());
+    }
+}
+
 /// The address range could not be reserved: no buffer gets a piece (said).
 pub fn not_reserved(len: usize) {
     tracing::warn!(
@@ -181,6 +222,13 @@ pub fn holds(at: u64, len: u64) -> bool {
     let _ = len;
     let (base, size) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
     at.wrapping_sub(base) < size
+}
+
+/// Whether the watch `[start, end)` touches the synthetic address
+/// reservation. A watch can start below it, unlike an address passed to `answer`.
+pub(crate) fn meets_reservation(start: u64, end: u64) -> bool {
+    let (base, size) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
+    start < end && size != 0 && end > base && (start < base || start - base < size)
 }
 
 /// The classes of buffer objects a piece is counted by: the vtables of a
