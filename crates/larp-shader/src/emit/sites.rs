@@ -76,7 +76,26 @@ pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Prog
 /// Whether the sites with a candidate body count their lanes, candidates, commits and hits
 /// and keep samples of the hits ([`SLOT_RT_COUNTS`]; diagnostics builds).
 pub fn counted() -> bool {
-    cfg!(feature = "diagnostics")
+    cfg!(feature = "diagnostics") && !missed()
+}
+
+/// `LARP_RT_MISS=1` (off by default): every query of a substituted site misses, with no
+/// host structure bound and no ray query in the program (`rayquery`, `synthetic_missed`).
+/// For cards below ray-tracing tier 1.1: programs with host ray queries miss instead of
+/// dropping dispatches or leaving rainbow specks in unwritten memory. One of [`crate::SWITCHES`].
+pub fn missed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_RT_MISS").is_some_and(|v| v == "1"))
+        || HOST_NO_RT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host device reports a ray-tracing tier below 1.1: set by `larp-gpu` once
+/// the host device is made. Substituted sites then miss like `LARP_RT_MISS=1`.
+static HOST_NO_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets [`HOST_NO_RT`] once the host device's ray-tracing tier is known.
+pub fn set_host_no_rt(on: bool) {
+    HOST_NO_RT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// D3D12 ray flags.

@@ -1064,7 +1064,10 @@ impl HostPipeline {
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+            return refuse(
+                "the host GPU has no mesh shaders (or no shader model 6.6); on GTX 10 / pre-Turing GPUs use Legacy mode (places meshemu d3d12.dll beside larp-legacy.exe)",
+                shaders,
+            );
         }
         let can_fallback =
             !fallback && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
@@ -2428,6 +2431,7 @@ mod direct_tests {
                 quad: OnceLock::new(),
                 lists: translated(lists),
                 pruned: std::sync::Mutex::new(HashMap::new()),
+                ambient: None,
             })
         };
         let user_data = |dwords: u32| {

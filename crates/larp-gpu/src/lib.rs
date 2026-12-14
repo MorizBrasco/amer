@@ -89,15 +89,16 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
-pub mod upgrades;
 mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
+mod ambient;
 mod host;
 pub mod nvapi;
 mod indirect;
+mod meshemu;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
@@ -154,6 +155,20 @@ pub use host::{
     on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
+
+static ALLOCATOR_COLLECT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers a host allocator purge callback invoked after shader/world load
+/// bursts settle so freed heap pages return to Windows promptly.
+pub fn set_allocator_collect(collect: fn()) {
+    let _ = ALLOCATOR_COLLECT.set(collect);
+}
+
+pub(crate) fn collect_allocator() {
+    if let Some(collect) = ALLOCATOR_COLLECT.get() {
+        collect();
+    }
+}
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

@@ -233,6 +233,10 @@ fn make_ready() -> Option<Ready> {
     let tier = crate::host::raytracing_tier(&host.device).unwrap_or(0);
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = %crate::host::tier_text(tier), "host ray tracing: the device's ray-tracing tier");
+    if larp_shader::emit::sites::missed() {
+        tracing::info!("host ray tracing: off (LARP_RT_MISS=1 or tier < 1.1; substituted ray queries miss)");
+        return None;
+    }
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
         return None;

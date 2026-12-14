@@ -1660,6 +1660,7 @@ pub fn wait_until_all_made() {
             "pipelines (LARP_KEEP_WORLD_LOAD): the world's load is over"
         );
     }
+    crate::collect_allocator();
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
@@ -2251,6 +2252,7 @@ fn workers() -> bool {
                         if leaves(i, steady, holding_input()) {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
+                            crate::collect_allocator();
                             return;
                         }
                         let asked = Instant::now();
@@ -2866,6 +2868,7 @@ mod tests {
             quad: OnceLock::new(),
             lists: OnceLock::new(),
             pruned: std::sync::Mutex::new(std::collections::HashMap::new()),
+            ambient: None,
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -2899,6 +2902,7 @@ mod tests {
             quad: OnceLock::new(),
             lists: OnceLock::new(),
             pruned: std::sync::Mutex::new(std::collections::HashMap::new()),
+            ambient: None,
         })
     }
 

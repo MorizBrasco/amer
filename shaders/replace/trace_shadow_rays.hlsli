@@ -615,6 +615,9 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
                                    float tmax, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
 {
     ShadowRaysHit h = shadow_rays_miss(tmax);
+#ifdef LARP_RT_MISS
+    return h;
+#endif
     float t0 = max(tmin, 0.0f);
     if (!(t0 < tmax) || isnan(tmin) || any(isnan(origin)) || any(isnan(direction)))
     {

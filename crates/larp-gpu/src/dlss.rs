@@ -1386,80 +1386,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
-    if ctx.fsr.is_none() && crate::upgrades::get().dlss_prewarm {
-        prewarm(&ctx);
-    }
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
     code
-}
-
-/// `upgrades.ini` `dlss_prewarm`: makes the DLSS feature when the title
-/// makes its context (in its load), on a list and queue of our own waited
-/// for here, instead of on the title's list at the first dispatch in the
-/// world (a 0.5–0.8 s hitch there). Only when every parameter of the
-/// feature that dispatch would make is known now, so it is the same one:
-/// render size `max_render`, output `max_upscale`, auto exposure by the
-/// context's flag (a dispatch's missing exposure texture only asks for what
-/// the flag already gives). [`dispatch`]'s `fits` then takes it as made.
-/// Never while another feature lives: one feature at a time on 6 GB.
-fn prewarm(ctx: &Context) {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Graphics::Direct3D12::*;
-    let Some(ngx) = NGX.get() else { return };
-    if ctx.flags & FFX_AUTO_EXPOSURE == 0
-        || ctx.max_render.contains(&0)
-        || ctx.max_upscale.contains(&0)
-        || CREATED.load(Relaxed) != RELEASED.load(Relaxed)
-    {
-        return;
-    }
-    let Some(host) = crate::host::host() else { return };
-    let started = std::time::Instant::now();
-    let device = &host.device;
-    // SAFETY: plain creations on the live device; the list is recorded,
-    // closed, sent and waited for before any of them is dropped.
-    let made = unsafe {
-        (|| -> windows::core::Result<Option<Feature>> {
-            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&desc)?;
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList =
-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-            let feature = {
-                let _held = lock();
-                make_feature(ngx, ctx, list.as_raw(), ctx.max_render, ctx.max_upscale, true)
-            };
-            list.Close()?;
-            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-            let waited = queue
-                .Signal(&fence, 1)
-                .and_then(|()| fence.SetEventOnCompletion(1, HANDLE::default()))
-                .and_then(|()| match fence.GetCompletedValue() {
-                    u64::MAX => Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.into()),
-                    _ => Ok(()),
-                });
-            if let Err(e) = waited {
-                // Sent and not seen finished: what it names is never freed.
-                std::mem::forget((queue, allocator, list, fence, feature));
-                return Err(e);
-            }
-            Ok(feature)
-        })()
-    };
-    match made {
-        Ok(Some(feature)) => {
-            tracing::info!(
-                ms = started.elapsed().as_millis() as u64,
-                "DLSS: feature made ahead (upgrades.ini dlss_prewarm), used by the first dispatch"
-            );
-            *ctx.feature.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(feature));
-        }
-        // Not made: the first dispatch makes it, as without the switch.
-        Ok(None) => {}
-        Err(e) => tracing::warn!(error = %e, "DLSS: the feature made ahead did not run; the first dispatch makes it"),
-    }
 }
 
 /// `ffxDestroyContext(context, allocator)`.

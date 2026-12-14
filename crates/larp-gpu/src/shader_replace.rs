@@ -173,6 +173,9 @@ struct File {
     /// Same program compiled with its diagnostic counters (`LARP_RT_COUNTS`,
     /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
     counted: Option<Box<File>>,
+    /// Miss form (`<hash>.<stage>.miss.dxil`): every ray query misses with no
+    /// host structure bound, used under `LARP_RT_MISS=1` or below DXR 1.1.
+    miss: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -454,6 +457,9 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let (misses, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths
+        .into_iter()
+        .partition(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".miss.dxil")));
     for path in paths {
         match load(&path) {
             Ok((key, file)) => {
@@ -463,6 +469,22 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                 refused += 1;
                 tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
             }
+        }
+    }
+    for path in misses {
+        let attached = load_with(&path, ".miss.dxil").and_then(|(key, miss_file)| {
+            if !files.contains_key(&key) {
+                return Err(format!("a miss form with no usable {}.{}.dxil beside it", key.0, key.1));
+            }
+            if miss_file.bindings.iter().any(|b| b.structure) {
+                return Err("a miss form that binds a structure".to_owned());
+            }
+            files.get_mut(&key).expect("checked above").miss = Some(Box::new(miss_file));
+            Ok(())
+        });
+        if let Err(why) = attached {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader replacement miss form refused: {why}");
         }
     }
     for path in declarations {
@@ -521,6 +543,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
+        with_miss_form = files.values().filter(|f| f.miss.is_some()).count(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         // Diagnostics builds only: plain builds never read `rt-counts/`.
@@ -535,14 +558,26 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
 }
 
 fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+    load_variant_with(path, ".dxil", base, label, refused)
+}
+
+fn load_variant_with(
+    path: &Path,
+    suffix: &str,
+    base: &File,
+    label: &str,
+    refused: &mut u64,
+) -> Option<File> {
     if !path.is_file() {
         return None;
     }
-    match load(path) {
+    match load_with(path, suffix) {
         Ok((_, mut variant)) => {
-            variant.views.clone_from(&base.views);
+            if suffix == ".dxil" {
+                variant.views.clone_from(&base.views);
+                variant.heap = base.heap;
+            }
             variant.interface.clone_from(&base.interface);
-            variant.heap = base.heap;
             Some(variant)
         }
         Err(why) => {
@@ -576,6 +611,18 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .expect("loaded from the folder")
             .to_owned();
         file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
+        if let Some(mut miss) = file.miss.take() {
+            let miss_name = miss.path.file_name().expect("loaded from the folder").to_owned();
+            miss.wide = load_variant_with(
+                &dir.join("heap-2097152").join(&miss_name),
+                ".miss.dxil",
+                file,
+                "miss wide",
+                refused,
+            )
+            .map(Box::new);
+            file.miss = Some(miss);
+        }
         if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
             od.wide = load_variant(
                 &dir.join("nvidia-od").join("heap-2097152").join(&fname),
@@ -775,10 +822,15 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+    load_with(path, ".dxil")
+}
+
+fn load_with(path: &Path, suffix: &str) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".dxil") else {
+    let Some((hash, stage, kind)) = key(name, suffix) else {
         return Err(
-            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, .interface, .miss.dxil)"
+                .to_owned(),
         );
     };
     let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
@@ -813,6 +865,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         counted: None,
+        miss: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1105,57 +1158,70 @@ fn supports_bytes_in_heap(hash: &str, stage: &str) -> bool {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    // A diagnostics build's counters variant, when it has one for the heap in use.
-    let o3_variant = base.counted.as_deref().and_then(pick_heap_variant).or_else(|| pick_heap_variant(base));
-    let od_variant = base.od.as_deref().and_then(pick_heap_variant);
-    let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
-    let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
-        let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
-            (h.nvidia_driver_version(), h.is_nvidia_blackwell())
-        });
-        match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
-            NvidiaShadowPolicy::SkipByOverride => {
-                tracing::warn!(hash, "shader replacement skipped by LARP_NVIDIA_SHADOW_REPLACE override");
-                return None;
-            }
-            NvidiaShadowPolicy::SkipMissingOd => {
-                if let Some(version) = ver {
-                    tracing::warn!(
-                        hash,
-                        driver = format_args!("{}.{:02}", version / 100, version % 100),
-                        "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
-                    );
-                } else {
-                    tracing::warn!(hash, "shader replacement skipped (nvidia-od sidecar missing)");
-                }
-                return None;
-            }
-            NvidiaShadowPolicy::UseOd => {
-                let driver = ver.map_or_else(|| "override".to_owned(), |v| format!("{}.{:02}", v / 100, v % 100));
-                tracing::info!(
-                    hash,
-                    driver = %driver,
-                    "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell 616-620 driver to avoid compiler OOM (#249) while keeping shadow fixes (#1201/#1215)"
-                );
-                od_variant?
-            }
-            NvidiaShadowPolicy::UseO3 => {
-                if env
-                    .as_deref()
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("od"))
-                    && od_variant.is_none()
-                {
-                    tracing::warn!(
-                        hash,
-                        stage,
-                        "LARP_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
-                    );
-                }
-                o3_variant?
-            }
-        }
+    let use_miss = larp_shader::emit::sites::missed() && (!base.views.is_empty() || base.heap);
+    let file = if use_miss {
+        let Some(miss_base) = base.miss.as_deref() else {
+            tracing::info!(
+                hash,
+                stage,
+                "shader replacement passed over: it traces structures, LARP_RT_MISS=1 (the translation's queries miss)"
+            );
+            return None;
+        };
+        pick_heap_variant(miss_base)?
     } else {
-        o3_variant?
+        // A diagnostics build's counters variant, when it has one for the heap in use.
+        let o3_variant = base.counted.as_deref().and_then(pick_heap_variant).or_else(|| pick_heap_variant(base));
+        let od_variant = base.od.as_deref().and_then(pick_heap_variant);
+        let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
+        if stage == "compute" && hash == "191ecaed66eea3b1" {
+            let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
+                (h.nvidia_driver_version(), h.is_nvidia_blackwell())
+            });
+            match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
+                NvidiaShadowPolicy::SkipByOverride => {
+                    tracing::warn!(hash, "shader replacement skipped by LARP_NVIDIA_SHADOW_REPLACE override");
+                    return None;
+                }
+                NvidiaShadowPolicy::SkipMissingOd => {
+                    if let Some(version) = ver {
+                        tracing::warn!(
+                            hash,
+                            driver = format_args!("{}.{:02}", version / 100, version % 100),
+                            "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
+                        );
+                    } else {
+                        tracing::warn!(hash, "shader replacement skipped (nvidia-od sidecar missing)");
+                    }
+                    return None;
+                }
+                NvidiaShadowPolicy::UseOd => {
+                    let driver = ver.map_or_else(|| "override".to_owned(), |v| format!("{}.{:02}", v / 100, v % 100));
+                    tracing::info!(
+                        hash,
+                        driver = %driver,
+                        "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell 616-620 driver to avoid compiler OOM (#249) while keeping shadow fixes (#1201/#1215)"
+                    );
+                    od_variant?
+                }
+                NvidiaShadowPolicy::UseO3 => {
+                    if env
+                        .as_deref()
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("od"))
+                        && od_variant.is_none()
+                    {
+                        tracing::warn!(
+                            hash,
+                            stage,
+                            "LARP_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
+                        );
+                    }
+                    o3_variant?
+                }
+            }
+        } else {
+            o3_variant?
+        }
     };
     if let Some(why) = device_refusal(file.native_16bit, crate::host::native_16bit_ops()) {
         REFUSED.fetch_add(1, Relaxed);
@@ -1167,7 +1233,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         );
         return None;
     }
-    let with = match with_views(host, &file.views) {
+    let (views, heap): (&[View], bool) = if use_miss { (&[], false) } else { (&file.views, file.heap) };
+    let with = match with_views(host, views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1223,11 +1290,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
-    if file.heap {
-        let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
+    if heap {
+        let mut heap_vec = HEAP.lock().unwrap_or_else(|e| e.into_inner());
         let hash = ReplacementHash::parse(hash).expect("entry validated the replacement hash");
-        if !heap.contains(&hash) {
-            heap.push(hash);
+        if !heap_vec.contains(&hash) {
+            heap_vec.push(hash);
         }
     }
     tracing::info!(
@@ -1238,10 +1305,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
         vkd3d_hash = format_args!("{:016x}", fnv1(&file.bytes)),
         digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
-        structure_views = %views_text(&file.views),
-        heap_structures = file.heap,
+        structure_views = %views_text(views),
+        heap_structures = heap,
         bytes_in_heap,
-        positions = if reads_positions(file) { "read" } else { "not read" },
+        positions = if !use_miss && reads_positions(file) { "read" } else { "not read" },
+        form = if use_miss { "miss (LARP_RT_MISS=1: every trace misses)" } else { "full" },
         interface = %interface(host),
         "shader replaced"
     );

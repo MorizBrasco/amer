@@ -529,6 +529,8 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Open batch of indirect mesh records drawn as corners (`crate::meshemu::Batch`).
+    corner: Option<crate::meshemu::Batch>,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -1784,6 +1786,25 @@ pub(crate) fn drawn() -> u64 {
     DRAW_COUNTERS.iter().map(|s| s.drawn.load(Ordering::Relaxed)).sum()
 }
 
+/// Indirect-light stand-in resolve counters (`direct, indirect, ran, failed`), logged every 5 s.
+static AMBIENT_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn ambient_count(which: usize) {
+    AMBIENT_COUNTS[which].fetch_add(1, Ordering::Relaxed);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    match *last {
+        Some(t) if now.duration_since(t) < std::time::Duration::from_secs(5) => {}
+        Some(_) => {
+            *last = Some(now);
+            let [direct, indirect, ran, failed] = [0, 1, 2, 3].map(|i| AMBIENT_COUNTS[i].swap(0, Ordering::Relaxed));
+            tracing::info!(direct, indirect, ran, failed, "stand-in: the resolve's dispatches over 5 s");
+        }
+        None => *last = Some(now),
+    }
+}
+
 /// The draws traced since the last present (diagnostics builds, with
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
@@ -2877,6 +2898,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            corner,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2967,6 +2989,53 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        *corner = None;
+    }
+
+    /// Closes an open indirect-mesh corner batch (`crate::meshemu::Batch`).
+    pub(crate) fn corner_close(&mut self) {
+        self.corner = None;
+    }
+
+    /// Closes an open indirect-mesh corner batch if the bound pipeline's shaders can store to buffers.
+    fn corner_close_if_stores(&mut self) {
+        if self.corner.is_some()
+            && crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| {
+                p.stages.iter().any(|stage| {
+                    let t = stage.translated();
+                    t.stores || t.stores_by_address
+                })
+            })
+        {
+            self.corner = None;
+        }
+    }
+
+    /// Allocates or extends an indirect-mesh corner batch (`crate::meshemu::Batch`).
+    fn corner_place(
+        &mut self,
+        list: &HostList,
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        offset: u64,
+        vertices: u32,
+    ) -> Option<(ID3D12Resource, u64, bool)> {
+        const CORNER_USE: usize = usize::MAX - 0x79;
+        if list.first_use(CORNER_USE) {
+            self.corner = None;
+        }
+        if let Some(b) = &mut self.corner
+            && let Some(at) = b.place(args.id(), offset, vertices)
+        {
+            return Some((b.scratch.clone(), at, false));
+        }
+        self.corner = None;
+        let mut b = crate::meshemu::Batch::open(list, args)?;
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        let at = b.place(args.id(), offset, vertices);
+        let scratch = b.scratch.clone();
+        self.corner = Some(b);
+        Some((scratch, at?, true))
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -4995,6 +5064,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        self.corner = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5030,12 +5100,18 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        if self.sky_miss_left_out(p) {
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        if ![x, y, z].contains(&0) && self.miss_replaced_here(list, p) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -5071,6 +5147,276 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) {
+            let resolve = role == crate::ambient::Role::Resolve;
+            if resolve {
+                ambient_count(0);
+            }
+            if crate::ambient::on(role) && ![x, y, z].contains(&0) {
+                if self.ambient(list, p, role) {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                    if resolve {
+                        ambient_count(2);
+                    }
+                } else if resolve {
+                    ambient_count(3);
+                }
+            }
+        }
+    }
+
+    fn miss_layer(&self, p: &HostPipeline) -> u32 {
+        p.stages
+            .first()
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX)
+    }
+
+    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        crate::ambient::skip_sky_miss()
+            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+    }
+
+    fn miss_replaced_here(&mut self, list: &HostList, p: &HostPipeline) -> bool {
+        use crate::ambient::{MISS_ALPHA, MISS_OPAQUE, Role};
+        if p.stages.first().and_then(|s| s.shader.ambient) != Some(Role::Miss)
+            || !crate::ambient::miss_replaced()
+            || !crate::ambient::on(Role::Miss)
+        {
+            return false;
+        }
+        let layer = self.miss_layer(p);
+        if !(layer == MISS_OPAQUE || (crate::ambient::specular_alpha() && layer == MISS_ALPHA)) {
+            return false;
+        }
+        if !self.ambient(list, p, Role::Miss) {
+            return false;
+        }
+        once!("reflections' miss program left out where the stand-in replaces it (replaced=0 in LARP_AMBIENT_LIVE runs it)");
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        inc_dispatched();
+        true
+    }
+
+    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        let layer = if role == Role::Miss { self.miss_layer(p) } else { 0 };
+        if role == Role::Miss
+            && !(layer == crate::ambient::MISS_OPAQUE
+                || (crate::ambient::specular_alpha() && layer == crate::ambient::MISS_ALPHA))
+        {
+            crate::ambient::note_miss(MissNote::Water);
+            return false;
+        }
+        let at_slot = |slot: u8, offset: u32| -> Option<(View, u32, &'static crate::descriptor::host::HostHeap)> {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let handle = table + u64::from(offset) * 4;
+            let heap = self.heap_of(handle).filter(|h| !h.samplers())?;
+            let host = heap.host()?;
+            let index = heap.index(handle)?;
+            if index < host.count()
+                && let Some(view) = host.mirror(index, handle, true)
+            {
+                return Some((view, index, host));
+            }
+            let s = self.table_slots[1].get(usize::from(slot)).filter(|s| s.table == table)?;
+            let built: &Built = match s.described {
+                Described::Transient(_) => &s.built,
+                Described::Persistent(i) => {
+                    if (i as usize) < PERSISTENT_FAST {
+                        self.persistent_fast.get(i as usize).and_then(|b| b.as_deref())?
+                    } else {
+                        self.persistent.get(&i)?
+                    }
+                }
+                _ => return None,
+            };
+            if !built.made {
+                return None;
+            }
+            let word = *built.words.get((offset / 8) as usize)?;
+            if word == host.title_null() || word & larp_shader::emit::CONSTANTS_IN_HEAP != 0 {
+                return None;
+            }
+            let view = crate::descriptor::view(table + u64::from(offset / 8) * 32)?;
+            Some((view, word, host))
+        };
+        let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
+            t.used.iter().find(|u| {
+                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let (view, index, host) = at_slot(slot, offset)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let resource = match view {
+                View::Shader(r, _) | View::Unordered(r, ..) => r,
+                _ => return None,
+            };
+            let res = crate::resource::host_resource(resource as This)?;
+            // SAFETY: a live resource.
+            let desc = unsafe { res.GetDesc() };
+            Some((desc, host.gpu_handle(index)))
+        };
+        let stencil_at = |(slot, offset): (u8, u32)| {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return false;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4);
+            let view = view.map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
+            match view {
+                Some(View::Shader(_, Some(d))) => {
+                    matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1)
+                }
+                _ => false,
+            }
+        };
+        let depth_like = |d: &D3D12_RESOURCE_DESC| {
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+            };
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && matches!(
+                    d.Format,
+                    DXGI_FORMAT_R32_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT
+                        | DXGI_FORMAT_R32G8X24_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                        | DXGI_FORMAT_R24G8_TYPELESS
+                        | DXGI_FORMAT_D24_UNORM_S8_UINT
+                )
+        };
+        let at = match role {
+            Role::Resolve => LIGHT,
+            Role::Radiance => RADIANCE,
+            Role::Miss => MISS_LIGHT,
+            Role::Air => AIR,
+        };
+        let scan = |kind: ResourceType, fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
+            t.used
+                .iter()
+                .filter(|u| u.kind == kind && u.root == RootType::Table)
+                .filter(|u| kind != ResourceType::Srv || !stencil_at((u.slot, u.table_offset_dwords)))
+                .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
+                .find(|(d, _)| fits(d))
+        };
+        let image = match role {
+            Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
+                scan(ResourceType::Uav, &|d| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26)
+            }),
+            _ => entry(ResourceType::Uav, at),
+        };
+        let picture_depth = |d: &D3D12_RESOURCE_DESC, of: &D3D12_RESOURCE_DESC| {
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+            };
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && matches!(
+                    d.Format,
+                    DXGI_FORMAT_R32_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT
+                        | DXGI_FORMAT_R32G8X24_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                )
+                && d.Width.abs_diff(of.Width * 2) <= 1
+                && u64::from(d.Height).abs_diff(u64::from(of.Height) * 2) <= 1
+        };
+        if role == Role::Resolve
+            && crate::ambient::neutral_level().is_some()
+            && let Some((desc, handle)) = image.as_ref()
+            && at_slot(at.0, at.1).is_some_and(|(v, ..)| match crate::descriptor::host::placed_texture(&v).unwrap_or(v) {
+                View::Unordered(_, _, words) => crate::ambient::neutral_uav(words.as_ref()),
+                _ => false,
+            })
+            && crate::ambient::neutral_after(list, role, desc, *handle)
+        {
+            return true;
+        }
+        let depth = match role {
+            Role::Resolve => (if stencil_at(DEPTH) { None } else { entry(ResourceType::Srv, DEPTH) }).or_else(|| {
+                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                t.used
+                    .iter()
+                    .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                    .filter(|u| !stencil_at((u.slot, u.table_offset_dwords)))
+                    .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
+                    .find(|(d, _)| depth_like(d) && size == Some((d.Width, d.Height)))
+            }),
+            Role::Miss => {
+                let of = image.as_ref().map(|(d, _)| *d);
+                (if stencil_at(MISS_DEPTH) { None } else { entry(ResourceType::Srv, MISS_DEPTH) })
+                    .filter(|(d, _)| of.as_ref().is_some_and(|of| picture_depth(d, of)))
+                    .or_else(|| {
+                        let of = of?;
+                        scan(ResourceType::Srv, &|d| picture_depth(d, &of))
+                    })
+            }
+            _ => image,
+        };
+        let without_depth = |of: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE| {
+            role == Role::Miss
+                && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && of.Format.0 == 26
+                && crate::ambient::without_depth(list, &Views {
+                    image,
+                    depth: image,
+                    size: [of.Width as u32, of.Height],
+                    slices: 1,
+                    depth_size: [of.Width as u32, of.Height],
+                })
+        };
+        if role == Role::Miss && (image.is_none() || depth.is_none()) {
+            let bound = image.is_some_and(|(of, image)| without_depth(&of, image));
+            crate::ambient::note_miss(if bound { MissNote::Bound } else { MissNote::NotReady });
+            return bound;
+        }
+        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+            return false;
+        };
+        let format = if role == Role::Resolve { 42 } else { 26 };
+        let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        let sizes = match role {
+            Role::Miss => picture_depth(&seen, &of),
+            _ => (seen.Width, seen.Height) == (of.Width, of.Height),
+        };
+        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+            if without_depth(&of, image) {
+                crate::ambient::note_miss(MissNote::Bound);
+                return true;
+            }
+            if role == Role::Miss {
+                crate::ambient::note_miss(MissNote::NotReady);
+            }
+            return false;
+        }
+        static RAN: AtomicU64 = AtomicU64::new(0);
+        let ran = crate::ambient::after(list, role, &Views {
+            image,
+            depth,
+            size: [of.Width as u32, of.Height],
+            slices: u32::from(of.DepthOrArraySize),
+            depth_size: [seen.Width as u32, seen.Height],
+        });
+        if ran && RAN.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!(?role, width = of.Width, height = of.Height, "stand-in for the indirect light: first pass recorded");
+        }
+        if ran && role == Role::Miss {
+            crate::ambient::note_miss(MissNote::Ran(layer));
+        }
+        ran
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5857,6 +6203,7 @@ impl State {
         if self.masked_out() {
             return;
         }
+        self.corner_close_if_stores();
         // More than 65,535 groups in a dimension is undefined on the host
         // (D3D12's limit); cut to that, said once.
         let x = if x > 65_535 {
@@ -7565,6 +7912,7 @@ impl State {
         if self.masked_out() {
             return;
         }
+        self.corner_close_if_stores();
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::hudless::wanted() {
@@ -7906,6 +8254,7 @@ impl State {
         if self.masked_out() {
             return;
         }
+        self.corner_close_if_stores();
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage or
@@ -8054,6 +8403,10 @@ impl State {
             ));
             return false;
         }
+        if kind == DISPATCH && self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque and transparent surfaces (raymiss=1 in LARP_AMBIENT_LIVE runs it)");
+            return false;
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -8070,6 +8423,32 @@ impl State {
             None => None,
         };
         let offset = args.offset(arguments);
+        if kind == DISPATCH {
+            self.corner = None;
+        } else {
+            self.corner_close_if_stores();
+        }
+        if kind == MESH && max == 1 && count.is_none() {
+            let vertices = crate::meshemu::corner(&p.pso);
+            if vertices != 0
+                && let Some(draw) = host_signature(DRAW, crate::meshemu::SLOT)
+            {
+                args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+                if let Some((scratch, at, _opened)) = self.corner_place(list, &args, offset, vertices) {
+                    if !self.prepare_for(list, false, true) {
+                        why("prepare failed");
+                        return false;
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
+                    list.note_program(|| self.program_text("indirect corner"));
+                    // SAFETY: an open list with everything set; scratch and signature live.
+                    unsafe { list.list.ExecuteIndirect(&draw, 1, &scratch, at, None, 0) };
+                    crate::meshemu::DRAWN.fetch_add(1, Ordering::Relaxed);
+                    inc_drawn();
+                    return true;
+                }
+            }
+        }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
@@ -8214,6 +8593,25 @@ impl State {
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        if kind == DISPATCH
+            && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+        {
+            let resolve = role == crate::ambient::Role::Resolve;
+            if resolve {
+                ambient_count(1);
+            }
+            if crate::ambient::on(role) {
+                if self.ambient(list, p, role) {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                    if resolve {
+                        ambient_count(2);
+                    }
+                } else if resolve {
+                    ambient_count(3);
+                }
+            }
+        }
         if kind == DISPATCH {
             inc_dispatched();
         } else {

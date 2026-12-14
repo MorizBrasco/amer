@@ -138,6 +138,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MEMORY_FAST_FAULT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_POINT_ROUNDS",
+    "LARP_RT_MISS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];

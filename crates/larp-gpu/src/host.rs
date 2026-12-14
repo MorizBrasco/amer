@@ -3307,7 +3307,13 @@ pub(crate) fn host() -> Option<&'static Host> {
 
     HOST.get_or_init(|| match create() {
         Ok(host) => {
-            require_shader_caps(&host.device);
+            if !crate::meshemu::patch() {
+                require_shader_caps(&host.device);
+            } else {
+                tracing::info!(
+                    "host device: mesh shader proxy loaded (meshemu d3d12.dll); skipping hardware SM 6.6 mesh-shader startup refusal"
+                );
+            }
             require_ray_queries(&host.device);
             note_native_16bit(&host.device);
             Some(host)
@@ -3718,6 +3724,15 @@ fn ray_queries_partial(wine: bool) -> String {
 fn require_ray_queries(device: &ID3D12Device) {
     let tier = raytracing_tier(device);
     let wine = on_wine();
+    let below_1_1 = tier.is_none_or(|t| t < D3D12_RAYTRACING_TIER_1_1.0);
+    larp_shader::emit::sites::set_host_no_rt(below_1_1);
+    if larp_shader::emit::sites::missed() {
+        tracing::info!(
+            tier = %tier_text(tier.unwrap_or(0)),
+            "host device: ray-tracing tier below 1.1 or LARP_RT_MISS=1; substituted ray queries miss cleanly (no-RT mode)"
+        );
+        return;
+    }
     match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT")) {
         RayQueries::Supported => {}
         RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
@@ -9079,8 +9094,10 @@ impl Host {
     pub(crate) fn mesh_shaders(&self) -> bool {
         static MESH: OnceLock<bool> = OnceLock::new();
         *MESH.get_or_init(|| {
-            let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
-            tracing::info!(supported = mesh, "host device: mesh shaders");
+            let hw = mesh_shaders_supported(&self.device).unwrap_or(false);
+            let proxy = crate::meshemu::patch();
+            let mesh = hw || proxy;
+            tracing::info!(supported = mesh, hardware = hw, meshemu_proxy = proxy, "host device: mesh shaders");
             mesh
         })
     }

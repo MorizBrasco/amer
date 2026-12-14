@@ -1098,8 +1098,18 @@ fn send_late(late: &Arc<Late>) {
         let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
         let work = move || {
             crate::host::background_thread();
-            for late in receive {
-                read_late(&late, false);
+            while let Ok(mut late) = receive.recv() {
+                loop {
+                    read_late(&late, false);
+                    match receive.try_recv() {
+                        Ok(next) => late = next,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            shrink_read_scratch();
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    }
+                }
             }
         };
         match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
@@ -1447,6 +1457,23 @@ enum Reader {
     Object,
     #[cfg(feature = "diagnostics")]
     Check,
+}
+
+/// Maximum retained capacity of each thread's [`READ`] staging scratch when
+/// idle so texture reader threads cannot permanently pin multi-megabyte
+/// buffers after an outlier large texture, without reallocating mid-burst (#9).
+const MAX_RETAINED_READ: usize = 4 << 20;
+
+/// Shrinks this thread's [`READ`] staging scratch back to [`MAX_RETAINED_READ`]
+/// once a worker queue or drain burst goes idle.
+fn shrink_read_scratch() {
+    READ.with(|read| {
+        let mut read = read.borrow_mut();
+        if read.capacity() > MAX_RETAINED_READ {
+            read.clear();
+            read.shrink_to(MAX_RETAINED_READ);
+        }
+    });
 }
 
 /// `f` with `size` bytes from `address` of which only the pieces `runs`
@@ -5389,5 +5416,31 @@ mod arena_burst_tests {
         assert!(ahead(Some(0), 1, false));
         assert!(!ahead(Some(0), SPARES, false));
         assert!(!ahead(Some(ARENA), 0, true));
+    }
+}
+
+#[cfg(test)]
+mod read_scratch_tests {
+    use super::{MAX_RETAINED_READ, READ, Reader, shrink_read_scratch, with_runs};
+
+    #[test]
+    fn read_scratch_retains_during_burst_and_shrinks_when_idle() {
+        let big = MAX_RETAINED_READ + (1 << 20);
+        let (len, _) = with_runs(0, big, &[], Reader::Thread, |buf| buf.len());
+        assert_eq!(len, big);
+        // Retained across consecutive reads in a burst (no mid-burst churn).
+        READ.with(|read| assert!(read.borrow().capacity() >= big));
+
+        // Shrunk back to MAX_RETAINED_READ once the worker queue or drain goes idle.
+        shrink_read_scratch();
+        READ.with(|read| assert!(read.borrow().capacity() <= MAX_RETAINED_READ));
+
+        let (small_len, _) = with_runs(0, 1024, &[], Reader::Thread, |buf| buf.len());
+        assert_eq!(small_len, 1024);
+        shrink_read_scratch();
+        READ.with(|read| {
+            let cap = read.borrow().capacity();
+            assert!((1024..=MAX_RETAINED_READ).contains(&cap), "unexpected cap {cap}");
+        });
     }
 }
