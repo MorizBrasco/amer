@@ -23,6 +23,7 @@ Ported or adapted from `larpcity/larp`:
 ## Community Forks
 
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GNU GPL v3.0): Zero-GS `TOPO(19)` host expansion and vertex shaders, deferred thin command-list recording & COM pinning, waterfall eliminator ideas, DLSS-G `eWarnOutOfVRAM` handling, shader replacements, and launcher UX inspiration.
+- **[VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)** by outcome, via VODKA v0.7.1 (`0585b40`), with SixEyedVixen's 16:10 presets: native output and camera aspect patches adapted for AMER.
 - **[flirsys/larp-fox](https://github.com/flirsys/larp-fox)** (GNU GPL v3.0): Hand-written shader replacements (`0184869d`, `3084ebdc`, `41a3abc0`).
 
 ## Legacy GPU Support (GTX 16xx / GTX 10xx)

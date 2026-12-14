@@ -393,7 +393,12 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if blend && !crate::hud_layout::active()
+        if blend && let Some(&(ui_w, ui_h)) = larp_core::NATIVE_16_10_UI.get() {
+            let source = plane.GetDesc();
+            if (source.Width, source.Height) == (u64::from(ui_w), ui_h) {
+                fit_hud(&mut vp, size, (ui_w, ui_h));
+            }
+        } else if blend && !crate::hud_layout::active()
             && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
@@ -414,9 +419,36 @@ pub(crate) fn record(
     true
 }
 
+/// Fit the overlay inside the scene's viewport in output pixels. Its alpha
+/// leaves the scene visible beyond the HUD rectangle.
+fn fit_hud(vp: &mut D3D12_VIEWPORT, [out_w, out_h]: [u32; 2], (ui_w, ui_h): (u32, u32)) {
+    let x = u64::from(out_h) * u64::from(ui_w);
+    let y = u64::from(out_w) * u64::from(ui_h);
+    if x > y {
+        let height = vp.Height * y as f32 / x as f32;
+        vp.TopLeftY += (vp.Height - height) * 0.5;
+        vp.Height = height;
+    } else if y > x {
+        let width = vp.Width * x as f32 / y as f32;
+        vp.TopLeftX += (vp.Width - width) * 0.5;
+        vp.Width = width;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_16_10_uses_a_1080_line_hud_area_or_the_full_1200_lines() {
+        let full = D3D12_VIEWPORT { Width: 1920.0, Height: 1200.0, MaxDepth: 1.0, ..Default::default() };
+        let mut centered = full;
+        fit_hud(&mut centered, [1920, 1200], (3840, 2160));
+        assert_eq!((centered.TopLeftX, centered.TopLeftY, centered.Width, centered.Height), (0.0, 60.0, 1920.0, 1080.0));
+        let mut edges = full;
+        fit_hud(&mut edges, [1920, 1200], (3840, 2400));
+        assert_eq!(edges, full);
+    }
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {

@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod aspect_16_10;
 mod census;
 mod copyback;
 mod header;

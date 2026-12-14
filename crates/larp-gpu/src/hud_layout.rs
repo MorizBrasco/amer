@@ -49,6 +49,7 @@ fn virtual_hud_said(value: Option<&str>) -> bool {
 
 pub(crate) fn active() -> bool {
     !virtual_hud()
+        && larp_core::NATIVE_16_10_UI.get().is_none()
         && larp_core::NATIVE_OUTPUT.get().is_some()
         && (EDGES.load(Ordering::Relaxed) || f32::from_bits(SCALE.load(Ordering::Relaxed)) != 1.0)
 }

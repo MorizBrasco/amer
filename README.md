@@ -82,6 +82,8 @@ Recommended on 12-16 GB RAM PCs before compiling shaders or playing, to prevent 
 3. Adjust your options on the **Play** tuning grid (everything auto-saves).
 4. **Existing saves:** AMER never overwrites saves. Existing saves in `.\data\` or `%LOCALAPPDATA%\larp\data\` are detected and carried over automatically (original files stay untouched). For saves in another custom folder, use **Setup -> Import Saves...**.
 
+**16:10 displays.** On Xbox Series build 1.0.2.1, select `1920x1200` or another 16:10 preset under **Play → Resolution & Ray Tracing** for native output. Under **Settings → Graphics → HUD Placement**, choose **centered** for a centered 16:9 HUD area or **screen edges** to use the full display. The same setting is in **F10 → Picture**. Restart the game to apply the layout.
+
 ### 4. Recommended Settings
 
 | Setting | 6 GB GPU | 8 GB+ GPU |

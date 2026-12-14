@@ -995,6 +995,9 @@ pub(super) fn setting_label(def: &larp_game::settings::Setting) -> &str {
 }
 
 pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
+    if def.target == larp_game::settings::Target::HudPlacement && larp_core::NATIVE_16_10_UI.get().is_some() {
+        return larp_core::i18n::text("setting.hud_placement.about_16_10");
+    }
     let key = format!("setting.{}.about", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }

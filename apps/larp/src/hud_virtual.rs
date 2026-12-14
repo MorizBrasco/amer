@@ -130,12 +130,22 @@ struct Change {
 /// Installs only after every instruction has been checked against the
 /// original image and decoded. Roll back earlier writes if a later one fails.
 pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> Result<()> {
+    let size = larp_hle::modules::d3d12x::selected_virtual_size(output)
+        .context("HUD dimensions exceed supported texture limits")?;
+    install_stage(base, hash, original, size, true)
+}
+
+/// Install the same stage references for a UI plane whose size is fixed for this run.
+pub fn install_fixed(base: usize, hash: &str, original: &[u8], size: (u32, u32)) -> Result<()> {
+    install_stage(base, hash, original, size, false)
+}
+
+fn install_stage(base: usize, hash: &str, original: &[u8], size: (u32, u32), live: bool) -> Result<()> {
     ensure!(hash == RETAIL, "virtual HUD supports the retail executable only");
     let info = ImageInfo::parse(original)?;
     let memory = larp_loader::near_data(base, 16)?;
     ensure!(memory % std::mem::align_of::<AtomicU64>() == 0, "unaligned HUD size storage");
-    let (virtual_width, virtual_height) = larp_hle::modules::d3d12x::selected_virtual_size(output)
-        .context("HUD dimensions exceed supported texture limits")?;
+    let (virtual_width, virtual_height) = size;
     // SAFETY: near_data gives this process a fresh aligned writable allocation.
     unsafe { (memory as *mut AtomicU64).write(AtomicU64::new(u64::from(virtual_width) | (u64::from(virtual_height) << 32))) };
     let mut changes = Vec::with_capacity(REFERENCES.len());
@@ -192,6 +202,9 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
             return Err(error.into());
         }
         applied += 1;
+    }
+    if !live {
+        return Ok(());
     }
     // The title normally rebuilds these resources only when its legacy UI
     // flag changes. This checked stub can request the same path for a size
