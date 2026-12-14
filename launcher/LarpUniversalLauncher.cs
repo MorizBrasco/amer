@@ -386,7 +386,7 @@ namespace AmerLauncher
             new SettingDef("gamma", "Gamma", "Display gamma (default 15).", "Graphics", new[] { "default", "0","1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16","17","18","19","20","21","22","23","24","25","26","27","28","29","30" }),
             new SettingDef("first_person", "First-Person View", "Enable first-person mode (or F7 in-game).", "Graphics", SWITCH),
             new SettingDef("hud_scale", "HUD Scale", "Radar and HUD scale.", "Graphics", new[] { "default", "50%", "75%", "100%", "125%", "150%" }),
-            new SettingDef("hud_placement", "HUD Placement", "Radar placement on ultrawide screens.", "Graphics", new[] { "default", "centered", "screen edges" }),
+            new SettingDef("hud_placement", "HUD Placement", "On 16:10, choose a centered 16:9 HUD area or use the full display. Restart to apply on 16:10. On native ultrawide, this controls radar placement.", "Graphics", new[] { "centered", "screen edges" }),
             new SettingDef("language", "In-Game Menu Language", "Language for F10 menu and overlay.", "Graphics", new[] { "default", "en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it" })
         };
 
@@ -1671,7 +1671,7 @@ namespace AmerLauncher
             _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 33.333f));
             _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 33.334f));
 
-            List<string> resItems = new List<string> { string.Format("{0}x{1}", _nativeRes.Width, _nativeRes.Height), "1920x1080", "2560x1440", "3440x1440", "3840x2160", "1664x936", "1280x720" }
+            List<string> resItems = new List<string> { string.Format("{0}x{1}", _nativeRes.Width, _nativeRes.Height), "1920x1080", "1920x1200", "2560x1440", "2560x1600", "3440x1440", "3840x2160", "3840x2400", "5120x1440", "1664x936", "1680x1050", "1280x720", "1280x800" }
                 .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             _qRes = new ModernDropdown(resItems, _dpi, 186, true);
             _qRt = new ToggleSwitch(_dpi);
@@ -2162,15 +2162,21 @@ namespace AmerLauncher
 
             if (useSeg)
             {
+                string defaultChoice = def.Choices[0];
                 SegmentedControl seg = new SegmentedControl(def.Choices, _dpi) { Pal = _pal };
                 seg.SelectedChanged += (s, e) =>
                 {
-                    row.IsModified = !string.Equals(seg.SelectedValue, "default", StringComparison.OrdinalIgnoreCase);
+                    row.IsModified = !string.Equals(seg.SelectedValue, defaultChoice, StringComparison.OrdinalIgnoreCase);
                     row.Invalidate();
-                    persist(seg.SelectedValue);
+                    persist(row.IsModified ? seg.SelectedValue : "default");
                 };
                 row.GetValue = () => seg.SelectedValue;
-                row.SetValue = (v) => { seg.SelectedValue = string.IsNullOrEmpty(v) ? "default" : v; row.IsModified = !string.Equals(seg.SelectedValue, "default", StringComparison.OrdinalIgnoreCase); row.Invalidate(); };
+                row.SetValue = (v) =>
+                {
+                    seg.SelectedValue = def.Choices.FirstOrDefault(c => string.Equals(c, v, StringComparison.OrdinalIgnoreCase)) ?? defaultChoice;
+                    row.IsModified = !string.Equals(seg.SelectedValue, defaultChoice, StringComparison.OrdinalIgnoreCase);
+                    row.Invalidate();
+                };
                 row.AttachControl(seg);
             }
             else

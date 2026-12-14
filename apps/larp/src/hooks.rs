@@ -274,7 +274,7 @@ pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -
     total.next_multiple_of(2 << 20) as u32
 }
 
-const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(crate) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
@@ -344,6 +344,7 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
 /// and pool together before changing the mapped image or starting title threads.
 pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
     anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
+    let wide = !crate::aspect_16_10::supported(output);
     let mode = base + 0x0615_c100;
     let scale = base + 0x028f_1e7e;
     let (pool, stock_pool) = if series_s {
@@ -354,10 +355,10 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
     // SAFETY: the caller holds the mapped retail image, identified above.
     unsafe {
         let stock_mode = (mode as *const [u8; 16]).read_unaligned();
-        anyhow::ensure!(blake3::hash(&stock_mode).to_hex().as_str() ==
+        anyhow::ensure!(!wide || blake3::hash(&stock_mode).to_hex().as_str() ==
             "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf", "unexpected SDR mode");
         let stock_scale = (2.0f32 / 3.0).to_le_bytes();
-        anyhow::ensure!((scale as *const [u8; 4]).read_unaligned() == stock_scale, "unexpected temporal scale");
+        anyhow::ensure!(!wide || (scale as *const [u8; 4]).read_unaligned() == stock_scale, "unexpected temporal scale");
         anyhow::ensure!((pool as *const [u8; 5]).read_unaligned() == stock_pool, "unexpected UI pool");
         let copy = base + SETTINGS_COPY as usize;
         let cave = base + SETTINGS_CAVE as usize;
@@ -373,8 +374,10 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
         new_pool[1..].copy_from_slice(&ui_pool_bytes_for_layout(legacy, output).to_le_bytes());
         larp_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
         larp_loader::patch(copy, &stock_copy, &jump)?;
-        larp_loader::patch(mode, &stock_mode, &new_mode)?;
-        larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
+        if wide {
+            larp_loader::patch(mode, &stock_mode, &new_mode)?;
+            larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
+        }
         if let Some(address) = crate::hud_virtual::pool_address() {
             // A live resize may temporarily need the previous layout's pool.
             // The title's assert assumes the pool is within 2 MiB of the

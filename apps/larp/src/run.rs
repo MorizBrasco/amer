@@ -224,7 +224,18 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
+        if crate::aspect_16_10::supported(res) {
+            let edges = larp_gpu::hud_layout::selected_edges();
+            let ui = if edges { (3840, 2400) } else { (3840, 2160) };
+            crate::aspect_16_10::install(&image, &hash, res)?;
+            crate::hud_virtual::install_fixed(image.base(), &hash, &original, ui)?;
+            // SAFETY: the mapped image is live and no title thread has started.
+            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, ui)? };
+            let _ = larp_core::NATIVE_16_10_UI.set(ui);
+            let _ = larp_core::NATIVE_OUTPUT.set(res);
+            let layout = if edges { "screen edges" } else { "centered 16:9" };
+            println!("resolution     native 16:10 {}x{}, HUD {layout} ({}x{})", res.0, res.1, ui.0, ui.1);
+        } else if matches!(res, (3440, 1440) | (5120, 1440)) {
             let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
@@ -272,7 +283,7 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
-    if larp_hle::modules::d3d12x::virtual_hud()
+    if crate::hud_virtual::stage_address().is_some()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
         && crate::hooks::frame_reset_for_hud(image.base(), &mode)

@@ -19,3 +19,6 @@ pub use policy::{PolicyError, ensure_outside_repo};
 
 /// Native ultrawide output selected and verified by the runner before GPU startup.
 pub static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// The UI plane size installed for native 16:10 output. A 16:9 plane is centered at composition.
+pub static NATIVE_16_10_UI: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();

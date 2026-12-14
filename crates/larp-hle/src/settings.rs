@@ -74,6 +74,9 @@ impl Opt {
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
         match self.def.when {
+            _ if self.def.target == Target::HudPlacement && larp_core::NATIVE_16_10_UI.get().is_some() => {
+                When::Start("16:10 HUD placement selects the interface plane size at startup")
+            }
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && larp_gpu::hud_layout::virtual_hud() =>
             {
@@ -1006,7 +1009,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 if (w, h) != (3840, 2160) {
                     write(block, 0x638, Kind::Bool, 1.0);
-                    let active = if larp_gpu::hud_layout::virtual_hud() {
+                    let active = if let Some(&ui) = larp_core::NATIVE_16_10_UI.get() {
+                        Some(ui)
+                    } else if larp_gpu::hud_layout::virtual_hud() {
                         larp_gpu::hud_layout::active_virtual_size()
                     } else {
                         None
@@ -1340,6 +1345,13 @@ mod tests {
                 .map(|idx| size_of(res.choices[idx].value))
         };
         assert_eq!(parsed_dims("2560x1440"), Some((2560, 1440)));
+        for (text, size) in [
+            ("3840x2400", (3840, 2400)), ("2560x1600", (2560, 1600)),
+            ("1920x1200", (1920, 1200)), ("1680x1050", (1680, 1050)),
+            ("1280x800", (1280, 800)),
+        ] {
+            assert_eq!(parsed_dims(text), Some(size));
+        }
         assert_eq!(parsed_dims("1440p"), Some((2560, 1440)));
         assert_eq!(parsed_dims("1080P"), Some((1920, 1080)));
         assert_eq!(parsed_dims("936p"), Some((1664, 936)));
