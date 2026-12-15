@@ -83,27 +83,81 @@ fn builder_runs() -> bool {
 pub(crate) enum Role {
     /// Resolves the diffuse light.
     Resolve,
+    /// Checkerboard `_CB` variant of `CS_ScreenProbes_TemporalResolve`, whose
+    /// diffuse output is at `(1, 184)` instead of `(1, 176)`.
+    ResolveCb,
     /// Keeps the light visible surfaces send out.
     Radiance,
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
+    /// Spatially filters the alpha light froxels (`CS_SpatialFilterAlpha`,
+    /// 32x16x64 R11G11B10F read by glass, smoke, particles, air).
+    Alpha,
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Bounds missed screen-space reflections (`CS_ResolveScreenSpace`) by
+    /// the visible/room light so interiors are not flooded with outdoor sky.
+    Reflection,
+    /// Bounds the final full-res R9G9B9E5 reflection resolve outputs
+    /// (`CS_TemporalResolve2_Opaque`, `CS_TemporalResolve1_Opaque`,
+    /// `CS_TemporalResolveOpaque`, `CS_TemporalResolve1_Alpha`) that lighting
+    /// actually reads (including rough/cloth reflections and 1px seam edges).
+    /// `0` = Resolve2_Opaque, `1` = Resolve1_Opaque/Alpha, `2` = ResolveOpaque.
+    TemporalReflect(u8),
+    /// Bounds the particle light atlas (`ptfx_CS_lightAtlas*`) by the room's
+    /// slow average light so indoor dust motes do not receive un-occluded sky.
+    Particles,
+}
+
+impl Role {
+    pub(crate) const fn is_resolve(self) -> bool {
+        matches!(self, Self::Resolve | Self::ResolveCb)
+    }
+
+    const fn log_bit(self) -> u32 {
+        match self {
+            Self::Resolve => 1 << 0,
+            Self::ResolveCb => 1 << 1,
+            Self::Radiance => 1 << 2,
+            Self::Air => 1 << 3,
+            Self::Alpha => 1 << 4,
+            Self::Miss => 1 << 5,
+            Self::Reflection => 1 << 6,
+            Self::TemporalReflect(0) => 1 << 7,
+            Self::TemporalReflect(1) => 1 << 8,
+            Self::TemporalReflect(_) => 1 << 9,
+            Self::Particles => 1 << 10,
+        }
+    }
 }
 
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
     let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
-    if has(b"CS_ScreenProbes_TemporalResolve") {
+    if has(b"CS_ScreenProbes_TemporalResolve_CB") {
+        Some(Role::ResolveCb)
+    } else if has(b"CS_ScreenProbes_TemporalResolve") {
         Some(Role::Resolve)
     } else if has(b"CS_CacheScreenSpaceRadiance") {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
     } else if is_miss(container) {
         Some(Role::Miss)
+    } else if has(b"CS_ResolveScreenSpace") {
+        Some(Role::Reflection)
+    } else if has(b"CS_TemporalResolve2_Opaque") {
+        Some(Role::TemporalReflect(0))
+    } else if has(b"CS_TemporalResolve1_Opaque") || has(b"CS_TemporalResolve1_Alpha") {
+        Some(Role::TemporalReflect(1))
+    } else if has(b"CS_TemporalResolveOpaque") {
+        Some(Role::TemporalReflect(2))
+    } else if has(b"ptfx_CS_lightAtlas") {
+        Some(Role::Particles)
     } else {
         None
     }
@@ -121,10 +175,26 @@ fn is_miss(container: &[u8]) -> bool {
 /// and reads the scene's depth, and where the other writes the light of
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
+pub(crate) const LIGHT_CB: (u8, u32) = (1, 184);
+pub(crate) const SPECULAR_PACKED: (u8, u32) = (1, 152);
+pub(crate) const SPECULAR_TRANS_PACKED: (u8, u32) = (1, 160);
+pub(crate) const SPECULAR_TRANS: (u8, u32) = (1, 168);
+pub(crate) const SPECULAR: (u8, u32) = (1, 192);
+pub(crate) const SPECULAR_2_UNPACKED: (u8, u32) = (1, 200);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where `CS_SpatialFilterAlpha` writes the filtered alpha light froxels (32x16x64, R11G11B10F).
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
+/// Where screen-space reflections are written (`CS_ResolveScreenSpace`).
+pub(crate) const REFLECTION: (u8, u32) = (1, 128);
+/// Final full-res R9G9B9E5 reflection outputs written by `CS_TemporalResolve*`.
+pub(crate) const REFLECTED: [(u8, u32); 2] = [(1, 128), (1, 144)];
+pub(crate) const REFLECTED_1: [(u8, u32); 2] = [(1, 136), (1, 152)];
+pub(crate) const REFLECTED_PLAIN: [(u8, u32); 2] = [(1, 120), (1, 136)];
+/// Where the particle light atlas is written (`ptfx_CS_lightAtlas*`, R9G9B9E5 as uint).
+pub(crate) const PARTICLE_LIGHT: (u8, u32) = (1, 104);
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -285,7 +355,7 @@ pub(crate) fn miss_replaced() -> bool {
 /// builder rests count as frames without rays, as for `LARP_AMBIENT`.
 fn runs(role: Role, any: bool, estimate: bool, builder: bool, band: bool) -> bool {
     if builder {
-        band && estimate && matches!(role, Role::Resolve | Role::Radiance)
+        band && estimate && matches!(role, Role::Resolve | Role::ResolveCb | Role::Radiance)
     } else {
         any
     }
@@ -492,11 +562,11 @@ fn chroma_scrub_cell() -> &'static AtomicBool {
     ON.get_or_init(|| AtomicBool::new(chroma_scrub_for(std::env::var_os("LARP_AMBIENT_CHROMA_SCRUB").as_deref())))
 }
 
-/// Opt-in chromatic probe-garbage scrub (`LARP_AMBIENT_CHROMA_SCRUB=1`; off
-/// by default): drops acid-green and electric-cyan spikes left by unbuilt or
-/// stale screen probes on thin foliage edges while preserving neutral daylight,
-/// blue sky, coastal/deep water tones, warm lighting, and natural foliage
-/// bounce.
+/// Chromatic probe-garbage scrub (default ON; opt-out via
+/// `LARP_AMBIENT_CHROMA_SCRUB=0`): drops magenta, violet, acid-green,
+/// electric-cyan, and chartreuse/lime spikes left by unbuilt or stale screen
+/// probes in No-RT mode while preserving neutral daylight, blue sky,
+/// coastal/deep water tones, warm lighting, and natural foliage bounce.
 fn chroma_scrub() -> bool {
     chroma_scrub_cell().load(AtomicOrdering::Relaxed)
 }
@@ -507,7 +577,29 @@ pub(crate) fn set_chroma_scrub_live(on: bool) {
 }
 
 fn chroma_scrub_for(env: Option<&std::ffi::OsStr>) -> bool {
-    env.is_some_and(|v| v == "1")
+    !env.is_some_and(|v| v == "0")
+}
+
+/// The most missed reflections / resolve specular UAVs may carry, as a multiple
+/// of the surrounding light (`LARP_AMBIENT_REFLECTION=<multiple>`, default 1.5;
+/// `0`: off). Indoors, `filter_reflection` further tightens this to `0.25x`.
+fn reflection_clamp() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| match std::env::var("LARP_AMBIENT_REFLECTION") {
+        Ok(set) => set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v >= 0.0).unwrap_or(1.5),
+        Err(_) => 1.5,
+    })
+}
+
+/// The most the particle light atlas (`ptfx_CS_lightAtlas*`) may carry, as a
+/// multiple of the slow room average light (`LARP_AMBIENT_PARTICLES=<multiple>`,
+/// default 1.5; `0`: off).
+fn particles_clamp() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| match std::env::var("LARP_AMBIENT_PARTICLES") {
+        Ok(set) => set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v >= 0.0).unwrap_or(1.5),
+        Err(_) => 1.5,
+    })
 }
 
 /// A factor from a variable or a live line: empty is `default`, anything
@@ -649,7 +741,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=19, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=21, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -664,17 +756,33 @@ cbuffer Set : register(b0) {
     float hue; float self_k;
     float calm; float knee;
     float night;
+    float refl; float particles;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
 // light at each of the 25 places of a cell the keep reads (x) and the light
-// the raise left there (yzw; all 0: never written).
+// the raise left there (yzw; all 0: never written), and at ROOM_IN the
+// near-surface room mean (rgb) + upper-half sky openness (a).
 #define SHARES (2 * CELLS + 1)
+#define ROOM_IN (SHARES + 25 * CELLS)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+float3 unpack(uint v) {
+    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
+}
+uint pack(float3 c) {
+    c = clamp(c, 0.0, 65408.0);
+    float top = max(c.r, max(c.g, c.b));
+    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
+    float scale = exp2(float(24 - e));
+    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
+    uint3 m = min(uint3(c * scale + 0.5), 511u);
+    return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+}
 
 // The share of `level` given in a scene as bright as the slow mean says
 // (`knee`): all of it in the dark, half where the mean is `knee`, less in
@@ -691,6 +799,35 @@ float3 seen(int2 p, float2 size) {
     float z = min(near / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
+}
+
+// Bilinear interpolation of `seen_there` across the coarse (PX, PY) probe grid.
+float3 sample_seen_there(float2 uv) {
+    float2 g = clamp(uv * float2(PX, PY) - 0.5, float2(0.0, 0.0), float2(PX - 1, PY - 1));
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float3 acc = 0.0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = min(g0 + int2(k & 1, k >> 1), int2(PX - 1, PY - 1));
+        uint at0 = (q.y * PX + q.x) * 3;
+        float3 s = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        float w = (k & 1 ? f.x : 1.0 - f.x) * (k >> 1 ? f.y : 1.0 - f.y);
+        acc += w * s;
+    }
+    return acc;
+}
+
+// 5-rule chromatic probe-garbage detector (ported from AURA v1.1.0):
+// catches NaN/Inf, magenta/pink, electric violet, acid green, electric cyan,
+// and chartreuse/lime spikes from uninitialized/aliased probe memory in No-RT.
+bool is_probe_garbage(float3 c) {
+    if (any(isnan(c)) || any(isinf(c))) return true;
+    if (c.g < 0.78 * min(c.r, c.b) && max(c.r, c.b) > 0.015) return true;
+    if (c.b > 3.5 * c.g && c.b > 1.35 * c.r && c.b > 0.015) return true;
+    if (c.g > 1.42 * max(c.r, c.b) && c.g > 0.015) return true;
+    if (c.r < 0.30 * min(c.g, c.b) && c.g > 0.85 * c.b && max(c.g, c.b) > 0.015) return true;
+    if (c.b < 0.25 * min(c.r, c.g) && c.g > 0.88 * c.r && max(c.r, c.g) > 0.04) return true;
+    return false;
 }
 
 #ifdef KEEP
@@ -727,10 +864,35 @@ void keep(uint3 at : SV_DispatchThreadID) {
 [numthreads(1, 1, 1)]
 void mean() {
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    float3 near_sum = 0;
+    float near_n = 0;
+    float sky_top = 0;
+    float valid_top = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        float3 rgb = cells[i].rgb;
+        sum += rgb;
+        float4 pos = cells[CELLS + 1 + i];
+        if (pos.w > 0.0) {
+            if (pos.z < 40.0) {
+                near_sum += rgb;
+                near_n += 1.0;
+            }
+            if (i < CELLS / 2) {
+                valid_top += 1.0;
+                if (pos.z > 40.0) sky_top += 1.0;
+            }
+        }
+    }
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+
+    float3 near_now = near_n > 0.0 ? (near_sum / near_n) : now;
+    float open_now = valid_top > 0.0 ? (sky_top / valid_top) : 1.0;
+    float4 was_in = cells[ROOM_IN];
+    float3 near_rgb = was.a > 0.0 ? lerp(was_in.rgb, near_now, follow) : near_now;
+    float open_val = was.a > 0.0 ? lerp(was_in.a, open_now, follow) : open_now;
+    cells[ROOM_IN] = float4(near_rgb, open_val);
 }
 #endif
 
@@ -810,12 +972,14 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
-    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-    uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float3 seen_there = sample_seen_there((float2(at.xy) + 0.5) / float2(w, h));
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
+    if (chroma_scrub != 0 && is_probe_garbage(c)) {
+        scattered[at] = 0.0;
+        return;
+    }
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
 }
@@ -872,6 +1036,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    if (chroma_scrub != 0 && is_probe_garbage(was)) was = 0.0;
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -903,6 +1068,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    if (chroma_scrub != 0 && is_probe_garbage(was)) was = 0.0;
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -911,18 +1077,6 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
 
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
-float3 unpack(uint v) {
-    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
-}
-uint pack(float3 c) {
-    c = clamp(c, 0.0, 65408.0);
-    float top = max(c.r, max(c.g, c.b));
-    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
-    float scale = exp2(float(24 - e));
-    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
-    uint3 m = min(uint3(c * scale + 0.5), 511u);
-    return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
-}
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -995,15 +1149,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // a faint violet by the line above. The sky's light keeps green above
     // 0.4x blue, sunsets keep blue low, so neither is touched.
     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
-    if (chroma_scrub != 0) {
-        // Opt-in chromatic probe-garbage scrub (`LARP_AMBIENT_CHROMA_SCRUB=1`):
-        // acid-green (> 2.5x max(r, b)) and electric-cyan (r < 0.35 * min(g, b))
-        // spikes left by unbuilt/stale screen probes on thin foliage edges.
-        // Daylight, blue sky, coastal/deep water tones, warm sunset/lamp light,
-        // and natural foliage bounce stay within these channel ratios.
-        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
-        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
-    }
+    if (chroma_scrub != 0 && is_probe_garbage(was)) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -1035,17 +1181,126 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
 }
 #endif
+
+#if defined(REFLECTION) || defined(REFLECTION_PACKED)
+float3 filter_reflection(uint2 xy, uint w, uint h, float3 c, inout bool changed) {
+    float3 seen_there = sample_seen_there((float2(xy) + 0.5) / float2(w, h));
+    float3 avg = cells[CELLS].rgb;
+    float4 room_in = cells[ROOM_IN];
+    float indoor = 1.0 - smoothstep(0.12, 0.35, room_in.a);
+    float room_luma = dot(avg, LUMA);
+    float seen_luma = dot(seen_there, LUMA);
+    float3 near_avg = room_in.rgb;
+    float near_luma = dot(near_avg, LUMA);
+    // Outdoors, keep reflections anchored to local surface luminance (with a 0.25x
+    // global floor) so shaded cars/clothes under canopies do not inherit full-sun
+    // parking lot luminance as bright 1px white seam outlines or glowing shirts.
+    float out_ref_luma = max(seen_luma, room_luma * 0.25);
+    float in_ref_luma = min(near_luma, max(seen_luma, near_luma * 0.35));
+    float ref_luma = lerp(out_ref_luma, in_ref_luma, indoor);
+    float3 out_room = seen_luma > room_luma * 0.25 ? seen_there : avg;
+    float3 in_room = seen_luma < near_luma ? seen_there : near_avg;
+    float3 room = lerp(out_room, in_room, indoor);
+    float eff_refl = lerp(refl, min(refl, 0.25), indoor);
+    float cap = constant > 0.0 ? constant : max(ref_luma * eff_refl, 1e-6);
+
+    if (chroma_scrub != 0 && is_probe_garbage(c)) {
+        c = 0.0;
+        changed = true;
+    }
+    if (indoor > 0.0 && constant == 0.0) {
+        float rg = max(c.r, c.g);
+        float blue_excess = saturate((c.b - rg) / max(c.b, 1e-4));
+        float room_rg = max(near_avg.r, near_avg.g);
+        float room_blue = saturate((near_avg.b - room_rg) / max(near_avg.b, 1e-4));
+        float sky_tint = saturate((blue_excess - room_blue) * 3.0) * indoor;
+        if (sky_tint > 0.0) {
+            float has0 = dot(c, LUMA);
+            float near_has = max(near_luma, 1e-6);
+            float3 tinted = near_avg * (has0 / near_has);
+            c = lerp(c, tinted * 0.35, sky_tint);
+            changed = true;
+        }
+    }
+    float has = dot(c, LUMA);
+    if (has > cap) {
+        float t = max(saturate((has - cap) / max(has, 1e-6)), indoor * 0.85);
+        float3 scaled = c * (cap / has);
+        float room_has = dot(room, LUMA);
+        float3 neutral = constant > 0.0 ? float3(1.0, 0.98, 0.94) * cap : (room_has > 1e-6 ? room * (cap / room_has) : 0.0);
+        c = lerp(scaled, neutral, t);
+        changed = true;
+    }
+    return c;
+}
+#endif
+
+#ifdef REFLECTION
+RWTexture2D<float3> reflection_tex : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void clamp_reflection(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflection_tex.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float3 orig = reflection_tex[at.xy];
+    bool changed = any(isnan(orig)) || any(isinf(orig)) || orig.r < 0.0 || orig.g < 0.0 || orig.b < 0.0;
+    float3 c = changed ? (any(isnan(orig)) || any(isinf(orig)) ? 0.0 : max(orig, 0.0)) : orig;
+    c = filter_reflection(at.xy, w, h, c, changed);
+    if (changed) reflection_tex[at.xy] = c;
+}
+#endif
+
+#ifdef REFLECTION_PACKED
+RWTexture2D<uint> reflection_u32 : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void clamp_reflection_u32(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflection_u32.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    uint raw = reflection_u32[at.xy];
+    if (raw == 0u) return;
+    bool changed = false;
+    float3 c = filter_reflection(at.xy, w, h, unpack(raw), changed);
+    if (changed) reflection_u32[at.xy] = pack(c);
+}
+#endif
+
+#ifdef PARTICLES
+RWTexture2D<uint> particle_light : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void clamp_particles(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    particle_light.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    uint raw = particle_light[at.xy];
+    if (raw == 0u) return;
+    float3 avg = cells[CELLS].rgb;
+    float room_luma = dot(avg, LUMA);
+    float cap = constant > 0.0 ? constant : max(room_luma * particles, 1e-6);
+    float3 c = unpack(raw);
+    float has = dot(c, LUMA);
+    if (has > cap) {
+        float t = saturate((has - cap) / max(has, 1e-6));
+        float3 scaled = c * (cap / has);
+        float3 neutral = constant > 0.0 ? float3(1.0, 0.98, 0.94) * cap : (room_luma > 1e-6 ? avg * (cap / room_luma) : 0.0);
+        particle_light[at.xy] = pack(lerp(scaled, neutral, t));
+    }
+}
+#endif
 "#;
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
 /// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 19;
+const WORDS: usize = 21;
 const MOST: usize = 9;
 const LEAST: usize = 13;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -1059,6 +1314,9 @@ struct Pass {
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
     bound: Option<ID3D12PipelineState>,
+    reflection: ID3D12PipelineState,
+    reflection_u32: ID3D12PipelineState,
+    particles: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -1094,6 +1352,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
+    let reflection = pipeline("REFLECTION", s!("clamp_reflection"))?;
+    let reflection_u32 = pipeline("REFLECTION_PACKED", s!("clamp_reflection_u32"))?;
+    let particles = pipeline("PARTICLES", s!("clamp_particles"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -1105,6 +1366,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         air,
         reflect,
         bound,
+        reflection,
+        reflection_u32,
+        particles,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -1326,6 +1590,16 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    /// Optional packed specular/caustic UAV bound alongside [`LIGHT`] in [`Role::Resolve`] (R9G9B9E5 as uint).
+    pub(crate) specular_packed: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    /// Optional unpacked specular/caustic UAV bound alongside [`LIGHT`] in [`Role::Resolve`] (R11G11B10F).
+    pub(crate) specular: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    /// Optional packed secondary specular / sheen / translucent UAV at (1, 160) (R9G9B9E5 as uint).
+    pub(crate) specular_trans_packed: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    /// Optional unpacked secondary specular / sheen / translucent UAV at (1, 168) (R11G11B10F).
+    pub(crate) specular_trans: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    /// Optional unpacked primary specular UAV at (1, 200) (R11G11B10F).
+    pub(crate) specular_unpacked2: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -1465,7 +1739,8 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     for (to, v) in words.iter_mut().zip([share, sky, gathered]) {
         *to = v.to_bits();
     }
-    // bound_light reads `hue` and `knee` too.
+    // bound_light reads `chroma_scrub`, `hue`, and `knee` too.
+    words[12] = u32::from(chroma_scrub());
     words[14] = hue().to_bits();
     words[17] = knee().to_bits();
     let l = &list.list;
@@ -1569,16 +1844,31 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
         return false;
     }
-    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
+    if matches!(role, Role::Air | Role::Alpha) && (constant > 0.0 || air() == 0.0) {
         return false;
     }
-    static SAID: Mutex<u32> = Mutex::new(0);
-    {
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 5 {
-            *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
-        }
+    if matches!(role, Role::Reflection | Role::TemporalReflect(_)) && reflection_clamp() == 0.0 {
+        return false;
+    }
+    if role == Role::Particles && particles_clamp() == 0.0 {
+        return false;
+    }
+    static SAID_ROLES: AtomicU32 = AtomicU32::new(0);
+    let bit = role.log_bit();
+    if SAID_ROLES.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        tracing::info!(
+            ?role,
+            size = ?views.size,
+            slices = views.slices,
+            spec_u32 = views.specular_packed.is_some(),
+            spec_f32 = views.specular.is_some(),
+            spec_t_u32 = views.specular_trans_packed.is_some(),
+            spec_t_f32 = views.specular_trans.is_some(),
+            spec2_f32 = views.specular_unpacked2.is_some(),
+            level,
+            constant,
+            "a stand-in for the indirect light"
+        );
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
@@ -1602,6 +1892,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[16] = calm().to_bits();
     words[17] = knee().to_bits();
     words[18] = night().to_bits();
+    words[19] = reflection_clamp().to_bits();
+    words[20] = particles_clamp().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1625,8 +1917,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
-            Role::Resolve => {
+            Role::Air | Role::Alpha => {
+                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
+            }
+            Role::Resolve | Role::ResolveCb => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 12, 1);
@@ -1634,6 +1928,28 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     gathered_for(views, false);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if reflection_clamp() > 0.0 {
+                    if let Some(spec_u32) = views.specular_packed {
+                        l.SetComputeRootDescriptorTable(2, spec_u32);
+                        run(&pass.reflection_u32, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    }
+                    if let Some(spec) = views.specular {
+                        l.SetComputeRootDescriptorTable(2, spec);
+                        run(&pass.reflection, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    }
+                    if let Some(spec_t_u32) = views.specular_trans_packed {
+                        l.SetComputeRootDescriptorTable(2, spec_t_u32);
+                        run(&pass.reflection_u32, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    }
+                    if let Some(spec_t) = views.specular_trans {
+                        l.SetComputeRootDescriptorTable(2, spec_t);
+                        run(&pass.reflection, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    }
+                    if let Some(spec2) = views.specular_unpacked2 {
+                        l.SetComputeRootDescriptorTable(2, spec2);
+                        run(&pass.reflection, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    }
+                }
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
@@ -1647,6 +1963,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+            }
+            Role::Reflection => {
+                run(&pass.reflection, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+            }
+            Role::TemporalReflect(_) => {
+                run(&pass.reflection_u32, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+            }
+            Role::Particles => {
+                run(&pass.particles, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
     }

@@ -157,6 +157,14 @@ pub fn set(mode: Mode) {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
+    let raw_wanted = WANTED.load(Relaxed);
+    if crate::xefg::on() && !reflex_with_xefg() {
+        return if raw_wanted != Mode::Off as u8 {
+            "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
+        } else {
+            String::new()
+        };
+    }
     let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
         return larp_core::i18n::text("status.reflex_next_frame").to_owned();
@@ -170,13 +178,43 @@ pub fn status() -> String {
     }
 }
 
-/// The calls while the mode is on. A change of what is asked for is given
-/// to the driver first.
-/// The mode asked for; at least on while Streamline generates frames,
-/// which needs Reflex.
+/// `LARP_REFLEX_WITH_XEFG=1` overrides the automatic pause of NVAPI Reflex while
+/// Intel XeSS Frame Generation (which runs its own XeLL pacer and multiplies
+/// DXGI presents) is active.
+fn reflex_with_xefg() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_REFLEX_WITH_XEFG").is_some_and(|v| v == "1"))
+}
+
+fn effective_wanted(wanted: u8, xefg_on: bool, allow_with_xefg: bool, slfg_promote: bool) -> u8 {
+    if xefg_on && !allow_with_xefg {
+        Mode::Off as u8
+    } else if wanted == Mode::Off as u8 && slfg_promote {
+        Mode::On as u8
+    } else {
+        wanted
+    }
+}
+
+/// Effective Reflex mode:
+/// - While Intel XeSS FG is active (running its own XeLL pacer on a proxy swap
+///   chain), pause raw NVAPI Reflex so the two sleepers do not fight over
+///   mismatched DXGI present counts (#224).
+/// - While Streamline DLSS Frame Generation is live, promote `Off` to `On`
+///   because DLSS-G requires Reflex.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
-    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+    let xefg_on = crate::xefg::on();
+    let allow_with_xefg = xefg_on && reflex_with_xefg();
+    if xefg_on && !allow_with_xefg && wanted != Mode::Off as u8 {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                "Reflex: paused while XeSS frame generation uses Intel XeLL (set LARP_REFLEX_WITH_XEFG=1 to force both)"
+            );
+        }
+    }
+    effective_wanted(wanted, xefg_on, allow_with_xefg, crate::slfg::live() && crate::dlssfg::asked_count() != 0)
 }
 
 fn api() -> Option<&'static Api> {
@@ -615,7 +653,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sleep_enabled;
+    use super::{Mode, effective_wanted, parse_sleep_enabled};
 
     #[test]
     fn reflex_sleep_defaults_on_and_honors_disable_values() {
@@ -627,5 +665,14 @@ mod tests {
         assert!(!parse_sleep_enabled(Some("off")));
         assert!(!parse_sleep_enabled(Some("FALSE")));
         assert!(!parse_sleep_enabled(Some(" no ")));
+    }
+
+    #[test]
+    fn effective_wanted_pauses_nvapi_reflex_while_xefg_is_active_unless_forced() {
+        assert_eq!(effective_wanted(Mode::On as u8, true, false, false), Mode::Off as u8);
+        assert_eq!(effective_wanted(Mode::Boost as u8, true, false, true), Mode::Off as u8);
+        assert_eq!(effective_wanted(Mode::On as u8, true, true, false), Mode::On as u8);
+        assert_eq!(effective_wanted(Mode::Off as u8, false, false, true), Mode::On as u8);
+        assert_eq!(effective_wanted(Mode::Boost as u8, false, false, false), Mode::Boost as u8);
     }
 }

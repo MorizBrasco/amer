@@ -3995,7 +3995,8 @@ fn create() -> windows::core::Result<Host> {
         }
         // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
         // loaded before the device. Unset, nothing of it is loaded or run.
-        if crate::slfg::backend_streamline() {
+        // Skipped when Intel XeSS FG owns the swap chain.
+        if !crate::xefg::on() && crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
         tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
@@ -4033,7 +4034,7 @@ fn create() -> windows::core::Result<Host> {
             .flatten();
         // With Streamline's frame generation the direct queue is made through
         // its device proxy (the native queue behind it is ours to submit on).
-        let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
+        let queue: ID3D12CommandQueue = match (!crate::xefg::on()).then(|| crate::slfg::device_made(&device)).flatten() {
             Some(queue) => queue,
             None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -16584,7 +16585,7 @@ const BUFFERS: u32 = 3;
 /// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
 /// frame generation owns it (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if !crate::xefg::on() && crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -19397,10 +19398,12 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        // Streamline's frame generation (`crate::slfg`): the swap chain is
-        // its own and generates at our present; larp's own stays out.
-        let streamline = crate::slfg::live();
+        // Streamline's (`crate::slfg`) and XeSS's (`crate::xefg`) frame generation:
+        // their swap chain generates at our present; larp's own stays out.
+        let xefg = crate::xefg::presents();
+        let streamline = !xefg && crate::slfg::live();
         if !streamline
+            && !xefg
             && crate::dlssfg::present(
                 self,
                 &p.swap_chain,
@@ -19476,6 +19479,28 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
             }
+            if xefg {
+                let hudless_copy = crate::hudless::presented(&shown.texture);
+                let hudless_tag = if let Some(ref h) = hudless_copy {
+                    Some((&h.texture, D3D12_RESOURCE_STATE_COPY_DEST))
+                } else if !over.is_empty() {
+                    let hudless_state = if whole {
+                        D3D12_RESOURCE_STATE_COPY_SOURCE
+                    } else {
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                    };
+                    Some((texture, hudless_state))
+                } else {
+                    None
+                };
+                if let Some(lease) = crate::xefg::tag(list, hudless_tag, [own.0, own.1]) {
+                    copy.hold(Box::new(lease));
+                    if let Some(h) = hudless_copy {
+                        copy.hold(Box::new(h));
+                    }
+                }
+            }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
@@ -19544,6 +19569,9 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
+                if xefg {
+                    crate::xefg::before_present();
+                }
                 // On the present queue: in this present's turn, until the
                 // signal behind it.
                 let turn = crate::present_queue::get().map(|own| own.present());
@@ -19561,6 +19589,9 @@ impl Host {
                 presented(p.swap_chain.Present(0, present_flags()));
                 if let Some(turn) = turn {
                     turn.presented();
+                }
+                if xefg {
+                    crate::xefg::after_present();
                 }
                 if streamline {
                     crate::slfg::after_present();
@@ -19664,27 +19695,33 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            // With Streamline's frame generation: through its factory proxy
-            // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
-            let swap_chain = match proxied {
-                Some(Ok(swap_chain)) => {
-                    crate::slfg::swap_chain_made(true, None);
-                    swap_chain
-                }
-                Some(Err(e)) => {
-                    crate::slfg::swap_chain_made(false, Some(&e));
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
-                }
-                // On a queue of its own if it can be (`crate::present_queue`).
-                None => {
-                    let queue = crate::present_queue::make(&self.device, self.is_discrete_nvidia())
-                        .map_or(&self.queues[crate::queues::GRAPHICS], |own| own.queue());
-                    factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
+            // Intel's XeSS frame generation swap chain when requested (`LARP_XESS_FG=2..4`),
+            // otherwise Streamline's factory proxy, else a plain swap chain.
+            let swap_chain = if let Some(intel) =
+                crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
+            {
+                intel
+            } else {
+                let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                    proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                });
+                match proxied {
+                    Some(Ok(swap_chain)) => {
+                        crate::slfg::swap_chain_made(true, None);
+                        swap_chain
+                    }
+                    Some(Err(e)) => {
+                        crate::slfg::swap_chain_made(false, Some(&e));
+                        factory
+                            .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?
+                    }
+                    // On a queue of its own if it can be (`crate::present_queue`).
+                    None => {
+                        let queue = crate::present_queue::make(&self.device, self.is_discrete_nvidia())
+                            .map_or(&self.queues[crate::queues::GRAPHICS], |own| own.queue());
+                        factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
+                    }
                 }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);

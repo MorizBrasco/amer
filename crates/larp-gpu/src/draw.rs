@@ -5148,7 +5148,7 @@ impl State {
         self.note_views(list, true, None);
         inc_dispatched();
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) {
-            let resolve = role == crate::ambient::Role::Resolve;
+            let resolve = role.is_resolve();
             if resolve {
                 ambient_count(0);
             }
@@ -5207,7 +5207,11 @@ impl State {
     }
 
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{
+            AIR, ALPHA, DEPTH, LIGHT, LIGHT_CB, MISS_DEPTH, MISS_LIGHT, MissNote, PARTICLE_LIGHT, RADIANCE,
+            REFLECTED, REFLECTED_1, REFLECTED_PLAIN, REFLECTION, Role, SPECULAR, SPECULAR_2_UNPACKED,
+            SPECULAR_PACKED, SPECULAR_TRANS, SPECULAR_TRANS_PACKED, Views,
+        };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -5300,9 +5304,16 @@ impl State {
         };
         let at = match role {
             Role::Resolve => LIGHT,
+            Role::ResolveCb => LIGHT_CB,
             Role::Radiance => RADIANCE,
             Role::Miss => MISS_LIGHT,
             Role::Air => AIR,
+            Role::Alpha => ALPHA,
+            Role::Reflection => REFLECTION,
+            Role::TemporalReflect(0) => REFLECTED[0],
+            Role::TemporalReflect(1) => REFLECTED_1[0],
+            Role::TemporalReflect(_) => REFLECTED_PLAIN[0],
+            Role::Particles => PARTICLE_LIGHT,
         };
         let scan = |kind: ResourceType, fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
             t.used
@@ -5316,6 +5327,17 @@ impl State {
             Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
                 scan(ResourceType::Uav, &|d| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26)
             }),
+            Role::TemporalReflect(kind) => {
+                let slots = match kind {
+                    0 => REFLECTED,
+                    1 => REFLECTED_1,
+                    _ => REFLECTED_PLAIN,
+                };
+                slots.iter().find_map(|&slot| {
+                    entry(ResourceType::Uav, slot)
+                        .filter(|(d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 42)
+                })
+            }
             _ => entry(ResourceType::Uav, at),
         };
         let picture_depth = |d: &D3D12_RESOURCE_DESC, of: &D3D12_RESOURCE_DESC| {
@@ -5334,7 +5356,7 @@ impl State {
                 && d.Width.abs_diff(of.Width * 2) <= 1
                 && u64::from(d.Height).abs_diff(u64::from(of.Height) * 2) <= 1
         };
-        if role == Role::Resolve
+        if role.is_resolve()
             && crate::ambient::neutral_level().is_some()
             && let Some((desc, handle)) = image.as_ref()
             && at_slot(at.0, at.1).is_some_and(|(v, ..)| match crate::descriptor::host::placed_texture(&v).unwrap_or(v) {
@@ -5346,15 +5368,17 @@ impl State {
             return true;
         }
         let depth = match role {
-            Role::Resolve => (if stencil_at(DEPTH) { None } else { entry(ResourceType::Srv, DEPTH) }).or_else(|| {
-                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
-                t.used
-                    .iter()
-                    .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
-                    .filter(|u| !stencil_at((u.slot, u.table_offset_dwords)))
-                    .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
-                    .find(|(d, _)| depth_like(d) && size == Some((d.Width, d.Height)))
-            }),
+            Role::Resolve | Role::ResolveCb => {
+                (if stencil_at(DEPTH) { None } else { entry(ResourceType::Srv, DEPTH) }).or_else(|| {
+                    let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                    t.used
+                        .iter()
+                        .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                        .filter(|u| !stencil_at((u.slot, u.table_offset_dwords)))
+                        .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
+                        .find(|(d, _)| depth_like(d) && size == Some((d.Width, d.Height)))
+                })
+            }
             Role::Miss => {
                 let of = image.as_ref().map(|(d, _)| *d);
                 (if stencil_at(MISS_DEPTH) { None } else { entry(ResourceType::Srv, MISS_DEPTH) })
@@ -5376,6 +5400,11 @@ impl State {
                     size: [of.Width as u32, of.Height],
                     slices: 1,
                     depth_size: [of.Width as u32, of.Height],
+                    specular_packed: None,
+                    specular: None,
+                    specular_trans_packed: None,
+                    specular_trans: None,
+                    specular_unpacked2: None,
                 })
         };
         if role == Role::Miss && (image.is_none() || depth.is_none()) {
@@ -5386,13 +5415,17 @@ impl State {
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             return false;
         };
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve | Role::ResolveCb | Role::Particles | Role::TemporalReflect(_)) {
+            42
+        } else {
+            26
+        };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         let sizes = match role {
             Role::Miss => picture_depth(&seen, &of),
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
-        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+        if of.Format.0 != format || !sizes || volume != matches!(role, Role::Air | Role::Alpha) {
             if without_depth(&of, image) {
                 crate::ambient::note_miss(MissNote::Bound);
                 return true;
@@ -5402,6 +5435,26 @@ impl State {
             }
             return false;
         }
+        let (specular_packed, specular, specular_trans_packed, specular_trans, specular_unpacked2) = if role.is_resolve() {
+            let match_uav = |slot: (u8, u32), fmt: i32| {
+                entry(ResourceType::Uav, slot)
+                    .filter(|(d, _)| {
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && d.Format.0 == fmt
+                            && (d.Width, d.Height) == (of.Width, of.Height)
+                    })
+                    .map(|(_, h)| h)
+            };
+            (
+                match_uav(SPECULAR_PACKED, 42),
+                match_uav(SPECULAR, 26),
+                match_uav(SPECULAR_TRANS_PACKED, 42),
+                match_uav(SPECULAR_TRANS, 26),
+                match_uav(SPECULAR_2_UNPACKED, 26),
+            )
+        } else {
+            (None, None, None, None, None)
+        };
         static RAN: AtomicU64 = AtomicU64::new(0);
         let ran = crate::ambient::after(list, role, &Views {
             image,
@@ -5409,6 +5462,11 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            specular_packed,
+            specular,
+            specular_trans_packed,
+            specular_trans,
+            specular_unpacked2,
         });
         if ran && RAN.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::info!(?role, width = of.Width, height = of.Height, "stand-in for the indirect light: first pass recorded");
@@ -8596,7 +8654,7 @@ impl State {
         if kind == DISPATCH
             && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
         {
-            let resolve = role == crate::ambient::Role::Resolve;
+            let resolve = role.is_resolve();
             if resolve {
                 ambient_count(1);
             }

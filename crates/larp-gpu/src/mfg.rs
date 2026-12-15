@@ -354,9 +354,9 @@ enum GateScanResult {
     Invalid(&'static str),
 }
 
-struct ExecSlice<'a> {
-    rva: u32,
-    bytes: &'a [u8],
+pub(crate) struct ExecSlice<'a> {
+    pub(crate) rva: u32,
+    pub(crate) bytes: &'a [u8],
 }
 
 fn match_gate_window(win: &[u8]) -> Option<(GateKind, i32, u32)> {
@@ -486,18 +486,16 @@ enum PatchOutcome {
     Rejected(&'static str),
 }
 
-fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> PatchOutcome {
-    use std::sync::atomic::AtomicU16;
-    use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, RtlLookupFunctionEntry};
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, VirtualProtect, VirtualQuery,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+/// Calls `f` with the PE layout and readable executable sections of `module`.
+pub(crate) fn with_exec_slices<T>(
+    module: windows_sys::Win32::Foundation::HMODULE,
+    f: impl FnOnce(u32, &[ExecSlice<'_>]) -> T,
+) -> Result<T, &'static str> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
 
     let base = module as *const u8;
     if base.is_null() {
-        return PatchOutcome::Rejected("null module handle");
+        return Err("null module handle");
     }
 
     let mut hdr_mbi = MEMORY_BASIC_INFORMATION::default();
@@ -506,20 +504,18 @@ fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> 
         || hdr_mbi.State != MEM_COMMIT
         || !is_readable_protect(hdr_mbi.Protect)
     {
-        return PatchOutcome::Rejected("module header is not readable");
+        return Err("module header is not readable");
     }
     let hdr_avail = (hdr_mbi.BaseAddress as usize)
         .saturating_add(hdr_mbi.RegionSize)
         .saturating_sub(base as usize)
         .min(0x10_000);
     if hdr_avail < 0x100 {
-        return PatchOutcome::Rejected("module header region too small");
+        return Err("module header region too small");
     }
     // SAFETY: `VirtualQuery` confirmed `hdr_avail` committed readable bytes starting at `base`.
     let header_bytes = unsafe { std::slice::from_raw_parts(base, hdr_avail) };
-    let Some(layout) = parse_pe_layout(header_bytes) else {
-        return PatchOutcome::Rejected("invalid PE64 header");
-    };
+    let layout = parse_pe_layout(header_bytes).ok_or("invalid PE64 header")?;
 
     let mut sections = Vec::with_capacity(layout.exec_sections.len());
     for sec in &layout.exec_sections {
@@ -532,34 +528,93 @@ fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> 
         let bytes = unsafe { std::slice::from_raw_parts(sec_ptr, sec.size as usize) };
         sections.push(ExecSlice { rva: sec.rva, bytes });
     }
+    Ok(f(layout.size_of_image, &sections))
+}
 
-    let scan = scan_and_validate_gate(
-        &sections,
-        layout.size_of_image,
-        |target_rva| {
-            let end = target_rva.checked_add(4)?;
-            if end > layout.size_of_image {
-                return None;
-            }
-            // SAFETY: `target_rva + 4 <= size_of_image`, guarded by `range_is_readable`.
-            let ptr = unsafe { base.add(target_rva as usize) };
-            if !range_is_readable(ptr, 4) {
-                return None;
-            }
-            // SAFETY: 4 readable bytes verified by `range_is_readable`.
-            Some(unsafe { ptr.cast::<[u8; 4]>().read_unaligned() })
-        },
-        |rva, seh_end_rva| {
-            let base_u64 = base as u64;
-            let mut img_a = 0u64;
-            let mut img_b = 0u64;
-            // SAFETY: querying SEH unwind metadata for addresses within the loaded module.
-            let fn_a = unsafe { RtlLookupFunctionEntry(base_u64 + u64::from(rva), &mut img_a, std::ptr::null_mut()) };
-            // SAFETY: querying SEH unwind metadata for addresses within the loaded module.
-            let fn_b = unsafe { RtlLookupFunctionEntry(base_u64 + u64::from(seh_end_rva), &mut img_b, std::ptr::null_mut()) };
-            !fn_a.is_null() && !fn_b.is_null() && img_a == base_u64 && img_b == base_u64
-        },
-    );
+/// Validates a committed `PAGE_EXECUTE_READ` range and writes `bytes` under `PAGE_EXECUTE_WRITECOPY`.
+pub(crate) fn patch_exec_read_bytes(patch_ptr: *mut u8, bytes: &[u8]) -> Result<(), &'static str> {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, VirtualProtect,
+        VirtualQuery,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: `mbi` is valid stack storage for `VirtualQuery`.
+    if unsafe { VirtualQuery(patch_ptr.cast(), &mut mbi, size_of_val(&mbi)) } == 0 || mbi.State != MEM_COMMIT {
+        return Err("patch page is not committed");
+    }
+    let remaining = (mbi.BaseAddress as usize)
+        .saturating_add(mbi.RegionSize)
+        .saturating_sub(patch_ptr as usize);
+    if remaining < bytes.len() {
+        return Err("patch crosses memory region");
+    }
+    if (mbi.Protect & 0xFF) != PAGE_EXECUTE_READ || (mbi.Protect & PAGE_GUARD) != 0 {
+        return Err("gate page is not PAGE_EXECUTE_READ");
+    }
+    let mut old_protect = 0u32;
+    // SAFETY: `patch_ptr` is within a committed `PAGE_EXECUTE_READ` region of at least `bytes.len()` bytes.
+    if unsafe { VirtualProtect(patch_ptr.cast(), bytes.len(), PAGE_EXECUTE_WRITECOPY, &mut old_protect) } == 0 {
+        return Err("VirtualProtect(PAGE_EXECUTE_WRITECOPY) failed");
+    }
+    // SAFETY: `patch_ptr` is committed and writable for `bytes.len()` bytes under `PAGE_EXECUTE_WRITECOPY`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), patch_ptr, bytes.len());
+        FlushInstructionCache(GetCurrentProcess(), patch_ptr.cast(), bytes.len());
+    }
+    let mut restored = 0u32;
+    // SAFETY: restores `old_protect` on the patched range.
+    unsafe {
+        VirtualProtect(patch_ptr.cast(), bytes.len(), old_protect, &mut restored);
+    }
+    Ok(())
+}
+
+fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> PatchOutcome {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, VirtualQuery,
+    };
+
+    let base = module as *const u8;
+    let scan = match with_exec_slices(module, |size_of_image, sections| {
+        scan_and_validate_gate(
+            sections,
+            size_of_image,
+            |target_rva| {
+                let end = target_rva.checked_add(4)?;
+                if end > size_of_image {
+                    return None;
+                }
+                // SAFETY: `target_rva + 4 <= size_of_image`, guarded by `range_is_readable`.
+                let ptr = unsafe { base.add(target_rva as usize) };
+                if !range_is_readable(ptr, 4) {
+                    return None;
+                }
+                // SAFETY: 4 readable bytes verified by `range_is_readable`.
+                Some(unsafe { ptr.cast::<[u8; 4]>().read_unaligned() })
+            },
+            |rva, seh_end_rva| {
+                let base_u64 = base as u64;
+                let mut img_a = 0u64;
+                let mut img_b = 0u64;
+                // SAFETY: querying SEH unwind metadata for addresses within the loaded module.
+                let fn_a = unsafe { RtlLookupFunctionEntry(base_u64 + u64::from(rva), &mut img_a, std::ptr::null_mut()) };
+                // SAFETY: querying SEH unwind metadata for addresses within the loaded module.
+                let fn_b = unsafe { RtlLookupFunctionEntry(base_u64 + u64::from(seh_end_rva), &mut img_b, std::ptr::null_mut()) };
+                !fn_a.is_null() && !fn_b.is_null() && img_a == base_u64 && img_b == base_u64
+            },
+        )
+    }) {
+        Ok(scan) => scan,
+        Err(why) => return PatchOutcome::Rejected(why),
+    };
 
     let cand = match scan {
         GateScanResult::Found(cand) => cand,
@@ -569,21 +624,14 @@ fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> 
     };
 
     // SAFETY: `cand.patch_rva` lies inside a validated executable section of `module`.
-    let patch_ptr = unsafe { base.add(cand.patch_rva as usize) };
-
-    let mut mbi = MEMORY_BASIC_INFORMATION::default();
-    // SAFETY: `mbi` is valid stack storage for `VirtualQuery`.
-    if unsafe { VirtualQuery(patch_ptr.cast(), &mut mbi, size_of_val(&mbi)) } == 0 || mbi.State != MEM_COMMIT {
-        return PatchOutcome::Rejected("patch page is not committed");
-    }
-    let remaining = (mbi.BaseAddress as usize)
-        .saturating_add(mbi.RegionSize)
-        .saturating_sub(patch_ptr as usize);
-    if remaining < 2 {
-        return PatchOutcome::Rejected("patch crosses memory region");
-    }
+    let patch_ptr = unsafe { base.add(cand.patch_rva as usize) }.cast_mut();
 
     if cand.kind == GateKind::AlreadyPatched {
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: `mbi` is valid stack storage for `VirtualQuery`.
+        if unsafe { VirtualQuery(patch_ptr.cast(), &mut mbi, size_of_val(&mbi)) } == 0 || mbi.State != MEM_COMMIT {
+            return PatchOutcome::Rejected("patch page is not committed");
+        }
         let base_prot = mbi.Protect & 0xFF;
         if (mbi.Protect & PAGE_GUARD) == 0
             && matches!(base_prot, PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY | PAGE_EXECUTE_READWRITE)
@@ -593,33 +641,8 @@ fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> 
         return PatchOutcome::Rejected("unexpected page protection on already-patched gate");
     }
 
-    if (mbi.Protect & 0xFF) != PAGE_EXECUTE_READ || (mbi.Protect & PAGE_GUARD) != 0 {
-        return PatchOutcome::Rejected("gate page is not PAGE_EXECUTE_READ");
-    }
-
-    let mut old_protect = 0u32;
-    // SAFETY: `patch_ptr` is within a committed `PAGE_EXECUTE_READ` region of at least 2 bytes.
-    if unsafe { VirtualProtect(patch_ptr.cast(), 2, PAGE_EXECUTE_WRITECOPY, &mut old_protect) } == 0 {
-        return PatchOutcome::Rejected("VirtualProtect(PAGE_EXECUTE_WRITECOPY) failed");
-    }
-
-    // SAFETY: `patch_ptr` is committed and writable for 2 bytes under `PAGE_EXECUTE_WRITECOPY`.
-    unsafe {
-        if (patch_ptr as usize).is_multiple_of(2) {
-            (*(patch_ptr as *const AtomicU16)).store(u16::from_le_bytes(GATE_PATCHED_JMP), Ordering::SeqCst);
-        } else {
-            std::ptr::write_unaligned(
-                patch_ptr.cast::<u16>().cast_mut(),
-                u16::from_le_bytes(GATE_PATCHED_JMP),
-            );
-        }
-        FlushInstructionCache(GetCurrentProcess(), patch_ptr.cast(), 2);
-    }
-
-    let mut restored = 0u32;
-    // SAFETY: restores `old_protect` on the patched 2-byte range.
-    unsafe {
-        VirtualProtect(patch_ptr.cast(), 2, old_protect, &mut restored);
+    if let Err(why) = patch_exec_read_bytes(patch_ptr, &GATE_PATCHED_JMP) {
+        return PatchOutcome::Rejected(why);
     }
 
     PatchOutcome::Patched {

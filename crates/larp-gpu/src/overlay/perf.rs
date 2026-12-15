@@ -138,6 +138,10 @@ fn session(t: u32) -> u32 {
 /// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
 /// then count only the title's).
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
+    if crate::xefg::presents() {
+        let n = crate::xefg::status().map_or(0, |(_, shown)| shown);
+        return if n > 1 { (n, "XeSS", false, true) } else { (0, "", false, true) };
+    }
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
         return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };

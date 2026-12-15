@@ -62,7 +62,11 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    wanted_for(OFF.load(Ordering::Relaxed), crate::dlssfg::generated_each(), crate::dlssfg::running())
+    let off = OFF.load(Ordering::Relaxed);
+    if !off && crate::xefg::presents() {
+        return true;
+    }
+    wanted_for(off, crate::dlssfg::generated_each(), crate::dlssfg::running())
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -354,7 +358,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<HudlessCopy> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let ring_slots = active_ring_slots(crate::dlssfg::fg_fence_cap_enabled());
+    let ring_slots = active_ring_slots(crate::dlssfg::fg_fence_cap_enabled() && !crate::xefg::presents());
     let mut ring = lock(&HUD_RING_STATE);
     ring.acquire_or_busy(size, format.0, id, ring_slots, &HUD_COUNTS[HUD_BUSY], |n| {
         let mut ours = desc;

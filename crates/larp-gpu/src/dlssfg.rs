@@ -187,7 +187,7 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 0 the default.
+/// 4 DittoSR, 5 XeSS, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the raw hardware/driver most frames
@@ -289,25 +289,51 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
-/// default, DLSS where it can generate, else FSR), from any thread at any
-/// time; taken at the title's next present.
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 XeSS; `None`:
+/// the default, DLSS where it can generate, else FSR), from any thread at any
+/// time; taken at the title's next present (XeSS is picked up at startup by
+/// [`crate::xefg`]).
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=5)) => n,
             _ => 0,
         },
         Relaxed,
     );
 }
 
+/// Multiplier (`2..=6`) requested via `settings.ini` when `frame_generator = xess`
+/// (`5`) and `frame_generation` is non-zero (`1..=5` generated frames), else `0`.
+pub(crate) fn asked_xess_multiplier() -> u32 {
+    if ASKED_GENERATOR.load(Relaxed) != 5 {
+        return 0;
+    }
+    let generated = ASKED.load(Relaxed);
+    if generated > 0 { (generated + 1).clamp(2, 6) } else { 0 }
+}
+
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    if crate::xefg::presents() {
+        let cap_note = match crate::xefg::capped() {
+            Some((req, cap)) => format!(" ({req}x requested; Intel caps XeSS FG at {cap}x on non-Intel GPUs - 3x/4x require Intel Arc)"),
+            None => String::new(),
+        };
+        return match crate::xefg::status() {
+            Some((version, shown)) => {
+                format!("Intel XeSS {version} {shown}x generates (chosen at startup){cap_note}; these entries count in a run without it.")
+            }
+            None => format!("Intel XeSS frame generation is on (chosen at startup){cap_note}, waiting for the upscaler's frames; these entries count in a run without it."),
+        };
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
+    }
+    if ASKED_GENERATOR.load(Relaxed) == 5 {
+        return "XeSS frame generation is unavailable. Enable it at startup with libxess_fg.dll and libxell.dll installed.".to_owned();
     }
     if let Some(said) = crate::slfg::status() {
         return said;
@@ -438,16 +464,20 @@ pub fn prepare() -> Vec<String> {
             Err(why) => format!("frame generation by {name} not there: {why}"),
         });
     }
-    let ((generator, start), asked) = (wanted(), asked());
-    let name = generator.name();
-    lines.push(format!(
-        "frame generation {}; changed in the layer's menu, made at the first present it is on for",
-        match start {
-            0 => "off at the start".to_owned(),
-            n if n < asked => format!("by {name} at the start, {n} generated to each frame ({}x; asked {}x)", n + 1, asked + 1),
-            n => format!("by {name} at the start, {n} generated to each frame ({}x)", n + 1),
-        },
-    ));
+    if crate::xefg::on() {
+        lines.push("frame generation by XeSS at the start (handled by Intel XeSS swap chain)".to_owned());
+    } else {
+        let ((generator, start), asked) = (wanted(), asked());
+        let name = generator.name();
+        lines.push(format!(
+            "frame generation {}; changed in the layer's menu, made at the first present it is on for",
+            match start {
+                0 => "off at the start".to_owned(),
+                n if n < asked => format!("by {name} at the start, {n} generated to each frame ({}x; asked {}x)", n + 1, asked + 1),
+                n => format!("by {name} at the start, {n} generated to each frame ({}x)", n + 1),
+            },
+        ));
+    }
     lines
 }
 
@@ -871,7 +901,7 @@ struct CopyPool {
 
 /// A dispatch's claim on a pair. Dropping an unused dispatch lets the pair
 /// go; a consumer retires it with the point after which its read has ended.
-struct CopyLease {
+pub(crate) struct CopyLease {
     copies: Arc<InputCopies>,
     retired: bool,
 }
@@ -1094,7 +1124,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Copy
     let (vectors_desc, vectors_key) = describe(vectors);
     let made_for = [depth_key, vectors_key];
     let single = single_input_copy();
-    let cap = input_copy_cap(single, fg_fence_cap_enabled());
+    let cap = input_copy_cap(single, fg_fence_cap_enabled() && !crate::xefg::presents());
     let mut pool = held(&COPIES);
     let format_changed = pool.pairs.first().is_some_and(|pair| pair.copies.made_for != made_for);
     let present = STREAMLINE_PRESENT.load(Relaxed);
@@ -1162,8 +1192,8 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Streamline's (`crate::slfg`) and XeSS's (`crate::xefg`) frame generation tag the same copies.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::presents() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1292,6 +1322,49 @@ pub(crate) fn submitted(lists: &[This]) {
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
+
+/// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next.
+pub(crate) struct XefgInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) lease: CopyLease,
+    pub(crate) render: [u32; 2],
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) depth_inverted: bool,
+    pub(crate) vectors_jittered: bool,
+    pub(crate) vectors_at_output: bool,
+    pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+}
+
+/// The inputs of the last frame submitted, taken. Our copies rest in [`INPUT_REST`] between lists.
+pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
+    let i = held(&SUBMITTED).take()?;
+    let camera = i
+        .camera
+        .as_ref()
+        .and_then(|c| View::of(c, &i))
+        .map(|v| (single(&v.from_world), single(&v.to_clip)));
+    Some(XefgInputs {
+        depth: i.copies.depth.clone(),
+        vectors: i.copies.vectors.clone(),
+        lease: i.lease,
+        render: i.render,
+        vectors_size: i.vectors_size,
+        vectors_scale: i.vectors_scale,
+        jitter: i.jitter,
+        reset: i.reset,
+        depth_inverted: i.depth_inverted,
+        vectors_jittered: i.vectors_jittered,
+        vectors_at_output: i.vectors_at_output,
+        camera,
+    })
+}
+
+/// The state our input copies rest in between lists.
+pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
 
 #[cfg(test)]
 #[test]
@@ -3047,6 +3120,10 @@ pub(crate) fn present(
     plain: bool,
     reflex_frame: u64,
 ) -> bool {
+    if crate::xefg::presents() {
+        // Intel's swap chain generates (`crate::xefg`): one generator at a time.
+        return false;
+    }
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
     // since its last present, if any, is it (`crate::hudless`). Consumed

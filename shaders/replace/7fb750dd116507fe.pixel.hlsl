@@ -1485,30 +1485,30 @@ PSOut main(float4 sv_pos : SV_Position) {
     float3 f_ms   = mad(ms_inv, f0, 1.0f) * f_env;
     float3 kd_env = 1.0f - f_env;
 
-    bool ibl_coat_sel3 = ((misc_flags >> 22u) & 1u) != 0u;
-    Texture2D<float4> tex_720 = open_tex2d_f(t0, 0x0720u);
-    Texture2D<float4> tex_640 = open_tex2d_f(t0, 0x0640u);
-    float3 ibl_spec_raw = (!ibl_coat_sel3)
-        ? tex_720.SampleLevel(s4, uv_scr, 0.0f).xyz
-        : tex_640.SampleLevel(s4, uv_scr, 0.0f).xyz;
+    // No-RT fix: eliminate stochastic jump into unclamped tex_640 (fixes salt-and-pepper
+    // white grain on car clearcoat), anchor specular luminance to local diffuse IBL,
+    // and damp grazing Fresnel outlines on car panel seams & shadowed NPC skin.
+    float3 ibl_720_raw  = open_tex2d_f(t0, 0x0720u).SampleLevel(s4, uv_scr, 0.0f).xyz;
+    float  diff_luma    = max(dot(ibl_diff_raw, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f);
+    float  spec_luma    = dot(ibl_720_raw, float3(0.2126f, 0.7152f, 0.0722f));
+    float  base_cap     = max(diff_luma * (coat_w > 0.0f ? 2.4f : 1.4f), 0.015f);
+    float3 ibl_spec_raw = (spec_luma > base_cap) ? (ibl_720_raw * (base_cap / max(spec_luma, 1e-6f))) : ibl_720_raw;
+    float  graze_base   = lerp(0.10f, 1.0f, smoothstep(0.03f, 0.30f, ndv_base));
+
     float3 ibl_s_sc = c_2a0.x * ibl_spec_raw;
     float  ibl_s_lm = mad(asfloat(0x3d93a92au), ibl_s_sc.z, mad(asfloat(0x3e59999au), ibl_s_sc.x, asfloat(0x3f372474u) * ibl_s_sc.y));
     float3 ibl_s_ds = mad(desat_w, ibl_s_lm - ibl_s_sc, ibl_s_sc);
 
     float3 ind_diff = c_2a0.x * (kd_env * ibl_diff_raw);
-    float3 ind_spec = f_ms * ibl_s_ds;
+    float3 ind_spec = (f_ms * ibl_s_ds) * graze_base;
 
     if (coat_w > 0.0f) {
-        float  ndv_coat = clamp(abs(-dot(view_i, n_coat)), asfloat(0x38d1b717u), 1.0f);
-        float2 dfg_c    = tex_dfg.SampleLevel(s1, float2(ndv_coat, rough_coat), 0.0f).xy;
-        float  coat_env = mad(asfloat(0x3f7ae148u), dfg_c.x, asfloat(0x3ca3d70au) * dfg_c.y) * coat_w;
-        float  om_ce    = 1.0f - coat_env;
-        float3 ct_raw   = ibl_coat_sel3
-            ? tex_720.SampleLevel(s4, uv_scr, 0.0f).xyz
-            : tex_640.SampleLevel(s4, uv_scr, 0.0f).xyz;
-        float3 ct_sc = c_2a0.x * ct_raw;
-        float  ct_lm = mad(asfloat(0x3d93a92au), ct_sc.z, mad(asfloat(0x3e59999au), ct_sc.x, asfloat(0x3f372474u) * ct_sc.y));
-        float3 ct_ds = mad(desat_w, ct_lm - ct_sc, ct_sc);
+        float  ndv_coat   = clamp(abs(-dot(view_i, n_coat)), asfloat(0x38d1b717u), 1.0f);
+        float2 dfg_c      = tex_dfg.SampleLevel(s1, float2(ndv_coat, rough_coat), 0.0f).xy;
+        float  coat_env   = mad(asfloat(0x3f7ae148u), dfg_c.x, asfloat(0x3ca3d70au) * dfg_c.y) * coat_w;
+        float  om_ce      = 1.0f - coat_env;
+        float  graze_coat = lerp(0.12f, 1.0f, smoothstep(0.03f, 0.28f, ndv_coat));
+        float3 ct_ds      = ibl_s_ds * graze_coat;
         ind_diff *= om_ce;
         ind_spec  = mad(ct_ds, coat_env, ind_spec * om_ce);
     }

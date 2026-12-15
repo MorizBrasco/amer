@@ -1038,12 +1038,17 @@ PSOut main(float4 sv_pos : SV_Position) {
     float3 kd_env = (1.0f - f_env) * dfg.z;
 
     float3 ibl_spec_raw = open_tex2d_f(t0, 0x0720u).SampleLevel(s4, uv_scr, 0.0f).xyz;
+    float  diff_luma    = max(dot(ibl_diff_raw, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f);
+    float  spec_luma    = dot(ibl_spec_raw, float3(0.2126f, 0.7152f, 0.0722f));
+    float  spec_cap     = max(diff_luma * 2.2f, 0.015f);
+    if (spec_luma > spec_cap) ibl_spec_raw *= (spec_cap / max(spec_luma, 1e-6f));
+    float  graze_occ    = lerp(0.12f, 1.0f, smoothstep(0.03f, 0.30f, ndv));
     float3 ibl_s_sc = c_2a0.x * ibl_spec_raw;
     float  ibl_s_lm = mad(asfloat(0x3d93a92au), ibl_s_sc.z, mad(asfloat(0x3e59999au), ibl_s_sc.x, asfloat(0x3f372474u) * ibl_s_sc.y));
     float3 ibl_s_ds = mad(desat_w, ibl_s_lm - ibl_s_sc, ibl_s_sc);
 
     float3 ind_diff = c_2a0.x * (kd_env * ibl_diff_raw);
-    float3 ind_spec = f_ms * ibl_s_ds;
+    float3 ind_spec = (f_ms * ibl_s_ds) * graze_occ;
 
     // Shared per-object inst/w4 lookup for Rim & Selection Pulse
     uint obj_id   = (misc_flags >> 2u) & 0xffffu;

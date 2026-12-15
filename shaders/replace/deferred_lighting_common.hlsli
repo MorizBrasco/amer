@@ -1439,10 +1439,17 @@ PSOut main(float4 sv_pos : SV_Position) {
 
 #if LARP_SHEEN_FUZZ
     bool has_sheen = (sheen_col.x > 0.0f || sheen_col.y > 0.0f || sheen_col.z > 0.0f);
-    Texture2D<float4> tex_640 = open_tex2d_f(t0, 0x0640u);
-    Texture2D<float4> tex_720 = open_tex2d_f(t0, 0x0720u);
-    float3 ibl_spec_raw  = has_sheen ? tex_640.SampleLevel(s4, uv_scr, 0.0f).xyz : tex_720.SampleLevel(s4, uv_scr, 0.0f).xyz;
-    float3 ibl_sheen_raw = has_sheen ? tex_720.SampleLevel(s4, uv_scr, 0.0f).xyz : tex_640.SampleLevel(s4, uv_scr, 0.0f).xyz;
+    // No-RT fix: tex_640 (secondary reflection UAV) is unclamped in No-RT mode and causes
+    // silver-white glowing cloth/sofas when has_sheen is true. Read the clamped tex_720
+    // for both lobes, anchor luminance to local diffuse IBL, and damp grazing Fresnel seams.
+    float3 ibl_720_raw = open_tex2d_f(t0, 0x0720u).SampleLevel(s4, uv_scr, 0.0f).xyz;
+    float  diff_luma   = max(dot(ibl_diff_raw, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f);
+    float  spec_luma   = dot(ibl_720_raw, float3(0.2126f, 0.7152f, 0.0722f));
+    float  spec_cap    = max(diff_luma * (has_sheen ? 1.15f : 2.2f), 0.015f);
+    float3 ibl_spec_raw  = (spec_luma > spec_cap) ? (ibl_720_raw * (spec_cap / max(spec_luma, 1e-6f))) : ibl_720_raw;
+    float  sheen_cap     = max(diff_luma * 1.0f, 0.01f);
+    float3 ibl_sheen_raw = (spec_luma > sheen_cap) ? (ibl_720_raw * (sheen_cap / max(spec_luma, 1e-6f))) : ibl_720_raw;
+    float  graze_occ     = lerp(0.12f, 1.0f, smoothstep(0.03f, 0.30f, ndv));
 
     float3 ibl_s_sc  = c_2a0.x * ibl_spec_raw;
     float  ibl_s_lm  = mad(asfloat(0x3d93a92au), ibl_s_sc.z, mad(asfloat(0x3e59999au), ibl_s_sc.x, asfloat(0x3f372474u) * ibl_s_sc.y));
@@ -1456,15 +1463,20 @@ PSOut main(float4 sv_pos : SV_Position) {
     float sh_env_sc = max(0.0f, mad(-sh_m_b, sheen_dfg_b, 1.0f));
 
     float3 ind_diff = (c_2a0.x * (kd_env * ibl_diff_raw)) * sh_env_sc;
-    float3 ind_spec = mad(sheen_dfg_b * sheen_col, ibl_sh_ds, (f_ms * ibl_s_ds) * sh_env_sc);
+    float3 ind_spec = mad(sheen_dfg_b * sheen_col, ibl_sh_ds, (f_ms * ibl_s_ds) * sh_env_sc) * graze_occ;
 #else
     float3 ibl_spec_raw = open_tex2d_f(t0, 0x0720u).SampleLevel(s4, uv_scr, 0.0f).xyz;
+    float  diff_luma    = max(dot(ibl_diff_raw, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f);
+    float  spec_luma    = dot(ibl_spec_raw, float3(0.2126f, 0.7152f, 0.0722f));
+    float  spec_cap     = max(diff_luma * 2.2f, 0.015f);
+    if (spec_luma > spec_cap) ibl_spec_raw *= (spec_cap / max(spec_luma, 1e-6f));
+    float  graze_occ    = lerp(0.12f, 1.0f, smoothstep(0.03f, 0.30f, ndv));
     float3 ibl_s_sc = c_2a0.x * ibl_spec_raw;
     float  ibl_s_lm = mad(asfloat(0x3d93a92au), ibl_s_sc.z, mad(asfloat(0x3e59999au), ibl_s_sc.x, asfloat(0x3f372474u) * ibl_s_sc.y));
     float3 ibl_s_ds = mad(desat_w, ibl_s_lm - ibl_s_sc, ibl_s_sc);
 
     float3 ind_diff = c_2a0.x * (kd_env * ibl_diff_raw);
-    float3 ind_spec = f_ms * ibl_s_ds;
+    float3 ind_spec = (f_ms * ibl_s_ds) * graze_occ;
 #endif
 
     // Shared per-object inst/w4 lookup for Rim & Selection Pulse
