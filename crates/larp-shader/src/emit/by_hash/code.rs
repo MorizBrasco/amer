@@ -825,5 +825,47 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     },
     Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x798, to: 0x79c,
         words: &[0x9304_0D0C] }, // s_mul_i32 s4, s12, s13 (the list stride)
+    // PS_DeferredTextured (909d7b7af414d9e0): daytime phone-screen emissive scaling.
+    // Replaces `1/L` with `max(1/L, L^1.5/512)` (adapted from cicicitroen/pascal-gtx10 &
+    // DanShag/deVIant e55e9739, GPL-3.0-or-later) so the phone UI stays readable under
+    // direct sunlight while leaving evening/night (`L <= 12`) unchanged.
+    Code { len: 7040, fnv: 0x9d88_3fda_e7bb_eed0, every_host: true, from: 0x1638, to: 0x166c,
+        words: &[
+            0xF424_019C, // s_buffer_load_dwordx2 s[6:7], s[56:59], 0x0: L, 1/L
+            0xFA00_0000,
+            0x7E38_0284, // v_mov_b32 v28, 4
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x9009_8106, // s_lshr_b32 s9, s6, 1
+            0x8006_0906, // s_add_u32 s6, s6, s9
+            0x8086_FF06, // s_sub_u32 s6, s6, lit(0x24400000): L^1.5/512
+            0x2440_0000,
+            0x8506_0680, // s_cselect_b32 s6, 0, s6
+            0x8486_0706, // s_max_u32 s6, s6, s7
+            0x0E20_2606, // v_mul_legacy_f32 v16, s6, v19
+            0x0E22_2806, // v_mul_legacy_f32 v17, s6, v20
+            0x0E24_2C06, // v_mul_legacy_f32 v18, s6, v22
+        ],
+    },
+    Code { len: 7040, fnv: 0x9d88_3fda_e7bb_eed0, every_host: true, from: 0x172c, to: 0x1734,
+        words: &[
+            0xF424_019C, // s_buffer_load_dwordx2 s[6:7], s[56:59], 0x0: L, 1/L
+            0xFA00_0000,
+        ],
+    },
+    Code { len: 7040, fnv: 0x9d88_3fda_e7bb_eed0, every_host: true, from: 0x176c, to: 0x1798,
+        words: &[
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x9009_8106, // s_lshr_b32 s9, s6, 1
+            0x8006_0906, // s_add_u32 s6, s6, s9
+            0x8086_FF06, // s_sub_u32 s6, s6, lit(0x24400000): L^1.5/512
+            0x2440_0000,
+            0x8506_0680, // s_cselect_b32 s6, 0, s6
+            0x8486_0706, // s_max_u32 s6, s6, s7
+            0x0E26_2606, // v_mul_legacy_f32 v19, s6, v19
+            0x0E28_2806, // v_mul_legacy_f32 v20, s6, v20
+            0x0E2C_2C06, // v_mul_legacy_f32 v22, s6, v22
+            0x0E40_3B1B, // v_mul_legacy_f32 v32, v27, v29
+        ],
+    },
 ]
 }
