@@ -1000,6 +1000,14 @@ pub(crate) fn on_focus_lost() {
     WHEEL_DELTA.store(0, Ordering::Relaxed);
 }
 
+/// The player picked up the pad (`gameinput::mouse::input_device`): the map's
+/// cursor stops following the Windows mouse, so it does not fight the stick,
+/// and a click or drag half made with the mouse is dropped.
+pub(crate) fn on_pad_in_use() {
+    on_focus_lost();
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+}
+
 /// The map's share of one poll of the pad: the clicks' pulses.
 pub(crate) fn pad() -> MapPad {
     let mut pad = MapPad::default();

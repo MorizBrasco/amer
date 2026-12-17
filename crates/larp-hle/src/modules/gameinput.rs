@@ -281,6 +281,22 @@ impl PadActivity {
 
 static ACTIVITY: PadActivity = PadActivity::new();
 
+/// Per host slot, the state last read, to tell a new press or stick move
+/// from one held unchanged.
+static PAD_LAST: Mutex<[Option<PadState>; PADS]> = Mutex::new([None; PADS]);
+
+/// A read of host pad `slot`: a press or move that is new makes the pad the
+/// device in use (`mouse::input_device`); a held, unchanged state does not.
+fn note_host_pad(slot: usize, pad: &PadState) {
+    let changed = {
+        let mut last = lock(&PAD_LAST);
+        last[slot].replace(*pad) != Some(*pad)
+    };
+    if changed && pad.pressed() {
+        mouse::note_input_device(mouse::InputDevice::Pad);
+    }
+}
+
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
@@ -352,6 +368,7 @@ impl Packets {
             self.down[slot] = down;
         }
         ACTIVITY.observe(slot, pad, now());
+        note_host_pad(slot, pad);
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
@@ -813,6 +830,8 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    /// Keys down at the last poll, to see a new press.
+    keys_down: Vec<u8>,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -869,6 +888,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                keys_down: Vec::new(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1008,6 +1028,12 @@ impl State {
             keys.clear();
         }
         let any_pad = pads.iter().any(Option::is_some);
+        // A key newly down means the keyboard is in use; held keys do not
+        // keep taking the device back from a pad.
+        if keys.iter().any(|k| !self.keys_down.contains(&k.virtual_key)) {
+            mouse::note_input_device(mouse::InputDevice::Mnk);
+        }
+        self.keys_down = keys.iter().map(|k| k.virtual_key).collect();
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
@@ -1822,6 +1848,7 @@ mod host {
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
+                note_host_pad(slot, &ps_pad);
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);
