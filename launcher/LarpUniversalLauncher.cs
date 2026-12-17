@@ -3067,7 +3067,7 @@ namespace AmerLauncher
                 _lblHeroStatus.Text = warmCache
                     ? "New update detected \u2014 click Fast Compile Shaders before playing."
                     : "Shaders are not compiled yet \u2014 click Fast Compile Shaders before playing.";
-            else if (_pendingUpdate != null) _lblHeroStatus.Text = "Update available: AMER " + _pendingUpdate.TagName + " \u2014 click Check Update in the top bar.";
+            else if (_pendingUpdate != null && AppUpdater.IsNewer(_pendingUpdate.TagName, AppVersion)) _lblHeroStatus.Text = "Update available: AMER " + _pendingUpdate.TagName + " \u2014 click Check Update in the top bar.";
             else _lblHeroStatus.Text = _importedSaveNotice;
         }
 
@@ -4753,23 +4753,9 @@ namespace AmerLauncher
             {
                 if (newer)
                 {
-                    if (_updateBlinkTimer == null)
-                    {
-                        _updateBlinkTimer = new System.Windows.Forms.Timer { Interval = 520 };
-                        _updateBlinkTimer.Tick += (s, e) =>
-                        {
-                            if (_lblVersionCaption == null || _lblVersionCaption.IsDisposed) return;
-                            _updateBlinkPhase = !_updateBlinkPhase;
-                            Color goldBright = _pal.IsDark ? Color.FromArgb(255, 224, 102) : Color.FromArgb(212, 152, 12);
-                            Color goldDim = _pal.IsDark ? Color.FromArgb(128, 96, 26) : Color.FromArgb(130, 96, 24);
-                            _lblVersionCaption.ForeColor = _updateBlinkPhase ? goldBright : goldDim;
-                        };
-                    }
-                    if (!_updateBlinkTimer.Enabled)
-                    {
-                        _updateBlinkPhase = true;
-                        _updateBlinkTimer.Start();
-                    }
+                    // A steady highlight (no flashing): the label stays clickable.
+                    if (_updateBlinkTimer != null && _updateBlinkTimer.Enabled) _updateBlinkTimer.Stop();
+                    _lblVersionCaption.ForeColor = _pal.IsDark ? Color.FromArgb(255, 224, 102) : Color.FromArgb(212, 152, 12);
                 }
                 else
                 {
