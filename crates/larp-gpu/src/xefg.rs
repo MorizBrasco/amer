@@ -46,7 +46,11 @@ const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
 const RV_ONLY_NOW: u32 = 1;
 const UI_MODE_AUTO: u32 = 0;
+const UI_MODE_NONE: u32 = 1;
+const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
+const LOG_DEBUG: u32 = 0;
 const LOG_WARNING: u32 = 2;
+const DEBUG_TAG_INTERPOLATED: u32 = 1;
 const XELL_SIMULATION_START: u32 = 0;
 const XELL_SIMULATION_END: u32 = 1;
 const XELL_RENDERSUBMIT_START: u32 = 2;
@@ -151,6 +155,7 @@ struct Api {
     tag_constants: unsafe extern "C" fn(Handle, u32, *const FrameConstants) -> i32,
     set_present_id: unsafe extern "C" fn(Handle, u32) -> i32,
     last_status: unsafe extern "C" fn(Handle, *mut PresentStatus) -> i32,
+    enable_debug_feature: Option<unsafe extern "C" fn(Handle, u32, u32, *mut c_void) -> i32>,
     xell_create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
     xell_destroy: unsafe extern "C" fn(Handle) -> i32,
     xell_sleep_mode: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
@@ -212,6 +217,27 @@ fn asked() -> u32 {
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
 pub(crate) fn on() -> bool {
     asked() > 0
+}
+
+fn parse_ui_mode(raw: Option<&str>) -> u32 {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("none" | "1") => UI_MODE_NONE,
+        _ => UI_MODE_BACKBUFFER_HUDLESS,
+    }
+}
+
+fn configured_ui_mode() -> u32 {
+    static MODE: OnceLock<u32> = OnceLock::new();
+    *MODE.get_or_init(|| parse_ui_mode(std::env::var("LARP_XEFG_UI_MODE").ok().as_deref()))
+}
+
+fn debug_enabled() -> bool {
+    static DEBUG: OnceLock<bool> = OnceLock::new();
+    *DEBUG.get_or_init(|| {
+        std::env::var("LARP_XEFG_DEBUG").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
+        })
+    })
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
@@ -312,6 +338,10 @@ fn load() -> Result<Api, String> {
         tag_constants: f!(fg, c"xefgSwapChainTagFrameConstants"),
         set_present_id: f!(fg, c"xefgSwapChainSetPresentId"),
         last_status: f!(fg, c"xefgSwapChainGetLastPresentStatus"),
+        enable_debug_feature: find(fg, c"xefgSwapChainEnableDebugFeature").ok().map(|p| {
+            // SAFETY: the SDK's export of `xefgSwapChainEnableDebugFeature`.
+            unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(Handle, u32, u32, *mut c_void) -> i32>(p) }
+        }),
         xell_create: f!(xell, c"xellD3D12CreateContext"),
         xell_destroy: f!(xell, c"xellDestroyContext"),
         xell_sleep_mode: f!(xell, c"xellSetSleepMode"),
@@ -352,6 +382,7 @@ struct Running {
     xell: Handle,
     id: u32,
     flags: u32,
+    ui_mode: u32,
     enabled: bool,
     tagged: bool,
     /// The frame id last given to `xellSleep`.
@@ -478,6 +509,8 @@ pub(crate) fn swap_chain(
         return None;
     }
     let flags = INIT_INVERTED_DEPTH;
+    let ui_mode = configured_ui_mode();
+    let xefg_debug = debug_enabled();
     let params = InitParams {
         application_swap_chain: null_mut(),
         init_flags: flags,
@@ -496,7 +529,7 @@ pub(crate) fn swap_chain(
     let mut chain = null_mut();
     // SAFETY: live handles; the description, factory and queue outlive the call.
     let code = unsafe {
-        (api.set_logging)(fg, LOG_WARNING, log, null_mut());
+        (api.set_logging)(fg, if xefg_debug { LOG_DEBUG } else { LOG_WARNING }, log, null_mut());
         (api.set_latency)(fg, xell);
         let code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
         if code == SUCCESS {
@@ -532,6 +565,11 @@ pub(crate) fn swap_chain(
     }
     // SAFETY: as above.
     unsafe { (api.set_interpolated)(fg, interpolated) };
+    if xefg_debug && let Some(enable_debug) = api.enable_debug_feature {
+        // SAFETY: live XeSS FG swap chain handle and documented debug feature id.
+        let dbg_code = unsafe { enable_debug(fg, DEBUG_TAG_INTERPOLATED, 1, null_mut()) };
+        tracing::info!(code = dbg_code, "XeSS frame generation: debug tag-interpolated feature requested");
+    }
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
     let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
         Ok(sc) => sc,
@@ -547,6 +585,8 @@ pub(crate) fn swap_chain(
         asked = asked(),
         most = props.max_supported_interpolations.saturating_add(1),
         multiplier = interpolated.saturating_add(1),
+        ui_mode,
+        debug_mode = xefg_debug,
         "XeSS frame generation: its swap chain presents"
     );
     *held() = Some(Running {
@@ -554,6 +594,7 @@ pub(crate) fn swap_chain(
         xell,
         id: 0,
         flags,
+        ui_mode,
         enabled: false,
         tagged: false,
         slept: None,
@@ -588,7 +629,7 @@ pub(crate) fn tag(
     list: &ID3D12GraphicsCommandList,
     hudless: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>,
     size: [u32; 2],
-) -> Option<crate::dlssfg::CopyLease> {
+) -> Option<([ID3D12Resource; 2], crate::dlssfg::XefgLease)> {
     let mut running = held();
     let r = running.as_mut()?;
     let api = api()?;
@@ -641,6 +682,11 @@ pub(crate) fn tag(
         frame_render_time: 0.0,
     };
     let raw = list.as_raw();
+    // Order graphics-queue reads of `input.depth` / `input.vectors` behind compute-queue writes,
+    // matching `dlssfg` and `slfg` (avoids cross-queue GPU data race during XeSS FG resource tagging).
+    if let Some(host) = crate::host::host() {
+        host.order_frame_generation();
+    }
     // SAFETY: a live context and an open list; the resources and ring lease live until the list has run.
     let code = unsafe {
         let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, input.render, rest));
@@ -664,11 +710,11 @@ pub(crate) fn tag(
         }
         set_enabled(api, r, false);
         // Some may have been tagged (recorded into the list) before the failure.
-        return Some(input.lease);
+        return Some(([input.depth, input.vectors], input.lease));
     }
     r.tagged = true;
     set_enabled(api, r, true);
-    Some(input.lease)
+    Some(([input.depth, input.vectors], input.lease))
 }
 
 /// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.
@@ -978,6 +1024,16 @@ mod tests {
         assert_eq!(parse_env_multiplier(None, Some("5x")), 5);
         assert_eq!(parse_env_multiplier(None, Some("6x")), 6);
         assert_eq!(parse_env_multiplier(None, Some("off")), 0);
+    }
+
+    #[test]
+    fn parses_xefg_ui_mode_opt_in() {
+        assert_eq!(parse_ui_mode(None), UI_MODE_BACKBUFFER_HUDLESS);
+        assert_eq!(parse_ui_mode(Some("")), UI_MODE_BACKBUFFER_HUDLESS);
+        assert_eq!(parse_ui_mode(Some("hudless")), UI_MODE_BACKBUFFER_HUDLESS);
+        assert_eq!(parse_ui_mode(Some("none")), UI_MODE_NONE);
+        assert_eq!(parse_ui_mode(Some(" NONE ")), UI_MODE_NONE);
+        assert_eq!(parse_ui_mode(Some("1")), UI_MODE_NONE);
     }
 
     #[test]

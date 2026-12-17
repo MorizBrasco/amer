@@ -1,7 +1,12 @@
 {
   "tag": "ru",
   "name": "Русский",
-  "aliases": ["ru-RU", "ru-BY", "ru-KZ", "ru-UA"],
+  "aliases": [
+    "ru-RU",
+    "ru-BY",
+    "ru-KZ",
+    "ru-UA"
+  ],
   "messages": {
     "advisor.nv_heap_fix": "[советник] Исправьте 1 раз в PowerShell от администратора: {0}",
     "advisor.nv_heap_warn": "[советник] Shader heap NVIDIA стоит на 512 МиБ по умолчанию (может вызвать вылет 0x887A0005 Device Lost).",

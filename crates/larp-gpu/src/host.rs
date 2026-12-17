@@ -10236,8 +10236,13 @@ impl Host {
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
-        crate::submitzones::DRAIN_MIRRORS[0].fetch_add(drained.mirrors.len() as u64, Ordering::Relaxed);
-        mirror_aside(drained.mirrors);
+        let mut mirrors = drained.mirrors;
+        if mirrors.len() > 1 {
+            mirrors.sort_unstable();
+            mirrors.dedup();
+        }
+        crate::submitzones::DRAIN_MIRRORS[0].fetch_add(mirrors.len() as u64, Ordering::Relaxed);
+        mirror_aside(mirrors);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -13006,9 +13011,6 @@ impl Host {
         // Async static BLAS compaction (`crate::rt`): shrinks prebuilt slab
         // BLASes by ~50% on the graphics queue ahead of this submission.
         self.rt_compact(this_submission, Some(&mut pre_lists));
-        // The slots the drain's events wrote, made aside meanwhile: before
-        // anything reads what the lists show.
-        mirrors_made();
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown, &mut pending_copyback);
@@ -13067,6 +13069,9 @@ impl Host {
         } else {
             None
         };
+        // Wait for the drain's descriptor mirror slots only after CardBefore
+        // and Touch::of finish, maximizing parallel overlap before Execute.
+        mirrors_made();
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -17294,7 +17299,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | LarpCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        let text = format!(" | AMER {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -19479,6 +19484,7 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
             }
+            let mut xefg_lease = None;
             if xefg {
                 let hudless_copy = crate::hudless::presented(&shown.texture);
                 let hudless_tag = if let Some(ref h) = hudless_copy {
@@ -19494,8 +19500,9 @@ impl Host {
                 } else {
                     None
                 };
-                if let Some(lease) = crate::xefg::tag(list, hudless_tag, [own.0, own.1]) {
-                    copy.hold(Box::new(lease));
+                if let Some((inputs, lease)) = crate::xefg::tag(list, hudless_tag, [own.0, own.1]) {
+                    copy.hold(Box::new(inputs));
+                    xefg_lease = Some(lease);
                     if let Some(h) = hudless_copy {
                         copy.hold(Box::new(h));
                     }
@@ -19553,6 +19560,13 @@ impl Host {
                     0
                 }
             };
+            if xefg {
+                let g_val = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+                if let Some(lease) = xefg_lease {
+                    lease.retire(&self.fences[crate::queues::GRAPHICS], g_val);
+                }
+                crate::dlssfg::note_xefg_frame_fence(&self.fences[crate::queues::GRAPHICS], g_val);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {

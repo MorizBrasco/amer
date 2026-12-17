@@ -207,9 +207,9 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
-pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+/// Classic mode is retired in AMER UI v2.9; always use the Vision Glass settings menu.
+pub(super) fn classic(_s: &State) -> bool {
+    false
 }
 
 /// The console chosen for the next start (true: Series S).

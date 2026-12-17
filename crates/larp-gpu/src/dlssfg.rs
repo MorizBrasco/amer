@@ -1323,11 +1323,24 @@ pub(crate) fn submitted(lists: &[This]) {
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
 
+/// Owns a [`CopyLease`] handed to XeSS FG so `host.rs` can retire it directly
+/// against the `GRAPHICS` fence right after submitting the present list
+/// (matching DLSS FG's `CopyLease::native` lifecycle and preventing `pairs=2`
+/// starvation while `p.ahead[i]` waits for `reset()`).
+pub(crate) struct XefgLease(CopyLease);
+
+impl XefgLease {
+    pub(crate) fn retire(mut self, fence: &ID3D12Fence, value: u64) {
+        self.0.native(fence, value);
+    }
+}
+
 /// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next.
 pub(crate) struct XefgInputs {
     pub(crate) depth: ID3D12Resource,
     pub(crate) vectors: ID3D12Resource,
-    pub(crate) lease: CopyLease,
+    /// Retired against the `GRAPHICS` fence right after XeSS FG's present list submits.
+    pub(crate) lease: XefgLease,
     pub(crate) render: [u32; 2],
     pub(crate) vectors_size: [u32; 2],
     pub(crate) vectors_scale: [f32; 2],
@@ -1350,7 +1363,7 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
     Some(XefgInputs {
         depth: i.copies.depth.clone(),
         vectors: i.copies.vectors.clone(),
-        lease: i.lease,
+        lease: XefgLease(i.lease),
         render: i.render,
         vectors_size: i.vectors_size,
         vectors_scale: i.vectors_scale,
@@ -1921,6 +1934,13 @@ fn note_frame_fence(fence: &ID3D12Fence, value: u64) {
     held(&FRAME_FENCES).push(FenceCheckpoint { fence: fence.clone(), value });
 }
 
+/// Records the latest `GRAPHICS` fence checkpoint for XeSS FG presents so the
+/// pre-tick `V_K` GPU-fence cap (`wait_previous_frame`) bounds CPU-to-GPU lead
+/// identically to DLSS/FSR/MVFG frame generation.
+pub(crate) fn note_xefg_frame_fence(fence: &ID3D12Fence, value: u64) {
+    note_frame_fence(fence, value);
+}
+
 fn clear_frame_fences() {
     held(&FRAME_FENCES).clear();
 }
@@ -1932,7 +1952,7 @@ fn clear_frame_fences() {
 /// frame (`<= 4-5` submissions), bounding input latency and keeping `texevents`
 /// sharp mip promotions unblocked while avoiding GPU idle bubbles.
 pub(crate) fn wait_previous_frame() {
-    if generated_each() == 0 || !fg_fence_cap_enabled() {
+    if (generated_each() == 0 && !crate::xefg::presents()) || !fg_fence_cap_enabled() {
         return;
     }
     let curr = {

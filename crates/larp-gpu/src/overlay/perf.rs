@@ -388,8 +388,9 @@ mod sampler {
         }
     }
 
-    /// The rate frame generation presents at, in the head.
-    const GENERATED: [u8; 3] = [132, 204, 148];
+    /// The rate frame generation presents at (green) and the title's native rate (warm yellow).
+    const GENERATED: [u8; 3] = [140, 224, 168];
+    const NATIVE_FPS: [u8; 3] = [242, 201, 76];
 
     /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
     /// together, and the card's memory no pool names.
@@ -471,23 +472,40 @@ mod sampler {
             };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
+            let mut header_ms = String::new();
             if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
-                let mut after = rate.chars().count() as u16 * 2 + 1;
-                head.push(span(0, rate, Tone::Heading));
+                let native = n as f32 * 1000.0 / sum;
                 if let Some(shown) = shown {
-                    let shown = format!("({shown:.0})");
-                    let width = shown.chars().count() as u16;
-                    head.push(span(after, shown, Tone::Rgb(GENERATED)));
+                    let fg_str = format!("{shown:.0}");
+                    let mut after = fg_str.chars().count() as u16 * 2 + 1;
+                    head.push(span(0, fg_str, Tone::Rgb(GENERATED)));
+                    let nat_str = format!("({native:.0})");
+                    let width = nat_str.chars().count() as u16;
+                    head.push(span(after, nat_str, Tone::Rgb(NATIVE_FPS)));
                     after += width + 1;
+                    head.push(span(after, "fps", Tone::Dim));
+                    let shown_ms = if shown > 0.0 { 1000.0 / shown } else { f64::from(sum / n as f32) };
+                    header_ms = format!("{shown_ms:.1} ms");
+                } else {
+                    let rate = format!("{native:.0}");
+                    let after = rate.chars().count() as u16 * 2 + 1;
+                    head.push(span(0, rate, Tone::Rgb(NATIVE_FPS)));
+                    head.push(span(after, "fps", Tone::Dim));
+                    header_ms = format!("{:.1} ms", sum / n as f32);
                 }
-                head.push(span(after, "fps", Tone::Dim));
-                head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
             } else {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
+                header_ms = "- ms".to_owned();
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
+            let amer_header = Row {
+                band: Band::Plain,
+                spans: vec![
+                    span(0, "AMER", Tone::Rgb([232, 140, 166])),
+                    right(header_ms, Tone::Value),
+                ],
+            };
+            let mut rows = vec![amer_header, Row { band: Band::Head, spans: head }];
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.

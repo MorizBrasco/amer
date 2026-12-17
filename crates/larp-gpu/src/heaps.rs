@@ -191,7 +191,10 @@ pub(crate) enum Kind {
 /// geometry chunks pack cleanly without relocation churn (`NYS` idle gaps).
 const TILE_HEAP: u64 = 16 << 20;
 const TINY_TILE_HEAP: u64 = 16 << 20;
-/// A heap's size for [`Kind::CardRtTiles`] (immovable RT sparse tiles).
+/// A heap's size for [`Kind::CardRtTiles`] (immovable 64 KiB RT sparse tiles).
+/// On `<= 6 GiB` cards, 2 MiB (32 tiles/heap) is the verified sweet spot:
+/// keeps heap count low (`~38` vs `85–102` at 1 MiB) while avoiding the
+/// `69 MB` stranded free-slack spike seen at 4 MiB.
 const RT_TILE_HEAP: u64 = 8 << 20;
 const TINY_RT_TILE_HEAP: u64 = 2 << 20;
 /// A heap's size for [`Kind::CardSlabs`]: holds four `2 MiB` RT BLAS slabs
@@ -517,7 +520,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         let attempt = pools()[kind as usize].creation.begin(Instant::now)?;
         let size = kind_heap_size(kind);
         let not_zeroed = match kind {
-            Kind::Upload | Kind::ReadBack | Kind::CardSlabs => D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            Kind::Upload | Kind::ReadBack | Kind::CardSlabs | Kind::CardRtTiles => {
+                D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+            }
             _ => D3D12_HEAP_FLAG_NONE,
         };
         let desc = D3D12_HEAP_DESC {
@@ -607,7 +612,7 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 }
 
 /// A piece free again: joined with the free pieces beside it. Card VRAM heaps
-/// release immediately when empty (except one spare for `Card`/`CardTiles`);
+/// release immediately when empty (except one spare for `Card`/`CardTiles`/`CardRtTiles`);
 /// PC system-memory heaps (`Upload`, `ReadBack`, `Shared`) retain 1 spare and
 /// hold extra empty heaps for [`PC_EMPTY_HOLD`] (60 s, PR #3571) to eliminate
 /// upload-heap churn stutters on streaming bursts.
@@ -624,7 +629,8 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         h.free.give_back(at, len);
         if h.empty() {
             if on_card {
-                let keep_spare = kind != Kind::CardSlabs as usize && kind != Kind::CardRtTiles as usize;
+                let keep_spare = kind != Kind::CardSlabs as usize
+                    && !(kind == Kind::CardRtTiles as usize && PRESSURE.load(Ordering::Relaxed));
                 let other_empty = pool
                     .heaps
                     .iter()
@@ -1153,7 +1159,9 @@ mod tests {
         assert_eq!(SMALL_CARD_HEAP % STEP, 0);
         // <= 6 GiB card shrinks slab/RT-tile heaps while keeping geometry tile, buffer & PC heaps intact.
         assert_eq!(heap_size_for_kind(Kind::CardSlabs, 6 << 30), 2 << 20);
-        assert_eq!(heap_size_for_kind(Kind::CardRtTiles, 6 << 30), 2 << 20);
+        assert_eq!(heap_size_for_kind(Kind::CardRtTiles, 6 << 30), TINY_RT_TILE_HEAP);
+        assert_eq!(TINY_RT_TILE_HEAP, 2 << 20);
+        assert!(TINY_RT_TILE_HEAP >= STEP && TINY_RT_TILE_HEAP % STEP == 0);
         assert_eq!(heap_size_for_kind(Kind::CardTiles, 6 << 30), 16 << 20);
         assert_eq!(heap_size_for_kind(Kind::Card, 6 << 30), 32 << 20);
         assert_eq!(heap_size_for_kind(Kind::Upload, 6 << 30), PC_HEAP);

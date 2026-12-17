@@ -290,22 +290,22 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+const BACKGROUND: [u8; 3] = [18, 9, 14];
+const BORDER: [u8; 3] = [88, 36, 54];
+const TITLE_BAND: [u8; 3] = [34, 14, 24];
+const SELECTED_BAND: [u8; 3] = [82, 24, 46];
+const RULE: [u8; 3] = [66, 36, 48];
+const MARK: [u8; 3] = [244, 240, 242];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Heading => [244, 240, 242],
+        Tone::Text => [236, 226, 230],
+        Tone::Dim => [164, 146, 154],
+        Tone::Value => [242, 217, 224],
+        Tone::Fixed => [242, 201, 76],
+        Tone::Now => [140, 224, 168],
+        Tone::Later => [232, 140, 166],
         Tone::Rgb(colour) => colour,
     }
 }
@@ -1109,7 +1109,8 @@ mod copy {
         }
         let at = match place {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Top => ((width - f.Width) / 2, (14 * height).div_ceil(941)),
+            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())

@@ -599,6 +599,16 @@ pub(super) enum Effect {
     Writes,
 }
 
+fn env_flag_default_on(name: &str) -> bool {
+    std::env::var_os(name).is_none_or(|v| v != "0")
+}
+
+/// Kill-switch for Antrean 3 #2 (`4|8` align promotion, root SRV `align=16`, store pre-scan).
+fn opt_ldg128_ext() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_flag_default_on("LARP_OPT_LDG128_EXT"))
+}
+
 pub(super) fn effect(f: &Func) -> Effect {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
     match f.attr {
@@ -5025,16 +5035,22 @@ impl Module {
     /// calls in the same block and write-free region (up to 4 dwords,
     /// `mask = 1/3/7`) into a single wide load placed at the earliest load in the run.
     fn coalesce_raw_loads(&mut self, effects: &[Effect]) -> bool {
+        let ldg128_ext = opt_ldg128_ext();
         let mut raw_load_fn = Vec::with_capacity(self.funcs.len());
+        let mut raw_store_fn = Vec::with_capacity(self.funcs.len());
         let mut has_raw_load = false;
+        let mut has_raw_store = false;
         let mut annotate_fn = None;
         let mut binary_i32_fn = None;
         let mut heap_handle_fn = None;
         for (idx, f) in self.funcs.iter().enumerate() {
             let name = f.name.as_str();
             let is_raw = name.starts_with("dx.op.rawBufferLoad.");
+            let is_store = name.starts_with("dx.op.rawBufferStore.");
             has_raw_load |= is_raw;
+            has_raw_store |= is_store;
             raw_load_fn.push(is_raw);
+            raw_store_fn.push(is_store);
             if name == "dx.op.annotateHandle" {
                 annotate_fn = Some(idx as u32);
             } else if name == "dx.op.binary.i32" {
@@ -5043,7 +5059,7 @@ impl Module {
                 heap_handle_fn = Some(idx as u32);
             }
         }
-        if !has_raw_load || annotate_fn.is_none() {
+        if (!has_raw_load && !(ldg128_ext && has_raw_store)) || annotate_fn.is_none() {
             return false;
         }
         let mut narrow_count = 0usize;
@@ -5052,26 +5068,44 @@ impl Module {
             for &id in &blk.body {
                 if let Some((_, args, src_handle)) =
                     self.raw_srv_load(id, &raw_load_fn, annotate_fn)
-                    && let [_, _, _, elem_off, mask_v, align_v] = args
+                    && let [_, handle_v, _, elem_off, mask_v, align_v] = args
                     && matches!(
                         elem_off,
                         V::Const(c) if matches!(self.consts[*c as usize].1, Const::Undef)
                     )
-                    && self.int_k(*align_v) == Some((32, 4))
+                    && if ldg128_ext {
+                        matches!(self.int_k(*align_v), Some((32, 4 | 8)))
+                    } else {
+                        self.int_k(*align_v) == Some((32, 4))
+                    }
                 {
                     if matches!(self.int_k(*mask_v), Some((8, 1 | 3 | 7))) {
                         narrow_count += 1;
                     }
+                    let is_heap = heap_handle_fn.is_some_and(|hf| {
+                        matches!(src_handle, V::Inst(si) if matches!(self.insts[si as usize].op, Op::Call(cf, _) if cf == hf))
+                    });
                     if matches!(self.int_k(*mask_v), Some((8, 3 | 15)))
-                        && heap_handle_fn.is_some_and(|hf| {
-                            matches!(src_handle, V::Inst(si) if matches!(self.insts[si as usize].op, Op::Call(cf, _) if cf == hf))
-                        })
+                        && (is_heap || (ldg128_ext && self.root_srv_slot_of(*handle_v).is_some()))
                     {
                         has_align_cand = true;
                     }
                     if narrow_count >= 2 {
                         break 'scan;
                     }
+                } else if ldg128_ext
+                    && !has_align_cand
+                    && let Op::Call(f, ref args) = self.insts[id as usize].op
+                    && raw_store_fn[f as usize]
+                    && args.len() == 10
+                    && matches!(
+                        args[3],
+                        V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)
+                    )
+                    && matches!(self.int_k(args[8]), Some((8, 3 | 15)))
+                    && matches!(self.int_k(args[9]), Some((32, 4 | 8)))
+                {
+                    has_align_cand = true;
                 }
             }
         }
@@ -5186,7 +5220,12 @@ impl Module {
                 ) {
                     continue;
                 }
-                if self.int_k(*align_v) != Some((32, 4)) {
+                let align_match = if ldg128_ext {
+                    matches!(self.int_k(*align_v), Some((32, 4 | 8)))
+                } else {
+                    self.int_k(*align_v) == Some((32, 4))
+                };
+                if !align_match {
                     continue;
                 }
                 let Some((8, mask_bits)) = self.int_k(*mask_v) else {
@@ -5445,9 +5484,11 @@ impl Module {
                         }
                     };
                     i = j;
-                    // Promote `ResourceDescriptorHeap` raw SRV alignment to 16/8 when provably aligned
+                    // Promote `ResourceDescriptorHeap` & 16B-aligned root SRV raw loads to 16/8 when provably aligned
                     // (RTX 4050 probe: -29% SASS & 1.50x faster L2 throughput on heap raw SRVs).
-                    let wide_align = if min_cand.is_heap {
+                    let can_promote_wide = min_cand.is_heap
+                        || (ldg128_ext && self.root_srv_slot_of(min_cand.handle).is_some());
+                    let wide_align = if can_promote_wide {
                         let lzb = self.low_zero_bits(wide_addr);
                         if total_dwords == 4 && lzb >= 4 {
                             Some(self.i32(16))
@@ -5523,12 +5564,6 @@ impl Module {
         // raw SRV/UAV loads & stores emitted directly by `lower.rs` (D3D12 guarantees 16B base
         // alignment for all heap raw views) and on host `SLOT_MEMORY` `.v2` loads (8B aligned).
         {
-            let mut raw_store_fn = vec![false; self.funcs.len()];
-            for (idx, f) in self.funcs.iter().enumerate() {
-                if f.name.starts_with("dx.op.rawBufferStore.") {
-                    raw_store_fn[idx] = true;
-                }
-            }
             let ff = self.fixed_funcs();
             let mut promote: Vec<(u32, usize, u32)> = Vec::new();
             for blk in &self.blocks {
@@ -5543,8 +5578,18 @@ impl Module {
                         if !matches!(
                             elem_off,
                             V::Const(c) if matches!(self.consts[*c as usize].1, Const::Undef)
-                        ) || self.int_k(*align_v) != Some((32, 4))
-                        {
+                        ) {
+                            continue;
+                        }
+                        let Some((32, cur_align)) = self.int_k(*align_v) else {
+                            continue;
+                        };
+                        let align_ok = if ldg128_ext {
+                            matches!(cur_align, 4 | 8)
+                        } else {
+                            cur_align == 4
+                        };
+                        if !align_ok {
                             continue;
                         }
                         let Some((8, mask_bits)) = self.int_k(*mask_v) else {
@@ -5563,16 +5608,23 @@ impl Module {
                                 false
                             }
                         });
+                        let is_root_srv =
+                            ldg128_ext && !is_heap_raw && self.root_srv_slot_of(*handle).is_some();
                         let is_mem_table =
                             !is_heap_raw && self.host_table_slot(Some(*handle), &ff) == Some(254);
-                        if !is_heap_raw && !is_mem_table {
+                        if !is_heap_raw && !is_root_srv && !is_mem_table {
                             continue;
                         }
                         let lzb = self.low_zero_bits(*addr);
-                        if is_heap_raw && mask_bits == 15 && lzb >= 4 {
-                            promote.push((id, 5, 16));
+                        let target_align = if (is_heap_raw || is_root_srv) && mask_bits == 15 && lzb >= 4 {
+                            16
                         } else if mask_bits == 3 && lzb >= 3 {
-                            promote.push((id, 5, 8));
+                            8
+                        } else {
+                            0
+                        };
+                        if target_align > cur_align as u32 {
+                            promote.push((id, 5, target_align));
                         }
                     } else if raw_store_fn[f as usize] {
                         // `rawBufferStore(op, uav, index, elemOff, v0, v1, v2, v3, mask, align)`
@@ -5584,8 +5636,18 @@ impl Module {
                         if !matches!(
                             elem_off,
                             V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)
-                        ) || self.int_k(align_v) != Some((32, 4))
-                        {
+                        ) {
+                            continue;
+                        }
+                        let Some((32, cur_align)) = self.int_k(align_v) else {
+                            continue;
+                        };
+                        let align_ok = if ldg128_ext {
+                            matches!(cur_align, 4 | 8)
+                        } else {
+                            cur_align == 4
+                        };
+                        if !align_ok {
                             continue;
                         }
                         let Some((8, mask_bits)) = self.int_k(mask_v) else {
@@ -5608,10 +5670,15 @@ impl Module {
                             continue;
                         }
                         let lzb = self.low_zero_bits(addr);
-                        if mask_bits == 15 && lzb >= 4 {
-                            promote.push((id, 9, 16));
+                        let target_align = if mask_bits == 15 && lzb >= 4 {
+                            16
                         } else if mask_bits == 3 && lzb >= 3 {
-                            promote.push((id, 9, 8));
+                            8
+                        } else {
+                            0
+                        };
+                        if target_align > cur_align as u32 {
+                            promote.push((id, 9, target_align));
                         }
                     }
                 }
@@ -10462,6 +10529,8 @@ impl Module {
                 ty: inv_ty,
                 op: Op::Select(active_init, inv_v, zero_inv),
             });
+            repl.push(None);
+            uses.push(0);
             self.blocks[pre].body.push(safe_inv_id);
             repl[picked_id as usize] = Some(V::Inst(safe_inv_id));
 
@@ -10492,6 +10561,8 @@ impl Module {
                     ty: acc_ty,
                     op: Op::Select(active_init, val_m, pre_acc),
                 });
+                repl.push(None);
+                uses.push(0);
                 self.blocks[pre].body.push(out_sel_id);
                 repl[upd_id as usize] = Some(V::Inst(out_sel_id));
             }
@@ -16977,6 +17048,61 @@ mod tests {
         k.m.optimise(FOLD | DEAD);
         assert_eq!(k.m.type_of(p_ok), f16t, "clean i16 bitcast loop PHI must retype to half");
         assert_eq!(k.m.type_of(p_snan), i16t, "sNaN 0x7C01 i16 PHI must stay i16");
+        k.m.write();
+    }
+
+    #[test]
+    fn antrean3_ldg128_promotes_align8_to_16_and_fixed_point() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let i8t = k.m.int(8);
+        let i1t = k.m.int(1);
+        let props_t = k.m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let resret_t = k.m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let heap_ty = k.m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let ann_ty = k.m.func_ty(i32t, vec![i32t, i32t, props_t]);
+        let load_ty = k.m.func_ty(resret_t, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+        let heap_f = k.m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let ann_f = k.m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let raw_load_f = k.m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadOnly), false);
+
+        let c0 = k.m.i32(0);
+        let c1 = k.m.i32(1);
+        let c3 = k.m.i32(3);
+        let c4 = k.m.i32(4);
+        let c8 = k.m.i32(8);
+        let c11 = k.m.i32(11);
+        let c139 = k.m.i32(139);
+        let c216 = k.m.i32(216);
+        let c218 = k.m.i32(218);
+        let m15 = k.m.i8(15);
+        let m3 = k.m.i8(3);
+        let bfalse = k.m.bool(false);
+        let undef = k.m.undef(i32t);
+
+        let idx = k.m.call(k.b, k.reads, vec![c0]);
+        let addr16 = k.m.bin(k.b, Bin::Shl, idx, c4);
+        let addr8 = k.m.bin(k.b, Bin::Shl, idx, c3);
+        let raw_h = k.m.call(k.b, heap_f, vec![c218, c1, bfalse, bfalse]);
+        let props = k.m.aggregate(props_t, &[c11, c0]);
+        let ann = k.m.call(k.b, ann_f, vec![c216, raw_h, props]);
+
+        // Already align=8 with mask=15 and lzb>=4 -> must promote to 16.
+        let load16 = k.m.call(k.b, raw_load_f, vec![c139, ann, addr16, undef, m15, c8]);
+        // Already align=8 with mask=3 and lzb>=3 -> must stay 8 (no redundant rewrite).
+        let load8 = k.m.call(k.b, raw_load_f, vec![c139, ann, addr8, undef, m3, c8]);
+        let e0 = k.m.extract(k.b, load16, 0);
+        let e1 = k.m.extract(k.b, load8, 0);
+        let sum = k.m.bin(k.b, Bin::Add, e0, e1);
+        k.m.call(k.b, k.writes, vec![c0, sum]);
+        k.m.terminate(k.b, Term::Ret);
+
+        let effects = k.m.effects();
+        assert!(k.m.coalesce_raw_loads(&effects), "align=8 mask=15 should promote to 16");
+        let V::Inst(l16_id) = load16 else { unreachable!() };
+        let Op::Call(_, ref args16) = k.m.insts[l16_id as usize].op else { unreachable!() };
+        assert_eq!(k.m.int_k(args16[5]), Some((32, 16)));
+        assert!(!k.m.coalesce_raw_loads(&effects), "second pass must reach fixed point (no align=8->8 loop)");
         k.m.write();
     }
 }

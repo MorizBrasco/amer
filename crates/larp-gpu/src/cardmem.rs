@@ -454,9 +454,23 @@ pub(crate) fn pressure_tick(frame: u64) {
                 );
             }
         }
-        let elastic_cap = f.budget.saturating_sub(128 << 20).max(f.target());
+        let elastic_cap = elastic_cap_for(f, ASKED.load(Relaxed));
         crate::pager::elastic_tick(effective_used(f), elastic_cap);
     }
+}
+
+/// Elastic streaming ceiling by VRAM tier:
+/// - `<= 6.5 GiB`: `budget - 128 MiB` (verified `EE5F1B29` baseline on 6 GB).
+/// - `8 GiB` (`6.5–9 GiB`) without `--card-budget`: reserve at least `384 MiB`
+///   and cap at `6,400 MiB` so DLSS/FG stays clear of the ~7 GB WDDM cliff.
+/// - `8 GiB` with explicit `--card-budget` or `> 9 GiB`: `budget - 128 MiB`.
+fn elastic_cap_for(f: Figures, asked: u64) -> u64 {
+    let default_cap = f.budget.saturating_sub(128 << 20).max(f.target());
+    if asked == 0 && f.budget > (6656 << 20) && f.budget <= (9216 << 20) {
+        let safe_8gb = f.budget.saturating_sub(384 << 20).min(6400 << 20);
+        return safe_8gb.max(f.target().min(6400 << 20));
+    }
+    default_cap
 }
 
 /// Frames between two [`summary`] lines (about half a minute at 30).
@@ -797,5 +811,20 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn elastic_cap_preserves_6gb_and_protects_8gb_headroom() {
+        let f6 = Figures { budget: 5152 << 20, system: 5152 << 20, used: 4500 << 20 };
+        assert_eq!(elastic_cap_for(f6, 0), 5024 << 20);
+
+        let f8_unasked = Figures { budget: 7100 << 20, system: 7100 << 20, used: 5000 << 20 };
+        assert_eq!(elastic_cap_for(f8_unasked, 0), 6400 << 20);
+
+        let f8_asked = Figures { budget: 6400 << 20, system: 7100 << 20, used: 5000 << 20 };
+        assert_eq!(elastic_cap_for(f8_asked, 6400 << 20), 6272 << 20);
+
+        let f12 = Figures { budget: 11264 << 20, system: 11264 << 20, used: 6000 << 20 };
+        assert_eq!(elastic_cap_for(f12, 0), 11136 << 20);
     }
 }

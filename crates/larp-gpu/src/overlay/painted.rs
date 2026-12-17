@@ -155,7 +155,34 @@ fn paint_loop(from: Receiver<Snapshot>) {
             continue;
         }
         let mut canvas = small::paint(&s, s.height);
-        shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
+        let base_op = (super::panels::opacity() * 0.92).clamp(0.0, 0.88);
+        // S6 Edge-Fade Vignette: soft elliptical Capcom Wine shadow fading cleanly to 0 at all edges.
+        let colour = super::panels::background();
+        let (w_f, h_f) = (canvas.w.max(2) as f32, canvas.h.max(2) as f32);
+        let (cx, cy) = (w_f * 0.5, h_f * 0.5);
+        for (y, row) in canvas.px.chunks_exact_mut((canvas.w * 4) as usize).enumerate() {
+            let dy = (y as f32 + 0.5 - cy) / (h_f * 0.5);
+            let fy = y as f32 / (h_f - 1.0);
+            for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                let dx = (x as f32 + 0.5 - cx) / (w_f * 0.5);
+                let dist = (dx * dx + dy * dy).sqrt();
+                let falloff = (1.0 - dist).clamp(0.0, 1.0).powf(1.65);
+                let s_op = base_op * falloff;
+                if s_op <= 0.0 {
+                    continue;
+                }
+                let fx = x as f32 / (w_f - 1.0);
+                let a = f32::from(p[3]) / 255.0;
+                let under = s_op * (1.0 - a);
+                for i in 0..3 {
+                    let top = colour[0][i] + (colour[1][i] - colour[0][i]) * fx;
+                    let bottom = colour[2][i] + (colour[3][i] - colour[2][i]) * fx;
+                    let at = top + (bottom - top) * fy;
+                    p[i] = (f32::from(p[i]) + under * at).round().min(255.0) as u8;
+                }
+                p[3] = ((a + under) * 255.0).round().min(255.0) as u8;
+            }
+        }
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.

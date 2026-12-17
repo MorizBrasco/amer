@@ -266,29 +266,51 @@ PSOutput main(PSInput inp)
                 float occSum = 0.0f;
                 float wSum = 0.0f;
 
+                int firstCx = max(baseCell.x - 1, 0);
+                int lastCx = min(baseCell.x + 1, int(foundDims.x) - 1);
+                bool hasRowX = (firstCx <= lastCx);
+                float dx0 = fracOff.x + float(baseCell.x);
+                float dx02 = dx0 * dx0;
+
                 [branch]
                 if (falloffExp > 0.0f)
                 {
-                    for (int ox = -1; ox <= 1; ++ox)
+                    for (int oz = -1; oz <= 1; ++oz)
                     {
-                        int cx = baseCell.x + ox;
-                        bool inX = (uint(cx) < foundDims.x);
-                        float dx = fracOff.x + float(cx);
-                        float dx2 = dx * dx;
+                        int cz = baseCell.z + oz;
+                        bool inZ = (uint(cz) < foundDims.z);
+                        float dz = fracOff.z + float(cz);
+                        float dz2 = dz * dz;
+                        if (dz2 >= 2.25f) continue;
 
                         for (int oy = -1; oy <= 1; ++oy)
                         {
                             int cy = baseCell.y + oy;
-                            bool inXY = inX && (uint(cy) < foundDims.y);
+                            bool inZY = inZ && (uint(cy) < foundDims.y);
                             float dy = fracOff.y + float(cy);
-                            float dxy2 = mad(dy, dy, dx2);
-                            if (dxy2 >= 2.25f) continue;
+                            float dzy2 = mad(dy, dy, dz2);
+                            if (mad(dx0, dx0, dzy2) >= 2.25f) continue;
 
-                            for (int oz = -1; oz <= 1; ++oz)
+                            uint rowBase = 0u;
+                            uint w0 = 0u;
+                            uint bits0 = 0u;
+                            uint bits1 = 0u;
+                            if (inZY && hasRowX)
                             {
-                                int cz = baseCell.z + oz;
-                                float dz = fracOff.z + float(cz);
-                                float d2 = mad(dz, dz, dxy2);
+                                rowBase = (uint(cz) * foundDims.y + uint(cy)) * foundDims.x;
+                                uint b0 = rowBase + uint(firstCx);
+                                uint b1 = rowBase + uint(lastCx);
+                                w0 = b0 >> 5u;
+                                uint w1 = b1 >> 5u;
+                                bits0 = matBuf.Load(raw_off(matBase, foundBfOff + (w0 << 2u)));
+                                bits1 = (w1 != w0) ? matBuf.Load(raw_off(matBase, foundBfOff + (w1 << 2u))) : bits0;
+                            }
+
+                            for (int ox = -1; ox <= 1; ++ox)
+                            {
+                                int cx = baseCell.x + ox;
+                                float dx = fracOff.x + float(cx);
+                                float d2 = (ox == 0) ? (dzy2 + dx02) : mad(dx, dx, dzy2);
                                 if (d2 >= 2.25f) continue;
 
                                 float t = saturate((sqrt(d2) - 1.5f) * NEG_TWO_THIRDS);
@@ -307,12 +329,11 @@ PSOutput main(PSInput inp)
                                     w = exp2(falloffExp * log2(t));
                                 }
 
-                                if (inXY && (uint(cz) < foundDims.z))
+                                if (inZY && (uint(cx) < foundDims.x))
                                 {
-                                    uint bitIdx = (uint(cz) * foundDims.y + uint(cy)) * foundDims.x + uint(cx);
-                                    uint wordOff = (bitIdx >> 5u) << 2u;
-                                    uint bits = matBuf.Load(raw_off(matBase, foundBfOff + wordOff));
-                                    if ((bits & (1u << (bitIdx & 31u))) != 0u)
+                                    uint bitIdx = rowBase + uint(cx);
+                                    uint wordBits = ((bitIdx >> 5u) == w0) ? bits0 : bits1;
+                                    if ((wordBits & (1u << (bitIdx & 31u))) != 0u)
                                     {
                                         occSum += w;
                                     }
@@ -324,37 +345,51 @@ PSOutput main(PSInput inp)
                 }
                 else
                 {
-                    for (int ox = -1; ox <= 1; ++ox)
+                    for (int oz = -1; oz <= 1; ++oz)
                     {
-                        int cx = baseCell.x + ox;
-                        bool inX = (uint(cx) < foundDims.x);
-                        float dx = fracOff.x + float(cx);
-                        float dx2 = dx * dx;
+                        int cz = baseCell.z + oz;
+                        bool inZ = (uint(cz) < foundDims.z);
+                        float dz = fracOff.z + float(cz);
+                        float dz2 = dz * dz;
 
                         for (int oy = -1; oy <= 1; ++oy)
                         {
                             int cy = baseCell.y + oy;
-                            bool inXY = inX && (uint(cy) < foundDims.y);
+                            bool inZY = inZ && (uint(cy) < foundDims.y);
                             float dy = fracOff.y + float(cy);
-                            float dxy2 = mad(dy, dy, dx2);
+                            float dzy2 = mad(dy, dy, dz2);
 
-                            for (int oz = -1; oz <= 1; ++oz)
+                            uint rowBase = 0u;
+                            uint w0 = 0u;
+                            uint bits0 = 0u;
+                            uint bits1 = 0u;
+                            if (inZY && hasRowX)
                             {
-                                int cz = baseCell.z + oz;
+                                rowBase = (uint(cz) * foundDims.y + uint(cy)) * foundDims.x;
+                                uint b0 = rowBase + uint(firstCx);
+                                uint b1 = rowBase + uint(lastCx);
+                                w0 = b0 >> 5u;
+                                uint w1 = b1 >> 5u;
+                                bits0 = matBuf.Load(raw_off(matBase, foundBfOff + (w0 << 2u)));
+                                bits1 = (w1 != w0) ? matBuf.Load(raw_off(matBase, foundBfOff + (w1 << 2u))) : bits0;
+                            }
+
+                            for (int ox = -1; ox <= 1; ++ox)
+                            {
+                                int cx = baseCell.x + ox;
                                 float w = 1.0f;
                                 if (falloffExp != 0.0f)
                                 {
-                                    float dz = fracOff.z + float(cz);
-                                    float t = saturate((sqrt(mad(dz, dz, dxy2)) - 1.5f) * NEG_TWO_THIRDS);
+                                    float dx = fracOff.x + float(cx);
+                                    float t = saturate((sqrt(mad(dx, dx, dzy2)) - 1.5f) * NEG_TWO_THIRDS);
                                     w = exp2(falloffExp * log2(t));
                                 }
 
-                                if (inXY && (uint(cz) < foundDims.z))
+                                if (inZY && (uint(cx) < foundDims.x))
                                 {
-                                    uint bitIdx = (uint(cz) * foundDims.y + uint(cy)) * foundDims.x + uint(cx);
-                                    uint wordOff = (bitIdx >> 5u) << 2u;
-                                    uint bits = matBuf.Load(raw_off(matBase, foundBfOff + wordOff));
-                                    if ((bits & (1u << (bitIdx & 31u))) != 0u)
+                                    uint bitIdx = rowBase + uint(cx);
+                                    uint wordBits = ((bitIdx >> 5u) == w0) ? bits0 : bits1;
+                                    if ((wordBits & (1u << (bitIdx & 31u))) != 0u)
                                     {
                                         occSum += w;
                                     }
@@ -370,66 +405,16 @@ PSOutput main(PSInput inp)
         }
     }
 
-    // Sample normal & spec/rough/tint maps (implicit derivatives valid for whole 2x2 quad).
-    Texture2D<float4> normTex = ResourceDescriptorHeap[normSlot];
-    Texture2D<float4> specTex = ResourceDescriptorHeap[specSlot];
-    SamplerState sampNorm = SamplerDescriptorHeap[75];
-    SamplerState sampSpec = SamplerDescriptorHeap[67];
-
-    float2 normRG = normTex.Sample(sampNorm, uv).xy;
-    float4 specSample = specTex.Sample(sampSpec, uv);
-
-    // Material constants from cbC.
-    float2 c20 = asfloat(cbC.Load2(min(cbCBase + 32u, RAW_MAX_OFFSET)));  // 0x20: tintStrength, lumaScale
-    float3 c84 = asfloat(cbC.Load3(min(cbCBase + 132u, RAW_MAX_OFFSET))); // 0x84: normalScale, grazingRoughScale, alphaScale
-
-    // Tangent-space normal -> world-space normal.
-    float2 nTS_xy = mad(normRG, 2.0f, -1.0f);
-    float nTS_z = sqrt(max(asfloat(0x38d1b717u), mad(-nTS_xy.x, nTS_xy.x, mad(-nTS_xy.y, nTS_xy.y, 1.0f))));
-    if (c84.x != 1.0f)
-    {
-        nTS_xy *= c84.x;
-    }
-
-    float3 vtxN = inp.tc1 * faceSign;
-    float3 N_ws = safe_normalize(inp.tc2 * nTS_xy.x + inp.tc3 * nTS_xy.y + vtxN * nTS_z);
-
-    // Specular anti-aliasing from coarse normal derivatives + grazing roughness boost.
-    float3 dNdx = ddx_coarse(N_ws);
-    float3 dNdy = ddy_coarse(N_ws);
-    float normVar = dot(dNdy, dNdy) + dot(dNdx, dNdx);
-
+    // Hoisted Kill #2 (distance fade + Interleaved Gradient Noise dither test) before normal/spec fetches.
+    // All-dead 2x2 quads terminate early before sampling normTex/specTex or computing N_ws/specAA;
+    // partial quads retain helper lanes so downstream Sample() and ddx_coarse(N_ws) remain quad-valid.
     uint frmBase;
     ByteAddressBuffer frmBuf = open_raw(tabA, 1760u, frmBase); // 0x6e0
-    float roughMipBias = asfloat(frmBuf.Load(raw_off(frmBase, 1568u))); // 0x620
-
-    const float INV_TWO_PI = asfloat(0x3e22f983u);
-    float specAA = sqrt(min(asfloat(0x3e3851ecu), (INV_TWO_PI * normVar) * (roughMipBias + 1.0f)));
-
-    float3 viewDir = safe_normalize(inp.tc4);
-    float fres1 = saturate(1.0f + dot(N_ws, viewDir));
-    float fres2 = fres1 * fres1;
-    float fres4 = fres2 * fres2;
-    float fres10 = (fres4 * fres4) * fres2;
-    float baseRough = mad(fres10, mad(c84.y + 1.0f, specSample.g, -specSample.g), specSample.g);
-    float roughness = saturate(baseRough + specAA);
-
-    // Albedo vertex tinting.
-    float luma = mad(asfloat(0x3d93a92au), albedo.b, mad(asfloat(0x3e59999au), albedo.r, asfloat(0x3f372474u) * albedo.g));
-    float tintLuma = c20.y * luma;
-    float tintMask = c20.x * (specSample.a * inp.color1.w);
-    float3 tintedAlbedo = mad(mad(tintLuma, inp.color1.rgb, -albedo.rgb), tintMask, albedo.rgb);
-
-    // Motion vectors & distance fade.
-    uint jitterBase;
-    ByteAddressBuffer jitterBuf = open_raw(tabB, FOLIAGE_JITTER_TABLE_B_OFF, jitterBase);
-    float2 jitterDelta = asfloat(jitterBuf.Load2(raw_off(jitterBase, 68u))); // 0x44, 0x48
-
-    float invPrevW = rcp(inp.tc6.w);
-    float2 mv = mad(jitterDelta, 0.5f, mad(inp.tc6.xy, invPrevW, -inp.svPos.xy));
+    float3 c84 = asfloat(cbC.Load3(min(cbCBase + 132u, RAW_MAX_OFFSET))); // 0x84: normalScale, grazingRoughScale, alphaScale
 
     int uvInt = int(10.0f * uv.y);
     float opacity = voxOcc * inp.color3;
+    float mvFade = 1.0f;
 
     [branch]
     if ((objFlags & 2u) == 0u)
@@ -442,12 +427,11 @@ PSOutput main(PSInput inp)
             float fadeT = saturate(fadeRange.y * (inp.svPos.w - fadeRange.x));
             float fadeT3 = (fadeT * fadeT) * fadeT;
             opacity *= fadeT;
-            mv *= fadeT3;
+            mvFade = fadeT3;
             uvInt = int(fadeT3 * float(uvInt));
         }
     }
 
-    // Interleaved Gradient Noise dither test (Kill #2).
     uint frameIdx = frmBuf.Load(raw_off(frmBase, 1520u)); // 0x5f0
     uint seed = (((uint(uvInt) << 4u) | 9u) + frameIdx) & 63u;
     float2 ignPos = mad(asfloat(0x40b2d2d8u), float(seed), inp.svPos.xy);
@@ -470,6 +454,61 @@ PSOutput main(PSInput inp)
     {
         discard;
     }
+
+    // Sample normal & spec/rough/tint maps (implicit derivatives valid for whole 2x2 quad).
+    Texture2D<float4> normTex = ResourceDescriptorHeap[normSlot];
+    Texture2D<float4> specTex = ResourceDescriptorHeap[specSlot];
+    SamplerState sampNorm = SamplerDescriptorHeap[75];
+    SamplerState sampSpec = SamplerDescriptorHeap[67];
+
+    float2 normRG = normTex.Sample(sampNorm, uv).xy;
+    float4 specSample = specTex.Sample(sampSpec, uv);
+
+    // Material constants from cbC.
+    float2 c20 = asfloat(cbC.Load2(min(cbCBase + 32u, RAW_MAX_OFFSET)));  // 0x20: tintStrength, lumaScale
+
+    // Tangent-space normal -> world-space normal.
+    float2 nTS_xy = mad(normRG, 2.0f, -1.0f);
+    float nTS_z = sqrt(max(asfloat(0x38d1b717u), mad(-nTS_xy.x, nTS_xy.x, mad(-nTS_xy.y, nTS_xy.y, 1.0f))));
+    if (c84.x != 1.0f)
+    {
+        nTS_xy *= c84.x;
+    }
+
+    float3 vtxN = inp.tc1 * faceSign;
+    float3 N_ws = safe_normalize(inp.tc2 * nTS_xy.x + inp.tc3 * nTS_xy.y + vtxN * nTS_z);
+
+    // Specular anti-aliasing from coarse normal derivatives + grazing roughness boost.
+    float3 dNdx = ddx_coarse(N_ws);
+    float3 dNdy = ddy_coarse(N_ws);
+    float normVar = dot(dNdy, dNdy) + dot(dNdx, dNdx);
+
+    float roughMipBias = asfloat(frmBuf.Load(raw_off(frmBase, 1568u))); // 0x620
+
+    const float INV_TWO_PI = asfloat(0x3e22f983u);
+    float specAA = sqrt(min(asfloat(0x3e3851ecu), (INV_TWO_PI * normVar) * (roughMipBias + 1.0f)));
+
+    float3 viewDir = safe_normalize(inp.tc4);
+    float fres1 = saturate(1.0f + dot(N_ws, viewDir));
+    float fres2 = fres1 * fres1;
+    float fres4 = fres2 * fres2;
+    float fres10 = (fres4 * fres4) * fres2;
+    float baseRough = mad(fres10, mad(c84.y + 1.0f, specSample.g, -specSample.g), specSample.g);
+    float roughness = saturate(baseRough + specAA);
+
+    // Albedo vertex tinting.
+    float luma = mad(asfloat(0x3d93a92au), albedo.b, mad(asfloat(0x3e59999au), albedo.r, asfloat(0x3f372474u) * albedo.g));
+    float tintLuma = c20.y * luma;
+    float tintMask = c20.x * (specSample.a * inp.color1.w);
+    float3 tintedAlbedo = mad(mad(tintLuma, inp.color1.rgb, -albedo.rgb), tintMask, albedo.rgb);
+
+    // Motion vectors.
+    uint jitterBase;
+    ByteAddressBuffer jitterBuf = open_raw(tabB, FOLIAGE_JITTER_TABLE_B_OFF, jitterBase);
+    float2 jitterDelta = asfloat(jitterBuf.Load2(raw_off(jitterBase, 68u))); // 0x44, 0x48
+
+    float invPrevW = rcp(inp.tc6.w);
+    float2 mv = mad(jitterDelta, 0.5f, mad(inp.tc6.xy, invPrevW, -inp.svPos.xy)) * mvFade;
 
     // Octahedral normal encoding.
     float invL1 = rcp(abs(N_ws.y) + abs(N_ws.x) + abs(N_ws.z));

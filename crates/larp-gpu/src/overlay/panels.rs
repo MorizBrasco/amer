@@ -25,9 +25,10 @@ static OPACITY: AtomicU8 = AtomicU8::new(u8::MAX);
 /// The background's colour, an index into [`COLOURS`] (`u8::MAX` unread).
 static COLOUR: AtomicU8 = AtomicU8::new(u8::MAX);
 
-/// The background's colours by their keys in the menu's file, black first (the default); each at
-/// its corners (top left, top right, bottom left, bottom right): a little lighter at the top right.
-pub const COLOURS: [(&str, [[f32; 3]; 4]); 10] = [
+/// The background's colours by their keys in the menu's file, AMER dark wine first (the default);
+/// each at its corners (top left, top right, bottom left, bottom right): a little lighter at the top right.
+pub const COLOURS: [(&str, [[f32; 3]; 4]); 11] = [
+    ("amer", [[18.0, 9.0, 14.0], [32.0, 14.0, 22.0], [14.0, 7.0, 11.0], [22.0, 10.0, 16.0]]),
     ("black", [[0.0, 0.0, 0.0], [22.0, 22.0, 26.0], [0.0, 0.0, 0.0], [8.0, 8.0, 10.0]]),
     ("plum", [[90.0, 46.0, 99.0], [146.0, 77.0, 138.0], [69.0, 36.0, 86.0], [91.0, 37.0, 101.0]]),
     ("graphite", [[38.0, 40.0, 44.0], [62.0, 65.0, 70.0], [30.0, 32.0, 35.0], [44.0, 46.0, 50.0]]),
@@ -66,7 +67,7 @@ fn corner_of(value: &str) -> u8 {
 }
 
 fn opacity_of(value: &str) -> u8 {
-    value.trim().parse::<u32>().map_or(50, |p| p.min(100) as u8)
+    value.trim().parse::<u32>().map_or(78, |p| p.min(100) as u8)
 }
 
 fn off(value: &str) -> bool {
@@ -105,7 +106,7 @@ pub fn sides() -> (bool, bool) {
 pub fn opacity() -> f32 {
     let mut p = OPACITY.load(Ordering::Relaxed);
     if p == u8::MAX {
-        p = var("panel_opacity").map_or(50, |v| opacity_of(&v));
+        p = var("panel_opacity").map_or(78, |v| opacity_of(&v));
         OPACITY.store(p, Ordering::Relaxed);
     }
     f32::from(p) / 100.0
