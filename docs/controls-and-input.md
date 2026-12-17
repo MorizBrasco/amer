@@ -77,7 +77,7 @@ A held key moves a trigger all the way in 0.8 s. **`F11`** again turns them off 
 2. Edit any key or sensitivity value and restart the game.
 
 ### Showing PC Key-Cap Button Prompts In-Game
-With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:
+With `LARP_CONTROLS=auto` and `LARP_PROMPTS=auto` (the default) the prompts follow the device you used last, switching live between key caps and the controller's icons. With `LARP_CONTROLS=mnk` (or `pad`) the style is chosen once at start: key caps when `mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:
 ```powershell
 $env:LARP_PROMPTS = 'keys'
 ```
@@ -121,7 +121,7 @@ Without extra files, `larp.exe` reads pads through **XInput**, which only sees X
 4. As with the DualSense, close Steam (Steam Input) and remappers such as DS4Windows / BetterJoy, so the pad isn't seen twice.
 
 Notes:
-- **Button prompts are chosen once at start.** If the pad is connected after the game has picked its prompts, `LARP_PROMPTS=auto` can show keyboard key caps. Force the style you want in `launch.ps1`: `$env:LARP_PROMPTS = 'xbox'`. Also make sure `LARP_CONTROLS` is not `mnk`.
+- **Button prompts follow the device you used last** with `LARP_CONTROLS=auto`: press a button on the pad to get its icons, use the keyboard or mouse for key caps. For a controller other than a DualSense/DS4 the pad's icons are Xbox. To always show one style, set `$env:LARP_PROMPTS = 'xbox'` (or `'keys'`) in `launch.ps1`. Also make sure `LARP_CONTROLS` is not `mnk`.
 - **Input starts once pipeline compilation reaches 100 %**, the same as for any pad.
 - **A DualSense read by SDL gets no adaptive triggers or light bar effects** (see section 2). Leave `SDL3.dll` out if you only play with a PlayStation pad.
 

@@ -176,28 +176,82 @@ pub fn run(
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    //   With LARP_CONTROLS=auto, all but `keys` follow the device in use: key caps
+    //   while the keyboard or mouse was used last, else the pad's prompts (what
+    //   is named, or PlayStation for a DualSense/DS4, else Xbox). The icon movie
+    //   is chosen each time the title loads it.
     {
-        let style = match prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref()) {
-            PromptsAsked::Auto => auto_prompt_style(),
-            PromptsAsked::Xbox => None,
-            PromptsAsked::Forced(style) => Some(style),
-        };
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+        use larp_game::prompts::{Style, hook::Looks};
+        use larp_hle::modules::gameinput::{self, mouse::{self, ControlsMode, InputDevice}};
+        let asked = prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref());
+        let live = mouse::controls_mode() == ControlsMode::Auto
+            && !matches!(asked, PromptsAsked::Forced(Style::KeyCaps));
+        let looks: Option<Looks> = if live {
+            // Picks the starting device from what is connected, as the
+            // prompts' auto style always did.
+            let started = pick_prompt_style(
+                ControlsMode::Auto,
+                gameinput::playstation_pad_present,
+                gameinput::xinput_pad_present,
+            );
+            mouse::set_initial_input_device(if started == Some(Style::KeyCaps) {
+                InputDevice::Mnk
+            } else {
+                InputDevice::Pad
+            });
+            tracing::info!(
+                device = if started == Some(Style::KeyCaps) { "mouse & keyboard" } else { "gamepad" },
+                "prompts: the button style follows the device in use"
+            );
+            let pad: fn() -> Option<Style> = match asked {
+                PromptsAsked::Xbox => || None,
+                PromptsAsked::Forced(_) => || Some(Style::PlayStation),
+                PromptsAsked::Auto => || {
+                    // The pick runs on the UI thread as icons load: the HID scan
+                    // is asked at most every two seconds.
+                    use std::sync::Mutex;
+                    use std::time::{Duration, Instant};
+                    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+                    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+                    let present = match *last {
+                        Some((at, present)) if at.elapsed() < Duration::from_secs(2) => present,
+                        _ => {
+                            let present = gameinput::playstation_pad_present();
+                            *last = Some((Instant::now(), present));
+                            present
+                        }
+                    };
+                    present.then_some(Style::PlayStation)
+                },
             };
-            
-            if style == larp_game::prompts::Style::KeyCaps
-                && larp_hle::modules::gameinput::mouse::mnk_enabled()
-            {
-                larp_game::prompts::use_bound_keys(
-                    larp_hle::modules::gameinput::mouse::bound_keys(),
-                );
+            Some(Looks::Live(Box::new(move || {
+                if mouse::input_device() == InputDevice::Mnk {
+                    Some(Style::KeyCaps)
+                } else {
+                    pad()
+                }
+            })))
+        } else {
+            match asked {
+                PromptsAsked::Auto => auto_prompt_style(),
+                PromptsAsked::Xbox => None,
+                PromptsAsked::Forced(style) => Some(style),
             }
-            
+            .map(Looks::Fixed)
+        };
+        if let Some(looks) = looks {
+            let label = match looks {
+                Looks::Live(_) => "Live, following the last device used",
+                Looks::Fixed(Style::PlayStation) => "PlayStation symbols",
+                Looks::Fixed(Style::KeyCaps) => "Keyboard key caps",
+            };
+
+            if !matches!(looks, Looks::Fixed(Style::PlayStation)) && mouse::mnk_enabled() {
+                larp_game::prompts::use_bound_keys(mouse::bound_keys());
+            }
+
             if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
+                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, looks) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }
