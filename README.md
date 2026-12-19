@@ -5,9 +5,10 @@
 # AMER
 
 Custom Windows compatibility layer and native launcher by Moriz Brasco.<br/>
-Latest release: [**AMER v5.2.8.1**](https://github.com/MorizBrasco/amer/releases/tag/v5.2.8.1) — tuned for 6 GB & 8 GB VRAM GPUs, faster on higher-VRAM cards too.
+Latest release: [**AMER v5.2.8.1**](https://github.com/MorizBrasco/amer/releases/tag/v5.2.8.1) — tuned for 6 GB & 8 GB VRAM GPUs, faster on higher-VRAM cards too.<br/>
+Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 
-[English](#english) | [Bahasa Indonesia](#bahasa-indonesia) | [Performance](#performance) | [Build](#building-from-source) | [Credits](CREDITS.md) | [GPL-3.0](LICENSE)
+[English](#english) | [Bahasa Indonesia](#bahasa-indonesia) | [Performance](#performance) | [Build](#building-from-source) | [Fluxer](https://fluxer.gg/NloyFNpm) | [Credits](CREDITS.md) | [GPL-3.0](LICENSE)
 
 <br/>
 
