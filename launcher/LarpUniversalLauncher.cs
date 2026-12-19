@@ -420,6 +420,9 @@ namespace AmerLauncher
             new SettingDef("motion_blur", "Motion Blur", "Camera and movement motion blur.", "Graphics", SWITCH),
             new SettingDef("exposure", "Exposure (EV)", "Brightness adjustment in stops.", "Graphics", new[] { "default", "-2.0", "-1.5", "-1.0", "-0.75", "-0.5", "-0.25", "0.0", "+0.25", "+0.5", "+0.75", "+1.0", "+1.5", "+2.0" }),
             new SettingDef("gamma", "Gamma", "Display gamma (default 15).", "Graphics", new[] { "default", "0","1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16","17","18","19","20","21","22","23","24","25","26","27","28","29","30" }),
+            new SettingDef("vignette", "Vignette", "Darkens the corners of the screen.", "Graphics", SWITCH),
+            new SettingDef("aim_vignette", "Aim and Speed Vignette", "Darkens corners when aiming or driving fast.", "Graphics", SWITCH),
+            new SettingDef("dark_edges", "Dark Screen Edges", "Turn back on if you see blocky edges.", "Graphics", SWITCH),
             new SettingDef("first_person", "First-Person View", "Enable first-person mode (or F7 in-game).", "Graphics", SWITCH),
             new SettingDef("hud_scale", "HUD Scale", "Radar and HUD scale.", "Graphics", new[] { "default", "50%", "75%", "100%", "125%", "150%" }),
             new SettingDef("hud_placement", "HUD Placement", "Radar placement on ultrawide screens.", "Graphics", new[] { "default", "centered", "screen edges" }),
@@ -743,7 +746,7 @@ namespace AmerLauncher
             {
                 "language", "resolution", "frame_rate", "upscaler", "upscaler_mode", "upscaler_sharpening",
                 "hud_placement", "hud_scale", "exposure", "frame_generation", "frame_generator", "reflex",
-                "texture_detail", "nvapi_cvv", "first_person", "scaling_mode", "taa", "motion_blur",
+                "texture_detail", "nvapi_cvv", "vignette", "aim_vignette", "dark_edges", "first_person", "scaling_mode", "taa", "motion_blur",
                 "motion_blur_limit", "motion_blur_scale", "gamma", "sync_interval"
             };
 
