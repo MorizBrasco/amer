@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, UserData};
+use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -169,6 +169,9 @@ fn translation_extra(
     extra: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    // The same strips for the key and for the translation on a miss.
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
     match CACHE.get() {
         Some(cache) => cached_extra(
             cache,
@@ -176,13 +179,67 @@ fn translation_extra(
             build(),
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
+            &postfx_key(larp_shader::emit::rules_for(container), strips),
             extra,
             container,
             translate,
         ),
         None => translate(container),
     }
+}
+
+/// Whether each screen effect is kept, as the settings asked; kept unless asked otherwise.
+static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(true);
+static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
+
+/// The screen effects left out, as asked at the first translation.
+static ASKED: OnceLock<Strips> = OnceLock::new();
+
+/// Keeps the vignette of the title's final composite or leaves it out (`vignette`,
+/// `LARP_VIGNETTE`). Read once, at the first translation.
+pub fn ask_vignette(kept: bool) {
+    KEEP_VIGNETTE.store(kept, Ordering::Relaxed);
+}
+
+/// Keeps the screen gradient behind the dark screen edges or leaves it out (`dark_edges`,
+/// `LARP_DARK_EDGES`). Read once, at the first translation.
+pub fn ask_dark_edges(kept: bool) {
+    KEEP_DARK_EDGES.store(kept, Ordering::Relaxed);
+}
+
+pub(crate) fn postfx_asked() -> Strips {
+    *ASKED.get_or_init(|| {
+        let asked = Strips {
+            vignette: !KEEP_VIGNETTE.load(Ordering::Relaxed),
+            gradient: !KEEP_DARK_EDGES.load(Ordering::Relaxed),
+        };
+        if asked.any() {
+            tracing::info!(vignette = !asked.vignette, dark_edges = !asked.gradient, "screen effects left out");
+        }
+        asked
+    })
+}
+
+/// Which of the effects asked to be left out change the program of `container`.
+fn postfx_strips(container: &[u8]) -> Strips {
+    let asked = postfx_asked();
+    if !asked.any() {
+        return Strips::default();
+    }
+    larp_shader::emit::postfx_strips_for(container, asked)
+}
+
+/// `rules` unchanged when nothing is left out of a program, so it keeps its cache entry;
+/// else a digest of its own for each set of strips.
+fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
+    if !strips.any() {
+        return rules;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&rules);
+    hasher.update(b"postfx strips");
+    hasher.update(&[u8::from(strips.vignette), u8::from(strips.gradient)]);
+    *hasher.finalize().as_bytes()
 }
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
