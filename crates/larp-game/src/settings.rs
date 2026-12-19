@@ -64,6 +64,8 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// One of the title's screen effects: 0 left out, 1 kept (the title's own look).
+    ScreenEffect(ScreenEffect),
 }
 
 impl Target {
@@ -86,6 +88,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::ScreenEffect(_) => Some("on"),
         }
     }
 
@@ -106,9 +109,21 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::ScreenEffect(_)
             | Target::Language => false,
         }
     }
+}
+
+/// One of the title's screen effects the layer can leave out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenEffect {
+    /// The vignette of the final composite (`larp_gpu::shader_cache`).
+    Vignette,
+    /// The darker vignette when aiming or moving fast (`apps/larp` `hooks::aim_vignette`).
+    AimVignette,
+    /// The screen gradient behind the dark screen edges.
+    DarkEdges,
 }
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
@@ -449,6 +464,36 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("host GPU upload buffers are chosen once at device startup"),
         env: Some("LARP_CVV"),
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "Experimental. Off: the corners of the picture are not darkened (the final pass runs a little slower).",
+        target: Target::ScreenEffect(ScreenEffect::Vignette),
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it once, at start"),
+        env: Some("LARP_VIGNETTE"),
+    },
+    Setting {
+        key: "aim_vignette",
+        page: Page::Picture,
+        label: "Aim and speed vignette",
+        about: "Experimental, game build 1.0.2.1 only. Off: no dark vignette when aiming or moving fast; the exposure then stays as it is too.",
+        target: Target::ScreenEffect(ScreenEffect::AimVignette),
+        choices: SWITCH,
+        when: When::Start("the title's code is patched for it once, before it runs"),
+        env: Some("LARP_AIM_VIGNETTE"),
+    },
+    Setting {
+        key: "dark_edges",
+        page: Page::Picture,
+        label: "Dark screen edges",
+        about: "Experimental, partial: if square blocks show, turn it back on. Off: the top, bottom and sides are not darkened.",
+        target: Target::ScreenEffect(ScreenEffect::DarkEdges),
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it once, at start"),
+        env: Some("LARP_DARK_EDGES"),
     },
     Setting {
         key: "first_person",

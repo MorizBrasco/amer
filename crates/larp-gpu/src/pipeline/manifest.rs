@@ -488,6 +488,8 @@ struct Parts {
     samplers: &'static [u8],
     /// The loaded D3D12 runtime's modules: path, size and time.
     modules: [Vec<u8>; 2],
+    /// The screen effects left out of translations.
+    postfx: larp_shader::emit::Strips,
     /// The `LARP_` and `VKD3D_` variables that may change a description.
     env: Vec<(Vec<u8>, Vec<u8>)>,
 }
@@ -505,6 +507,7 @@ impl Parts {
         part(&self.translation);
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
+        part(&[self.postfx.vignette, self.postfx.gradient].map(u8::from));
         let mut driver = vec![u8::from(self.driver.is_some())];
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
         driver.push(u8::from(self.blackwell));
@@ -538,6 +541,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
         replacements: crate::shader_replace::identity(),
+        postfx: crate::shader_cache::postfx_asked(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
         // After the host is made: its device primes the samplers.
@@ -676,6 +680,7 @@ mod tests {
             translation: [2; 32],
             diagnostics: false,
             replacements: [3; 32],
+            postfx: Default::default(),
             driver: Some(61664),
             blackwell: false,
             samplers: b"title places",
