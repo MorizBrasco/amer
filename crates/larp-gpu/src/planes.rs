@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The display planes of a present, drawn into the window's back buffer.
 //!
 //! The title hands the display one or two planes with each present
@@ -39,6 +42,13 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    uint filter_preset;
+    float filter_strength;
+    float vibrance;
+    float contrast;
+    float sharpen;
+    float inv_w;
+    float inv_h;
     float soft;
 };
 struct Corner {
@@ -62,9 +72,105 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+float luma709(float3 c) {
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+float3 filmic_scurve(float3 c, float amt) {
+    float3 s = saturate(c);
+    return c + amt * s * (1.0 - s) * (s - 0.5) * 3.6;
+}
+float3 apply_preset(float3 c, uint preset) {
+    float lum = saturate(luma709(c));
+    float sh = pow(1.0 - lum, 2.2);
+    float hi = pow(lum, 1.8);
+    float mid = saturate(1.0 - sh - hi);
+    float mx = max(c.r, max(c.g, c.b));
+    float mn = min(c.r, min(c.g, c.b));
+    float sat = mx - mn;
+
+    if (preset == 1u) {
+        // Vice 35mm (Kodak 2383 Print): emerald-teal shadows, warm golden highlights, natural skin
+        float3 print_c = float3(
+            dot(c, float3(1.035, -0.020, -0.015)),
+            dot(c, float3(-0.010, 1.015, -0.005)),
+            dot(c, float3(-0.018, 0.012, 1.006))
+        );
+        print_c += float3(-0.022, 0.010, 0.020) * sh;
+        print_c += float3(0.032, 0.014, -0.022) * hi;
+        return filmic_scurve(print_c, 0.14);
+    } else if (preset == 2u) {
+        // Miami Vice '84 (Michael Mann Night): deep slate-indigo shadows, selective cyan-magenta neon
+        float3 noir = c;
+        noir += float3(-0.026, -0.004, 0.034) * sh;
+        noir += float3(0.008, 0.006, 0.012) * hi;
+        float neon = smoothstep(0.22, 0.65, sat);
+        float nl = luma709(noir);
+        noir = lerp(noir, nl + (noir - nl) * 1.22, neon);
+        return filmic_scurve(noir, 0.20);
+    } else if (preset == 3u) {
+        // Golden Coast (Fuji Velvia Luxury): deep ocean aqua/blues + warm amber-peach sunlight
+        float3 vel = c;
+        float blue_w = smoothstep(0.05, 0.35, c.b - c.r);
+        vel += float3(-0.018, 0.010, 0.028) * blue_w * (0.4 + 0.6 * mid);
+        vel += float3(0.034, 0.013, -0.018) * hi;
+        float vl = luma709(vel);
+        vel = vl + (vel - vl) * (1.0 + 0.14 * (1.0 - sat));
+        return filmic_scurve(vel, 0.12);
+    } else if (preset == 4u) {
+        // Silver Action (Bleach Bypass ENR): graphite silver contrast, selective red preservation
+        float l = luma709(c);
+        float red_keep = smoothstep(0.08, 0.32, c.r - max(c.g, c.b));
+        float desat = lerp(0.66, 1.04, red_keep);
+        float3 bb = lerp(l.xxx, c, desat);
+        float3 overlay = (l < 0.5) ? (2.0 * bb * l) : (1.0 - 2.0 * (1.0 - bb) * (1.0 - l));
+        bb = lerp(bb, overlay, 0.30);
+        bb += float3(-0.012, -0.010, -0.004) * sh;
+        return filmic_scurve(bb, 0.16);
+    } else if (preset == 5u) {
+        // Natural Optics (ARRI Neutral): removes mild green-warm haze, crisp true blacks & balance
+        float3 clean = c - 0.014 * smoothstep(0.0, 0.18, lum) * (1.0 - lum);
+        clean += float3(-0.008, -0.005, 0.011) * sh;
+        clean += float3(0.004, 0.002, 0.004) * hi;
+        float cl = luma709(clean);
+        clean = cl + (clean - cl) * 1.05;
+        return filmic_scurve(clean, 0.10);
+    } else if (preset == 6u) {
+        // Midnight 800T (CineStill Tungsten): cool tungsten shadows + warm amber-red highlight halation
+        float3 cs = c;
+        cs += float3(-0.020, 0.005, 0.028) * (sh + 0.45 * mid);
+        float hal = smoothstep(0.74, 1.0, mx);
+        cs += float3(0.065, 0.026, 0.010) * hal;
+        return filmic_scurve(cs, 0.15);
+    } else if (preset == 7u) {
+        // Editorial 400 (Kodak Portra): soft lifted shadow toe, silky shoulder, flattering warm skin
+        float3 pt = c;
+        pt += float3(0.016, 0.012, 0.008) * sh;
+        pt += float3(0.018, 0.007, -0.012) * mid;
+        pt = lerp(pt, pt / (1.0 + 0.18 * max(pt - 0.72, 0.0)), hi);
+        float pl = luma709(pt);
+        pt = pl + (pt - pl) * 1.04;
+        return filmic_scurve(pt, 0.06);
+    }
+    return c;
+}
+float3 apply_vibrance_and_contrast(float3 c) {
+    if (abs(vibrance) > 0.001) {
+        float lum = luma709(c);
+        float mx = max(c.r, max(c.g, c.b));
+        float mn = min(c.r, min(c.g, c.b));
+        float sat = saturate(mx - mn);
+        float skin = smoothstep(0.02, 0.18, c.r - c.g) * smoothstep(0.01, 0.15, c.g - c.b);
+        float amt = vibrance * (1.0 - sat * 0.75) * lerp(1.0, 0.55, skin);
+        c = lum + (c - lum) * (1.0 + amt);
+    }
+    if (abs(contrast) > 0.001) {
+        c = filmic_scurve(c, contrast * 1.6);
+    }
+    return c;
+}
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
+    // flags & 2: SDR UI plane over HDR10 PQ back buffer (never filtered)
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
         float3 lin2020 = float3(
@@ -75,14 +181,51 @@ float4 texel(Corner c) : SV_Target {
         col.rgb = linear_to_pq(lin2020 * paper_white_nits);
         return col;
     }
-    if (exposure_mul != 1.0) {
-        if ((flags & 1u) != 0u) {
-            col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
-        } else {
+    // Edge-aware CAS-lite 5-tap sharpening (base plane only, zero extra fetches when off)
+    if (sharpen > 0.001 && inv_w > 0.0 && inv_h > 0.0) {
+        float3 n = plane.Sample(stretch, c.uv + float2(0.0, -inv_h)).rgb;
+        float3 s = plane.Sample(stretch, c.uv + float2(0.0,  inv_h)).rgb;
+        float3 e = plane.Sample(stretch, c.uv + float2( inv_w, 0.0)).rgb;
+        float3 w = plane.Sample(stretch, c.uv + float2(-inv_w, 0.0)).rgb;
+        float3 mn = min(col.rgb, min(min(n, s), min(e, w)));
+        float3 mx = max(col.rgb, max(max(n, s), max(e, w)));
+        float3 amp = saturate(min(mn, 1.0 - mx) / max(mx, 1e-4));
+        float3 wt = -sqrt(amp) * (0.20 * sharpen);
+        float3 rcp = 1.0 / (1.0 + 4.0 * wt);
+        col.rgb = saturate((col.rgb + wt * (n + s + e + w)) * rcp);
+    }
+    bool need_grade = (filter_preset != 0u && filter_strength > 0.001)
+        || abs(vibrance) > 0.001
+        || abs(contrast) > 0.001;
+    if ((flags & 1u) != 0u) {
+        if (exposure_mul != 1.0 || need_grade) {
+            float3 nits = pq_to_linear(col.rgb) * exposure_mul;
+            if (need_grade) {
+                float pw = max(paper_white_nits, 80.0);
+                float3 norm = nits / pw;
+                float peak = max(1.0, max(norm.r, max(norm.g, norm.b)));
+                float3 sdr = pow(saturate(norm / peak), 1.0 / 2.2);
+                if (filter_preset != 0u && filter_strength > 0.001) {
+                    sdr = lerp(sdr, saturate(apply_preset(sdr, filter_preset)), filter_strength);
+                }
+                sdr = saturate(apply_vibrance_and_contrast(sdr));
+                nits = pow(sdr, 2.2) * (peak * pw);
+            }
+            col.rgb = linear_to_pq(nits);
+        }
+    } else {
+        if (exposure_mul != 1.0) {
             float3 lin = pow(max(col.rgb, 0.0), 2.2);
             float k = exposure_mul > 1.0 ? saturate(soft) * (exposure_mul - 1.0) : 0.0;
             lin = lin * exposure_mul / (1.0 + k * lin);
             col.rgb = pow(saturate(lin), 1.0 / 2.2);
+        }
+        if (need_grade) {
+            float3 rgb = col.rgb;
+            if (filter_preset != 0u && filter_strength > 0.001) {
+                rgb = lerp(rgb, saturate(apply_preset(rgb, filter_preset)), filter_strength);
+            }
+            col.rgb = saturate(apply_vibrance_and_contrast(rgb));
         }
     }
     return col;
@@ -91,11 +234,50 @@ float4 texel(Corner c) : SV_Target {
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
+/// Built-in Game Filter preset (`0` = off, `1..=7` = curated cinematic film presets).
+static FILTER_PRESET: AtomicU32 = AtomicU32::new(0);
+/// Built-in Game Filter strength (`0.0..=1.0`, default `1.0`), stored as f32 bits.
+static FILTER_STRENGTH: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+/// Built-in Game Filter vibrance (`-0.20..=0.40`, default `0.0`), stored as f32 bits.
+static FILTER_VIBRANCE: AtomicU32 = AtomicU32::new(0);
+/// Built-in Game Filter filmic contrast (`-0.15..=0.25`, default `0.0`), stored as f32 bits.
+static FILTER_CONTRAST: AtomicU32 = AtomicU32::new(0);
+/// Built-in Game Filter CAS-lite sharpening (`0.0..=0.50`, default `0.0`), stored as f32 bits.
+static FILTER_SHARPEN: AtomicU32 = AtomicU32::new(0);
 
 /// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, 0.0 = off).
 pub fn ask_exposure(ev: f64) {
     let clamped = if ev.is_finite() { (ev as f32).clamp(-2.0, 2.0) } else { 0.0 };
     EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Sets the built-in cinematic color filter preset (`0` = off, `1..=7`).
+pub fn ask_color_filter(preset: u32) {
+    FILTER_PRESET.store(preset.min(7), Ordering::Relaxed);
+}
+
+/// Sets the built-in cinematic color filter blend strength (`0.0..=1.0`).
+pub fn ask_filter_strength(strength: f64) {
+    let clamped = if strength.is_finite() { (strength as f32).clamp(0.0, 1.0) } else { 1.0 };
+    FILTER_STRENGTH.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Sets luminance-preserving vibrance (`-0.20..=0.40`).
+pub fn ask_filter_vibrance(v: f64) {
+    let clamped = if v.is_finite() { (v as f32).clamp(-0.20, 0.40) } else { 0.0 };
+    FILTER_VIBRANCE.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Sets filmic S-curve contrast (`-0.15..=0.25`).
+pub fn ask_filter_contrast(c: f64) {
+    let clamped = if c.is_finite() { (c as f32).clamp(-0.15, 0.25) } else { 0.0 };
+    FILTER_CONTRAST.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Sets lightweight CAS-lite edge-aware sharpening (`0.0..=0.50`).
+pub fn ask_filter_sharpen(s: f64) {
+    let clamped = if s.is_finite() { (s as f32).clamp(0.0, 0.50) } else { 0.0 };
+    FILTER_SHARPEN.store(clamped.to_bits(), Ordering::Relaxed);
 }
 
 /// Current exposure offset in EV.
@@ -133,9 +315,20 @@ pub(crate) fn set_exposure_soft_live(spec: &str) {
     tracing::info!(soft = v, "raised exposure's shoulder: updated live");
 }
 
-/// Whether a non-zero exposure offset is currently active.
+/// Whether any built-in color filter, vibrance, contrast, or CAS-lite sharpening is active.
+pub fn filter_active() -> bool {
+    let preset = FILTER_PRESET.load(Ordering::Relaxed);
+    let strength = f32::from_bits(FILTER_STRENGTH.load(Ordering::Relaxed));
+    let vib = f32::from_bits(FILTER_VIBRANCE.load(Ordering::Relaxed));
+    let con = f32::from_bits(FILTER_CONTRAST.load(Ordering::Relaxed));
+    let sh = f32::from_bits(FILTER_SHARPEN.load(Ordering::Relaxed));
+    (preset != 0 && strength > 1e-4) || vib.abs() > 1e-4 || con.abs() > 1e-4 || sh > 1e-4
+}
+
+/// Whether a non-zero exposure offset or any built-in game filter is currently active
+/// (when false, single-plane same-size presents stay on the 0.00 ms CopyResource fast path).
 pub(crate) fn exposure_active() -> bool {
-    exposure_ev().abs() > 1e-4
+    exposure_ev().abs() > 1e-4 || filter_active()
 }
 
 /// Status string for the F10 settings menu.
@@ -208,7 +401,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 4,
+                        Num32BitValues: 11,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -415,8 +608,36 @@ pub(crate) fn record(
         } else {
             0
         };
+        let (f_preset, f_strength, f_vib, f_con, f_sharp, inv_w, inv_h) = if blend {
+            (0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        } else {
+            let pdesc = plane.GetDesc();
+            let iw = if pdesc.Width > 0 { 1.0 / pdesc.Width as f32 } else { 0.0 };
+            let ih = if pdesc.Height > 0 { 1.0 / pdesc.Height as f32 } else { 0.0 };
+            (
+                FILTER_PRESET.load(Ordering::Relaxed),
+                f32::from_bits(FILTER_STRENGTH.load(Ordering::Relaxed)),
+                f32::from_bits(FILTER_VIBRANCE.load(Ordering::Relaxed)),
+                f32::from_bits(FILTER_CONTRAST.load(Ordering::Relaxed)),
+                f32::from_bits(FILTER_SHARPEN.load(Ordering::Relaxed)),
+                iw,
+                ih,
+            )
+        };
         let soft = exposure_soft();
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, soft.to_bits()];
+        let constants = [
+            exposure_mul.to_bits(),
+            paper_white.to_bits(),
+            flags,
+            f_preset,
+            f_strength.to_bits(),
+            f_vib.to_bits(),
+            f_con.to_bits(),
+            f_sharp.to_bits(),
+            inv_w.to_bits(),
+            inv_h.to_bits(),
+            soft.to_bits(),
+        ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
@@ -465,5 +686,13 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn planes_filter_hlsl_compiles_cleanly_for_vs_and_ps() {
+        use windows::core::s;
+        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).expect("planes VS compile");
+        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).expect("planes PS compile");
+        assert!(!vs.is_empty() && !ps.is_empty());
     }
 }

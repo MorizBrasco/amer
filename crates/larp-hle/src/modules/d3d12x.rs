@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! `d3d12_xs.dll`: virtual memory setup, device creation, root signature
 //! serialization. The device and everything it creates live in
 //! `larp-gpu`.
@@ -49,6 +52,7 @@ pub use larp_gpu::pipeline::{
 };
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
+pub use larp_gpu::pipeline::precompile;
 pub use larp_gpu::shader_replace;
 
 /// Caps implicit swapchain sizing (used when no explicit resolution was requested)

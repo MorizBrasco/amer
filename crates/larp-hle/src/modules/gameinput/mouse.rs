@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Full Mouse & Keyboard support for `larp` (`LARP_CONTROLS=auto|mnk|pad`).
 //!
 //! - Raw Input (`WM_INPUT`) mouse look mapped smoothly to the right analog stick
@@ -31,6 +34,12 @@ use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
     UP, VIEW, X, Y, KeyState,
 };
+
+#[cfg(windows)]
+mod pad_cursor;
+
+#[cfg(windows)]
+pub(crate) use pad_cursor::{on_controller_gesture, on_settings_opened};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ControlsMode {
@@ -150,6 +159,9 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as 
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// True when the player explicitly unlocked the cursor via F6 so map close does
+/// not override an intentional manual unlock.
+static MANUAL_UNLOCK: AtomicBool = AtomicBool::new(false);
 /// Capture handoff across the F10 settings menu open/close lifecycle (matching
 /// `MAP_RELEASED`): 0 = idle, 1 = F10 released capture before the 8 ms poll
 /// thread opened the menu, 2 = menu observed open (re-capture once it closes).
@@ -2277,6 +2289,7 @@ enum MockOsOp {
     ShowCursor,
     Unclip,
     PostCursorSync(usize),
+    RestoreSettingsCursor(usize),
 }
 
 #[cfg(all(windows, test))]
@@ -2559,6 +2572,7 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
         let hidden_here = thread_hidden_by_hwnd();
         let prev_hwnd = CAPTURE_HWND.swap(target, Ordering::AcqRel);
         let prev = CAPTURED.swap(true, Ordering::AcqRel);
+        MANUAL_UNLOCK.store(false, Ordering::Relaxed);
         if !prev {
             os_clip_center(hwnd);
             hide_cursor_on_this_thread(target);
@@ -2656,6 +2670,30 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
 }
 
 #[cfg(windows)]
+pub(crate) fn on_map_closed() {
+    if MAP_RELEASED.load(Ordering::Relaxed)
+        || (controls_mode() == ControlsMode::Auto && !CAPTURED.load(Ordering::Relaxed))
+    {
+        pad_cursor::post_recapture_sync();
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn on_settings_closed() {
+    if MENU_CAPTURE.load(Ordering::Relaxed) != MENU_CAP_IDLE
+        || (controls_mode() == ControlsMode::Auto && !CAPTURED.load(Ordering::Relaxed))
+    {
+        pad_cursor::post_recapture_sync();
+    }
+}
+
+#[cfg(windows)]
+fn should_hide_map_cursor(message: u32, lparam: isize, wheel_only: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    message == wm::WM_SETCURSOR && (lparam as u16) == wm::HTCLIENT as u16 && !wheel_only
+}
+
+#[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
@@ -2678,18 +2716,18 @@ pub fn handle_window_message(
     } else {
         false
     };
+    if pad_cursor::handle(hwnd, message, wparam, lparam) {
+        return true;
+    }
     if !mnk_enabled() {
         if owns_capture(target) {
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            MANUAL_UNLOCK.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
         }
-        let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
-        if should_hide_pad_cursor(message, lparam, foreground) {
-            unsafe { wm::SetCursor(std::ptr::null_mut()) };
-            return true;
-        }
-        return false;
+        return message == pad_cursor::SETTINGS_OPENED
+            || pad_cursor::hide_client_cursor(hwnd, message, lparam);
     }
     if target != 0
         && !matches!(message, wm::WM_INPUT | wm::WM_DESTROY | wm::WM_NCDESTROY)
@@ -2725,16 +2763,68 @@ pub fn handle_window_message(
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
         }
     }
+
+    if message == pad_cursor::SETTINGS_OPENED {
+        if menu_open && controls_mode() == ControlsMode::Auto {
+            pad_cursor::restore_for_settings(hwnd);
+        }
+        return true;
+    }
+
     if on_map {
         let route = map_route(crate::mapmouse::wheel_only(), message);
-        if route.let_go && owns_capture(target) {
-            set_capture(hwnd, false);
-            MAP_RELEASED.store(true, Ordering::Relaxed);
+        if route.let_go {
+            if owns_capture(target) {
+                set_capture(hwnd, false);
+                MAP_RELEASED.store(true, Ordering::Relaxed);
+                #[cfg(not(test))]
+                if crate::mapmouse::pointer_on_map(hwnd) {
+                    // SAFETY: hide the Windows arrow right away so only the map ring shows.
+                    unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                }
+            } else if route.to_map
+                && !MANUAL_UNLOCK.load(Ordering::Relaxed)
+                && super::maps_keys()
+                && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
+            {
+                // Even if capture had not yet been acquired before opening the map,
+                // reclaim capture once the map closes so the arrow never lingers.
+                MAP_RELEASED.store(true, Ordering::Relaxed);
+            }
         }
         if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
+        // One pointer on the map: show only the game's map ring, not the Windows arrow.
+        if should_hide_map_cursor(message, lparam, crate::mapmouse::wheel_only())
+            && crate::mapmouse::pointer_on_map(hwnd)
+        {
+            #[cfg(not(test))]
+            // SAFETY: null cursor on the window thread hides the Windows arrow over the map.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return true;
+        }
+        if message == pad_cursor::RECAPTURE_SYNC {
+            return true;
+        }
+    } else if message == pad_cursor::RECAPTURE_SYNC {
+        let want_recapture = MAP_RELEASED.load(Ordering::Relaxed)
+            || MENU_CAPTURE.load(Ordering::Relaxed) != MENU_CAP_IDLE;
+        if !menu_open && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+            if want_recapture && super::maps_keys() {
+                if set_capture(hwnd, true) {
+                    MAP_RELEASED.store(false, Ordering::Relaxed);
+                    MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                }
+            } else if !super::maps_keys() {
+                MAP_RELEASED.store(false, Ordering::Relaxed);
+                MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                #[cfg(not(test))]
+                pad_cursor::hide_stationary_if_over_client(hwnd);
+            }
+        }
+        return true;
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
@@ -2765,6 +2855,7 @@ pub fn handle_window_message(
         wm::WM_KILLFOCUS => {
             if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
+                MANUAL_UNLOCK.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
@@ -2775,6 +2866,7 @@ pub fn handle_window_message(
             if (wparam & 0xFFFF) == 0 {
                 if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                     MAP_RELEASED.store(false, Ordering::Relaxed);
+                    MANUAL_UNLOCK.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
                     set_capture(hwnd, false);
@@ -2798,6 +2890,7 @@ pub fn handle_window_message(
             };
             if target != 0 && owns_focus {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
+                MANUAL_UNLOCK.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
@@ -2925,11 +3018,14 @@ pub fn handle_window_message(
                 } else if wparam == 0x75 /* VK_F6 */ {
                     if is_captured() {
                         if owns_capture(target) {
+                            MANUAL_UNLOCK.store(true, Ordering::Relaxed);
+                            MAP_RELEASED.store(false, Ordering::Relaxed);
                             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                             set_capture(hwnd, false);
                             return true;
                         }
                     } else if set_capture(hwnd, true) {
+                        MANUAL_UNLOCK.store(false, Ordering::Relaxed);
                         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                         return true;
                     }
@@ -3391,8 +3487,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
     let map_open = crate::mapmouse::is_map_active();
-    MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
+    let prev_map = MAP_OPEN_HINT.swap(map_open, Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
+    #[cfg(windows)]
+    if prev_map && !map_open {
+        on_map_closed();
+    }
     let (wheel_open, hud_menu) = crate::mousehook::refresh_hud_state_cache();
 
     let mb = if captured {
@@ -4774,6 +4874,7 @@ mod tests {
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            MANUAL_UNLOCK.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             CAPTURED.store(false, Ordering::Relaxed);
@@ -4895,6 +4996,36 @@ mod tests {
             std::path::Path::new("settings.ini"),
         );
         assert_eq!(got, vec![PathBuf::from("controls.ini")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn opening_settings_restores_the_stationary_pointer_after_releasing_capture() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let target = 0x1001;
+        let hwnd = target as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+        MockOsGuard::take_ops();
+
+        crate::settings::set_menu_open_for_test(true);
+        assert!(handle_window_message(hwnd, pad_cursor::SETTINGS_OPENED, 0, 0));
+        assert!(!mouse_captured());
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![
+                MockOsOp::Unclip,
+                MockOsOp::ShowCursor,
+                MockOsOp::RestoreSettingsCursor(target),
+            ],
+        );
+
+        crate::settings::set_menu_open_for_test(false);
+        assert!(handle_window_message(hwnd, pad_cursor::SETTINGS_OPENED, 0, 0));
+        assert!(MockOsGuard::take_ops().is_empty());
     }
 
     #[cfg(windows)]
@@ -5747,5 +5878,45 @@ mod tests {
         RADIO_WHEEL_LATCH.store(true, Ordering::Relaxed);
         discard_motion();
         assert!(!RADIO_WHEEL_LATCH.load(Ordering::Relaxed));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn map_cursor_hides_windows_arrow_only_over_client_when_not_wheel_only() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        assert!(should_hide_map_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
+        assert!(!should_hide_map_cursor(wm::WM_SETCURSOR, wm::HTCAPTION as isize, false));
+        assert!(!should_hide_map_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, true));
+        assert!(!should_hide_map_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recapture_sync_reclaims_capture_after_map_and_settings_close_without_mouse_motion() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let hwnd = 0x2002usize as windows_sys::Win32::Foundation::HWND;
+
+        // 1. Capture active, then released for world map.
+        assert!(set_capture(hwnd, true));
+        set_capture(hwnd, false);
+        MAP_RELEASED.store(true, Ordering::Relaxed);
+        assert!(!is_captured());
+
+        // Map closes via keyboard/button with zero mouse movement -> RECAPTURE_SYNC reclaims capture.
+        assert!(handle_window_message(hwnd, pad_cursor::RECAPTURE_SYNC, 0, 0));
+        assert!(is_captured());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+
+        // 2. Capture active, then F10 opened & closed via keyboard with zero mouse movement.
+        set_capture(hwnd, false);
+        MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+        crate::settings::set_menu_open_for_test(false);
+        assert!(handle_window_message(hwnd, pad_cursor::RECAPTURE_SYNC, 0, 0));
+        assert!(is_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
     }
 }

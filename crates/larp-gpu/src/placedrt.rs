@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
+// Per GNU GPL v3.0 (Sections 4, 5 & 7b), copies and forks must preserve this notice.
 //! Render targets placed in a heap of their own instead of committed: an
 //! opt-in test, `LARP_COMMITTED_RT_PLACED_TEST`, off by default (#3285).
 //!

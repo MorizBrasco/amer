@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Host ray-tracing structures, the only ones the title's structures are made as.
 //!
 //! The title builds its structures through `XboxBvhBuilder.dll` ([`crate::bvh`] hooks the
@@ -242,6 +245,7 @@ fn make_ready() -> Option<Ready> {
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
+    crate::nvapi::qualify_rt_positions();
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
     let size = pool_bytes();
@@ -252,7 +256,14 @@ fn make_ready() -> Option<Ready> {
         );
         return None;
     };
-    tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    let native_op98 = larp_shader::emit::sites::nvapi_op98();
+    let elide_copies = elide_native_position_copies();
+    tracing::info!(
+        mb = size >> 20,
+        nvapi_op98 = native_op98,
+        elide_copies,
+        "host ray tracing: on"
+    );
     let dwords = COUNTS_DWORDS;
     #[cfg(feature = "diagnostics")]
     let (counts, counts_data) = {
@@ -2654,6 +2665,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             dispatched_copy.then_some(&ready.copies._pool),
         );
         let pre_barriers = pre_targets.map(uav_barrier_for);
+        crate::barriers::flush(l);
         l.noted_barrier();
         l.note_rt_write();
         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
@@ -2827,6 +2839,38 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     Some(job)
 }
 
+fn elide_native_position_copies() -> bool {
+    larp_shader::emit::sites::nvapi_op98()
+        && crate::nvapi::elide_copies_requested()
+        && !crate::shader_replace::replacements_read_positions()
+}
+
+fn nvapi_triangles(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> bool {
+    larp_shader::emit::sites::nvapi_op98()
+        && !geometries.is_empty()
+        && geometries
+            .iter()
+            .all(|g| g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES)
+}
+
+fn host_prebuild(
+    ready: &Ready,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    info: &mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+) {
+    if nvapi_triangles(geometries) {
+        if crate::nvapi::prebuild_blas_ex(&ready.device, inputs.Flags.0 as u32, geometries, info)
+            && info.ResultDataMaxSizeInBytes > 0
+        {
+            return;
+        }
+        tracing::warn!("NVAPI triangle BLAS prebuild fell back to standard D3D12 prebuild");
+    }
+    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, info) };
+}
+
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
@@ -2844,8 +2888,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    host_prebuild(ready, &inputs, &geometries, &mut job.info);
 }
 
 thread_local! {
@@ -3117,8 +3160,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         let flags = normalize_build_flags(h.top, h.flags, fast_trace_mode());
         let inputs = host_inputs(h.top, flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        host_prebuild(ready, &inputs, &geometries, &mut info);
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -3624,6 +3666,10 @@ fn record_jobs(
 ) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    // Flush any deferred title Enhanced Barriers before RT helper dispatches,
+    // position copies, or BLAS/TLAS builds read title vertex/instance buffers
+    // (critical when LARP_CARD_TIMES=0 disables EndQuery serialization).
+    crate::barriers::flush(l);
     let transforms_span = place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -3997,7 +4043,7 @@ fn record_jobs(
                     }
                     Some(r.clone())
                 });
-                let range = if triangles == 0 {
+                let range = if triangles == 0 || elide_native_position_copies() {
                     None
                 } else if let Some(own) = own {
                     POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);
@@ -4190,7 +4236,7 @@ fn record_jobs(
         let mut active_dest: Vec<(u64, u64)> = Vec::new();
         let mut active_resources: Vec<ID3D12Resource> = Vec::new();
         let mut active_ptrs: Vec<usize> = Vec::new();
-        for ((desc, _, slot), (at, need, dest_size, dest_res)) in descs.iter_mut().zip(&scratch_at) {
+        for ((desc, k, slot), (at, need, dest_size, dest_res)) in descs.iter_mut().zip(&scratch_at) {
             let (s_addr, s_res) = match at {
                 Ok((title, res)) => (*title, Some(res)),
                 Err(offset) => (base + *offset, scratch.as_ref()),
@@ -4229,7 +4275,14 @@ fn record_jobs(
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            if !jobs[*k].top && nvapi_triangles(&jobs[*k].geometries) {
+                if !crate::nvapi::build_blas_ex(&l4, desc, info.as_ref()) {
+                    tracing::warn!(dest = jobs[*k].dest, "NVAPI triangle BLAS build fell back to standard D3D12 build");
+                    l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+                }
+            } else {
+                l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            }
         }
         // Single post-build barrier: flush acceleration-structure UAV writes for
         // the buffers built in this batch (plus `_pool` if `write_copies` ran)

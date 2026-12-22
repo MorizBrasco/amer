@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 #include "view_heap_layout.hlsli"
 
 // 21e71a8255a23fba, pixel: Clustered Deferred Local+IBL Lighting (No-Direct-Sun + Charlie Sheen & Fuzz variant).

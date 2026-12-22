@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Sharpening of the upscaled picture, one strength for whichever upscaler
 //! answers the title's (the layer's settings, [`ask`]): FSR sharpens with
 //! its own RCAS, given the strength in its dispatch (`crate::fsr`); DLSS
@@ -442,6 +445,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
     let l = &list.list;
+    crate::barriers::flush(list);
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
     // live as long as the process; constants of the root signature's count.

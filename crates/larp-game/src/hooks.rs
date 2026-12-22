@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The hooks we place in the title's own code, by build: where each
 //! function is, what its first instructions are (the signature a detour
 //! checks before it writes, and what it moves), and what the function
@@ -1387,6 +1390,7 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    pub population: Option<Population>,
     /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, its `sas` branch, 3c3ed03):
     /// the jump to where the title turns the last frame's camera towards
     /// this one when the turn between them is above a rate (about 330
@@ -1629,6 +1633,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             (33, "terrain virtual texture"),
             (34, "height map"),
             (35, "g-buffer"),
+            (36, "sky and environment prepass"),
             (38, "ped damage"),
             (40, "rain update"),
             (41, "rain collision map"),
@@ -1643,12 +1648,14 @@ const HOOKS: &[Hooks] = &[Hooks {
             (64, "end of the frame's draws"),
             (65, "g-buffer, depth prepass"),
             (66, "g-buffer, first"),
+            (67, "g-buffer, opaque"),
             (69, "g-buffer, batch lod"),
             (70, "g-buffer, lod"),
             (73, "g-buffer, cutout"),
             (74, "g-buffer, decals"),
             (76, "g-buffer, trees"),
             (77, "g-buffer, grass"),
+            (78, "g-buffer, ray-tracing structures"),
             (79, "g-buffer, hair"),
             (82, "g-buffer, last"),
         ],
@@ -2156,6 +2163,38 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops.
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    population: Some(Population {
+        // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
+        ped_desired_scale: Function {
+            rva: 0x4_0580,
+            entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
+            rip_relative: &[],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning density multiplier in xmm0).
+        ped_density: Function {
+            rva: 0x4ED_4F00,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning scenario density multiplier in xmm0).
+        ped_scenario_density: Function {
+            rva: 0xE_9F40,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning road vehicle density multiplier in xmm0).
+        vehicle_density: Function {
+            rva: 0x513_F300,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning parked vehicle density multiplier in xmm0).
+        vehicle_parked_density: Function {
+            rva: 0x4F5_66A0,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+            rip_relative: &[4],
+        },
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2190,6 +2229,22 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+}
+
+/// Population density getter functions in the title executable (`larp_hle::population`),
+/// scaled on return to adjust ambient pedestrian crowds and road/parked traffic live.
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    /// `CPedPopulation` desired active ped count fraction (`0..=1.0` returned in `xmm0`).
+    pub ped_desired_scale: Function,
+    /// `CPedPopulation` ambient/zone ped density multiplier (leaf returning `f32` in `xmm0`).
+    pub ped_density: Function,
+    /// `CPedPopulation` scenario cluster ped density multiplier (leaf returning `f32` in `xmm0`).
+    pub ped_scenario_density: Function,
+    /// `CVehiclePopulation` road vehicle density multiplier (leaf returning `f32` in `xmm0`).
+    pub vehicle_density: Function,
+    /// `CVehiclePopulation` parked/ambient vehicle density multiplier (leaf returning `f32` in `xmm0`).
+    pub vehicle_parked_density: Function,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2263,5 +2318,18 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn retail_render_phases_include_decoded_labels_in_sorted_order() {
+        let phases = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.render_phases.as_ref())
+            .expect("build 1.0.2.1 render phases");
+        assert!(phases.names.contains(&(36, "sky and environment prepass")));
+        assert!(phases.names.contains(&(67, "g-buffer, opaque")));
+        assert!(phases.names.contains(&(78, "g-buffer, ray-tracing structures")));
+        for pair in phases.names.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "phase IDs must stay strictly sorted and unique");
+        }
     }
 }

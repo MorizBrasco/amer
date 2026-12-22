@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 // 3b8e20bfbc47af72: RAGE9 Uber Deferred G-Buffer v5.0.8 (ddx_coarse/ddy_coarse + zero-hoist + precise)
 // Lifted v2: direct_cb_in_loop=True, precise=True, march_k=0 dwords
 #include "view_heap_layout.hlsli"

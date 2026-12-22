@@ -93,6 +93,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02f0e023adb368345ce0ca6cdfc0f24a06554468d0e8503e14a0841de79bfa69"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex",
 ]
 
@@ -164,6 +166,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -182,6 +193,17 @@ dependencies = [
  "rustversion",
  "windows-link",
  "windows-result",
+]
+
+[[package]]
+name = "getrandom"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi",
 ]
 
 [[package]]
@@ -206,8 +228,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
+name = "jobserver"
+version = "0.1.36"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
+dependencies = [
+ "getrandom",
+ "libc",
+]
+
+[[package]]
 name = "larp"
-version = "0.1.0"
+version = "6.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -230,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "larp-core"
-version = "0.1.0"
+version = "6.0.0"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -240,11 +272,11 @@ dependencies = [
 
 [[package]]
 name = "larp-formats"
-version = "0.1.0"
+version = "6.0.0"
 
 [[package]]
 name = "larp-game"
-version = "0.1.0"
+version = "6.0.0"
 dependencies = [
  "larp-core",
  "larp-formats",
@@ -258,11 +290,12 @@ dependencies = [
 
 [[package]]
 name = "larp-gpu"
-version = "0.1.0"
+version = "6.0.0"
 dependencies = [
  "anyhow",
  "blake3",
  "cc",
+ "crc32fast",
  "larp-core",
  "larp-formats",
  "larp-gpu",
@@ -274,11 +307,12 @@ dependencies = [
  "windows",
  "windows-sys",
  "zlib-rs",
+ "zstd",
 ]
 
 [[package]]
 name = "larp-hle"
-version = "0.1.0"
+version = "6.0.0"
 dependencies = [
  "blake3",
  "larp-core",
@@ -297,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "larp-loader"
-version = "0.1.0"
+version = "6.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -312,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "larp-pe"
-version = "0.1.0"
+version = "6.0.0"
 dependencies = [
  "object",
  "thiserror",
@@ -320,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "larp-pipeline"
-version = "0.1.0"
+version = "6.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -331,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "larp-shader"
-version = "0.1.0"
+version = "6.0.0"
 dependencies = [
  "blake3",
  "larp-tracy",
@@ -343,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "larp-tracy"
-version = "0.1.0"
+version = "6.0.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
@@ -457,6 +491,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
+name = "pkg-config"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -473,6 +513,12 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "r-efi"
+version = "7.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "regex-automata"
@@ -898,3 +944,31 @@ name = "zlib-rs"
 version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
+
+[[package]]
+name = "zstd"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "8.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
+]

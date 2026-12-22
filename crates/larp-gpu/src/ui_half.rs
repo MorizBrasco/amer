@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
+// Per GNU GPL v3.0 (Sections 4, 5 & 7b), copies and forks must preserve this notice.
 //! Half-size host copies of the title's 4K interface targets, on a card
 //! short of memory whose output is no larger than 1080p.
 //!
@@ -43,16 +46,29 @@ static ANY: AtomicBool = AtomicBool::new(false);
 /// viewport a draw must also have ([`exceeds`]).
 static HALVED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-/// Runtime opt-out (`LARP_UI_HALF=0`): enabled by default on eligible
-/// small cards with <= 1080p output.
-fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_UI_HALF").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "OFF" | "no" | "NO")
-        )
+/// Runtime override (`LARP_UI_HALF=0|1`): by default enabled on cards that share
+/// the alias pool (`cardmem::share_pool()`, budget `< 10 GiB` — covers `6 GB` and
+/// `8 GB` cards) when the output fits in `<= 1080p` (`output_mode::fits`).
+/// On `1440p` / `4K` / ultrawide outputs or `12 GB+` cards (`!share_pool()`),
+/// 4K interface targets remain untouched automatically.
+fn override_flag() -> Option<bool> {
+    static FLAG: OnceLock<Option<bool>> = OnceLock::new();
+    *FLAG.get_or_init(|| match std::env::var("LARP_UI_HALF").ok().as_deref().map(str::trim) {
+        Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO") => Some(false),
+        Some("1" | "true" | "TRUE" | "on" | "ON" | "yes" | "YES") => Some(true),
+        _ => None,
     })
+}
+
+fn eligible_for_card(shares: bool, flag: Option<bool>) -> bool {
+    match flag {
+        Some(false) => false,
+        Some(true) | None => shares,
+    }
+}
+
+fn enabled_for_current_card() -> bool {
+    eligible_for_card(crate::cardmem::share_pool(), override_flag())
 }
 
 /// Whether a host copy of `width` x `height` in `format` with `flags`
@@ -93,7 +109,7 @@ pub(crate) fn wanted_now(
 ) -> bool {
     // The cheap tests first: most textures leave at the size.
     (width, height) == FULL
-        && enabled()
+        && enabled_for_current_card()
         && wanted(
             width,
             height,
@@ -101,7 +117,7 @@ pub(crate) fn wanted_now(
             flags,
             mips,
             at,
-            crate::cardmem::share_pool(),
+            true,
             crate::output_mode::fits(HALF.0 as u32, HALF.1),
             crate::hud_layout::virtual_hud() || larp_core::NATIVE_OUTPUT.get().is_some(),
         )
@@ -142,14 +158,14 @@ pub(crate) fn depth_wanted_now(
     mips: u16,
 ) -> bool {
     (width, height) == FULL
-        && enabled()
+        && enabled_for_current_card()
         && depth_wanted(
             width,
             height,
             format,
             flags,
             mips,
-            crate::cardmem::share_pool(),
+            true,
             crate::output_mode::fits(HALF.0 as u32, HALF.1),
             crate::hud_layout::virtual_hud() || larp_core::NATIVE_OUTPUT.get().is_some(),
         )
@@ -280,5 +296,18 @@ mod tests {
             bottom: 2160,
         });
         assert_eq!((r.left, r.top, r.right, r.bottom), (50, 3, 1501, 1080));
+    }
+
+    #[test]
+    fn default_ui_half_follows_share_pool_for_6gb_and_8gb_never_12gb() {
+        // share_pool() is true for 6 GB & 8 GB (< 10 GiB), false for 12 GB+.
+        // Output resolution gating (<= 1080p vs 1440p/4K/ultrawide) is enforced
+        // separately by `wanted()` / `depth_wanted()` via `output_mode::fits`.
+        assert!(eligible_for_card(true, None));
+        assert!(!eligible_for_card(false, None));
+        // Explicit overrides still work.
+        assert!(!eligible_for_card(true, Some(false)));
+        assert!(eligible_for_card(true, Some(true)));
+        assert!(!eligible_for_card(false, Some(true)));
     }
 }

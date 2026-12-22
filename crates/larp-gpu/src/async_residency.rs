@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
+// Per GNU GPL v3.0 (Sections 4, 5 & 7b), copies and forks must preserve this notice.
 //! Asynchronous paging for committed, read-only textures.
 //! Adapted from iPixzl/larp, a0267cf.
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! `larp`: the command-line front end.
 //!
 //! Every command reads the user's own files and writes only to stdout or to
@@ -18,6 +21,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod precompile;
 mod run;
 mod shader;
 mod subrender;
@@ -57,21 +61,6 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(feature = "diagnostics")]
 #[global_allocator]
 static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
-
-#[cfg(windows)]
-unsafe extern "C" {
-    fn mi_collect(force: bool);
-}
-
-/// Forces mimalloc to purge freed/abandoned heap pages back to Windows after
-/// preload / world-load bursts settle, without altering in-frame purge delays.
-#[cfg(windows)]
-fn purge_allocator() {
-    // SAFETY: thread-safe collection and global arena purge of freed pages.
-    unsafe {
-        mi_collect(true);
-    }
-}
 
 #[derive(Parser)]
 #[command(
@@ -182,6 +171,22 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Make the game's pipelines before play, outside the game: translate
+    /// the shaders in the given files and create every pipeline earlier runs
+    /// listed, on every processor, directly into the caches the game loads.
+    Precompile {
+        /// Files or folders to translate the shaders of (none: only the listed pipelines).
+        paths: Vec<PathBuf>,
+        /// Only the compute pipelines.
+        #[arg(long)]
+        used_only: bool,
+        /// Return at once when nothing changed since the last precompile.
+        #[arg(long)]
+        if_needed: bool,
+        /// Threads (default: every logical processor).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
@@ -228,8 +233,6 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
-    #[cfg(windows)]
-    larp_gpu::set_allocator_collect(purge_allocator);
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
@@ -279,6 +282,8 @@ fn main() -> Result<()> {
         } => {
             // The log's first lines: which larp this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            // Local build switches (`upgrades.ini` beside larp.exe): one log line.
+            larp_gpu::upgrades::get();
             // Save the real profile name, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside larp.exe as its own dependency.
@@ -312,6 +317,12 @@ fn main() -> Result<()> {
             )
         }
         Command::Config => show_config(),
+        Command::Precompile {
+            paths,
+            used_only,
+            if_needed,
+            jobs,
+        } => precompile::run(paths, used_only, if_needed, jobs),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {

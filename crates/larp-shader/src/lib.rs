@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Xbox Series shaders to host shaders.
 //!
 //! An Xbox Series shader is a standard DXBC container ([`dxbc`]). Its `DXIL`
@@ -47,7 +50,8 @@ pub enum ShaderError {
 pub(crate) const SCOPED_ALIKE: &str = include_str!("emit/alike.rs");
 pub(crate) const SCOPED_OWN_BITS: &str = include_str!("emit/own_bits.rs");
 pub(crate) const SCOPED_RAYQUERY: &str = include_str!("emit/rayquery.rs");
-pub(crate) const SCOPED_SITES_PLAN: &str = include_str!("emit/sites/plan.rs");
+pub(crate) const SCOPED_SITES_DERIVE: &str = include_str!("emit/sites/derive.rs");
+pub(crate) const SCOPED_SITES_LOCAL: &str = include_str!("emit/sites/local.rs");
 pub(crate) const SCOPED_PAIRS: &str = include_str!("emit/bitcode/pairs.rs");
 pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
 pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
@@ -72,12 +76,14 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/bitcode_passes.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/lower/keep_old.rs"),
+        include_str!("emit/lower/lds_alias.rs"),
         include_str!("emit/lower/lds_batch.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
@@ -107,7 +113,8 @@ pub fn scoped_sources() -> &'static [&'static str] {
         SCOPED_ALIKE,
         SCOPED_OWN_BITS,
         SCOPED_RAYQUERY,
-        SCOPED_SITES_PLAN,
+        SCOPED_SITES_DERIVE,
+        SCOPED_SITES_LOCAL,
         SCOPED_PAIRS,
         SCOPED_INTERSECT,
         SCOPED_PERM,
@@ -121,8 +128,10 @@ pub fn scoped_sources() -> &'static [&'static str] {
 /// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only).
 pub fn aux_sources() -> &'static [&'static str] {
     &[
+        include_str!("emit/bitcode/verify.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
+        include_str!("emit/partial_wave_tests.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),

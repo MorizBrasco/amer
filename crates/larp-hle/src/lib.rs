@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Our implementation of the Xbox system API surface.
 //!
 //! A title imports from three kinds of DLLs, and each gets its own policy:
@@ -33,9 +36,11 @@ mod host;
 pub mod mousehook;
 pub mod modules;
 pub mod inputnames;
+pub mod population;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
+pub mod screenfx;
 pub mod mapmouse;
 pub mod settings;
 pub mod spatial_fallback;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Compiled host pipelines kept on disk, one cached blob each.
 //!
 //! Each host pipeline's own cache, `GetCachedBlob`, is kept in a file of
@@ -74,6 +77,11 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
     DIR.get()
 }
 
+/// The scoped folder of this host's pipeline blobs, if any (used by `larp precompile`).
+pub(crate) fn folder() -> Option<&'static Path> {
+    store()?.entries.as_deref()
+}
+
 /// The persistent properties of the device used to create native blobs.
 #[derive(Clone, Copy)]
 pub(crate) struct WindowsIdentity {
@@ -98,6 +106,9 @@ type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
 struct Store {
     entries: Option<PathBuf>,
+    /// Optional 4-shard zstd-1 + CRC32 packfile store coexisting additively
+    /// beside loose `VICBLOB1` entries.
+    pack: Option<Arc<crate::packfile::PackStore>>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -165,7 +176,12 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
 }
 
 impl Store {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
+        Self::new_with_pack(root, scope, retained_cap, false)
+    }
+
+    fn new_with_pack(root: &Path, scope: Scope<'_>, retained_cap: u64, pack_on: bool) -> Self {
         let entries = match scope {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
@@ -177,11 +193,31 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        let pack = if pack_on {
+            entries.as_ref().and_then(|dir| {
+                match crate::packfile::PackStore::open(dir) {
+                    Ok(store) => Some(Arc::new(store)),
+                    Err(error) => {
+                        tracing::warn!(
+                            folder = %dir.display(),
+                            %error,
+                            "pipeline blobs: packfile store could not be opened, falling back to loose entries"
+                        );
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        Self { entries, pack, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+            return true;
+        }
+        if self.pack.as_ref().is_some_and(|pack| pack.contains(name)) {
             return true;
         }
         self.entries.as_ref().is_some_and(|dir| {
@@ -206,9 +242,13 @@ fn store() -> Option<&'static Store> {
                 Scope::Wine { pix, vkd3d }
             }
         };
-        let store = Store::new(dir, scope, retained_cap_now());
+        let store = Store::new_with_pack(dir, scope, retained_cap_now(), crate::packfile::pack_enabled());
         if let Some(entries) = &store.entries {
-            tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
+            tracing::debug!(
+                folder = %entries.display(),
+                packfile = store.pack.is_some(),
+                "pipeline blobs: scoped entries"
+            );
         } else {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
@@ -464,6 +504,146 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     h.finalize().to_hex()[..32].to_owned()
 }
 
+/// Canonical output digest of a translated [`larp_shader::emit::HostShader`]
+/// covering its emitted DXIL bytes (`dxil`, passed explicitly so shed-DXIL
+/// callers supply the active bytecode) and every semantic metadata field
+/// (stage, user data, samplers, static samplers, root views, root-indexed
+/// views, half views/accesses, LDS meetings, constant reads, `slot_views`,
+/// and `direct_constants`). Two semantically distinct translations never
+/// collide, while identical outputs across translator versions yield the
+/// exact same 32-byte digest.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn shader_output_digest(shader: &larp_shader::emit::HostShader, dxil: &[u8]) -> [u8; 32] {
+    use larp_shader::{HwStage, RootType};
+    use larp_shader::emit::HostShader;
+
+    let HostShader {
+        stage,
+        dxil: _,
+        user_data,
+        samplers,
+        static_samplers,
+        root_cbvs,
+        root_srvs,
+        root_uavs,
+        root_indexed_views,
+        half_views,
+        half_accesses,
+        lds_meetings,
+        constant_reads,
+        slot_views,
+        direct_constants,
+    } = shader;
+
+    let mut h = blake3::Hasher::new();
+    let u32_word = |h: &mut blake3::Hasher, v: u32| {
+        h.update(&v.to_le_bytes());
+    };
+    let bytes = |h: &mut blake3::Hasher, b: &[u8]| {
+        h.update(&(b.len() as u64).to_le_bytes());
+        h.update(b);
+    };
+
+    bytes(&mut h, b"AMER_SHD_OUT_V1");
+    let stage_code: u32 = match stage {
+        HwStage::Ls => 0,
+        HwStage::Hs => 1,
+        HwStage::Es => 2,
+        HwStage::Gs => 3,
+        HwStage::Vs => 4,
+        HwStage::Ps => 5,
+        HwStage::Ms => 6,
+        HwStage::Cs => 7,
+    };
+    u32_word(&mut h, stage_code);
+    bytes(&mut h, dxil);
+
+    u32_word(&mut h, user_data.len() as u32);
+    for u in user_data {
+        let root_code = match u.root {
+            RootType::Constants => 0,
+            RootType::Descriptor => 1,
+            RootType::Table => 2,
+            RootType::ImmediateSampler => 3,
+            RootType::ResourceHeap => 4,
+            RootType::SamplerHeap => 5,
+            RootType::Other(x) => 6u32.saturating_add(x),
+        };
+        u32_word(&mut h, u.index);
+        u32_word(&mut h, u32::from(u.slot));
+        u32_word(&mut h, root_code);
+        u32_word(&mut h, u.dword);
+    }
+
+    u32_word(&mut h, samplers.len() as u32);
+    for sampler in samplers {
+        for &w in sampler {
+            u32_word(&mut h, w);
+        }
+    }
+
+    u32_word(&mut h, static_samplers.len() as u32);
+    for s in static_samplers {
+        u32_word(&mut h, s.filter);
+        for w in s.address {
+            u32_word(&mut h, w);
+        }
+        u32_word(&mut h, s.mip_lod_bias.to_bits());
+        u32_word(&mut h, s.max_anisotropy);
+        u32_word(&mut h, s.comparison);
+        u32_word(&mut h, s.border);
+        u32_word(&mut h, s.min_lod.to_bits());
+        u32_word(&mut h, s.max_lod.to_bits());
+    }
+
+    bytes(&mut h, root_cbvs);
+    bytes(&mut h, root_srvs);
+    bytes(&mut h, root_uavs);
+
+    u32_word(&mut h, root_indexed_views.len() as u32);
+    for v in root_indexed_views {
+        u32_word(&mut h, u32::from(v.table_slot));
+        u32_word(&mut h, u32::from(v.constant_slot));
+        u32_word(&mut h, v.constant_dword);
+        u32_word(&mut h, v.byte_offset);
+        u32_word(&mut h, u32::from(v.shift));
+    }
+
+    u32_word(&mut h, half_views.len() as u32);
+    for &(slot, dword) in half_views {
+        u32_word(&mut h, u32::from(slot));
+        u32_word(&mut h, dword);
+    }
+    u32_word(&mut h, *half_accesses);
+    for &n in lds_meetings {
+        u32_word(&mut h, n);
+    }
+
+    u32_word(&mut h, constant_reads.len() as u32);
+    for &(slot, dword, end, computed) in constant_reads {
+        u32_word(&mut h, u32::from(slot));
+        u32_word(&mut h, dword);
+        u32_word(&mut h, end);
+        u32_word(&mut h, computed);
+    }
+
+    u32_word(&mut h, slot_views.len() as u32);
+    for &(slot, entry) in slot_views {
+        u32_word(&mut h, u32::from(slot));
+        u32_word(&mut h, entry);
+    }
+
+    u32_word(&mut h, direct_constants.len() as u32);
+    for d in direct_constants {
+        u32_word(&mut h, u32::from(d.root_slot));
+        u32_word(&mut h, u32::from(d.table_param));
+        u32_word(&mut h, d.entry);
+        u32_word(&mut h, d.end);
+    }
+
+    *h.finalize().as_bytes()
+}
+
 /// The entry's file for the pipeline named `name` ([`name`], 32 hex
 /// digits).
 fn path_of(dir: &Path, name: &str) -> PathBuf {
@@ -501,6 +681,13 @@ thread_local! {
 /// for another): what `super::manifest` keeps against a title pipeline's key.
 pub(crate) fn take_last_name() -> Option<String> {
     LAST_NAME.with(|name| name.borrow_mut().take())
+}
+
+/// Records `name` as the last resolved pipeline blob name on this thread
+/// (used when a live PSO is reused from the in-process deduplication table
+/// without re-entering [`pipeline`]).
+pub(crate) fn note_last_name(name: &str) {
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
 }
 
 /// The folder this run's blobs are kept in: `None` with the blobs off
@@ -574,7 +761,8 @@ enum Found {
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
+/// The entry named `name`: still in the writer's queue, in the sharded
+/// packfile, or on disk as a legacy loose entry.
 fn read(store: &Store, name: &str) -> Found {
     if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
         return Found::Blob(blob.clone());
@@ -582,9 +770,25 @@ fn read(store: &Store, name: &str) -> Found {
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
+    let mut pack_corrupt = false;
+    if let Some(pack) = &store.pack {
+        match pack.get(name) {
+            crate::packfile::PackRead::Hit(bytes) => {
+                COUNTS.read.add(began.elapsed());
+                return Found::Blob(Arc::from(bytes.into_boxed_slice()));
+            }
+            crate::packfile::PackRead::Corrupt => {
+                pack_corrupt = true;
+                tracing::debug!(name, "pipeline blobs: packfile CRC/framing mismatch, falling back to loose entry");
+            }
+            crate::packfile::PackRead::Miss => {}
+        }
+    }
     let bytes = std::fs::read(path_of(dir, name));
     let found = match bytes {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if pack_corrupt { Found::Damaged } else { Found::Absent }
+        }
         Err(_) => Found::Damaged,
         Ok(bytes) => {
             let whole = bytes.len() > HEADER
@@ -730,6 +934,7 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    crate::drivercache::note_pipeline_activity();
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
@@ -834,7 +1039,14 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        pack: Option<Arc<crate::packfile::PackStore>>,
+        pending: Arc<Pending>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -908,9 +1120,22 @@ fn queue_cap(headroom: Option<u64>) -> u64 {
 /// Set by [`save_soon`] so the writer flushes the creations list ahead of queued entries.
 static CREATED_WANTED: AtomicBool = AtomicBool::new(false);
 
+static WAIT_FOR_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enables writer-queue backpressure for `larp precompile` so multi-thread bursts
+/// do not accumulate unbounded blobs in RAM.
+pub(crate) fn wait_for_room() {
+    WAIT_FOR_ROOM.store(true, Relaxed);
+}
+
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    if WAIT_FOR_ROOM.load(Relaxed) {
+        while COUNTS.queue.load(Relaxed) >= 512 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     let Some(dir) = &store.entries else {
         let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
@@ -943,6 +1168,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
+        pack: store.pack.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
         blob,
@@ -994,8 +1220,8 @@ fn send(job: Job) -> bool {
                     say("a save of the list");
                 }
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
+                    Job::Entry { dir, pack, pending, name, blob, replace } => {
+                        write_entry(&dir, pack.as_deref(), &name, &blob, replace);
                         forget(&pending, &name, &blob);
                     }
                     Job::Created => {}
@@ -1013,6 +1239,44 @@ fn send(job: Job) -> bool {
     writer
         .as_ref()
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+}
+
+/// Writes an entry to the sharded packfile when active (falling back to a
+/// loose entry only if packfiles are disabled or the pack append fails).
+/// Never deletes or overwrites legacy loose files.
+fn write_entry(
+    dir: &Path,
+    pack: Option<&crate::packfile::PackStore>,
+    name: &str,
+    blob: &[u8],
+    replace: bool,
+) {
+    if let Some(pack) = pack {
+        if !replace && (pack.contains(name) || path_of(dir, name).is_file()) {
+            return;
+        }
+        let _zone = larp_tracy::zone!("pipeline blob: pack write");
+        let began = Instant::now();
+        match pack.put(name, blob) {
+            Ok(written_len) => {
+                COUNTS.write.add(began.elapsed());
+                COUNTS.written.fetch_add(1, Relaxed);
+                COUNTS.written_bytes.fetch_add(written_len as u64, Relaxed);
+                return;
+            }
+            Err(e) => {
+                COUNTS.write.add(began.elapsed());
+                if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                    tracing::warn!(
+                        error = %e,
+                        name,
+                        "pipeline blobs: packfile append failed, falling back to loose entry"
+                    );
+                }
+            }
+        }
+    }
+    write(dir, name, blob, replace);
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
@@ -1079,6 +1343,15 @@ pub(crate) fn end() {
         std::thread::sleep(Duration::from_millis(10));
     }
     say("the end");
+}
+
+/// For `larp precompile`: waits until every queued pipeline blob has been
+/// durably written to disk (no 2 s cap), then logs the summary line.
+pub(crate) fn flush() {
+    while COUNTS.queue.load(Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    say("the end of a precompile");
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the

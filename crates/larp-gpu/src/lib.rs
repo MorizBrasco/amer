@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! D3D12.X on host D3D12.
 //!
 //! D3D12.X records commands from code inlined into the title, which writes
@@ -18,6 +21,7 @@
 mod submitzones;
 mod submitahead;
 mod drivercache;
+pub(crate) mod packfile;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -91,6 +95,7 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+pub mod upgrades;
 mod fillclose;
 mod formatviews;
 mod halves;
@@ -118,9 +123,11 @@ mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+pub mod rr;
 mod rt;
 mod sampler;
 pub mod shader_cache;
+pub(crate) mod shader_cache_codec;
 pub mod shader_replace;
 pub mod sharpen;
 mod ui_half;
@@ -157,20 +164,6 @@ pub use host::{
     on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
-
-static ALLOCATOR_COLLECT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
-
-/// Registers a host allocator purge callback invoked after shader/world load
-/// bursts settle so freed heap pages return to Windows promptly.
-pub fn set_allocator_collect(collect: fn()) {
-    let _ = ALLOCATOR_COLLECT.set(collect);
-}
-
-pub(crate) fn collect_allocator() {
-    if let Some(collect) = ALLOCATOR_COLLECT.get() {
-        collect();
-    }
-}
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

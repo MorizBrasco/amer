@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Query heaps, and the title's occlusion queries on the host GPU.
 //!
 //! A title heap keeps one answer per query ([`Answers`]). The title's
@@ -294,6 +297,7 @@ impl Queries {
     fn end_segment(&mut self, list: &crate::host::HostList) {
         let Some(slot) = self.segment.take() else { return };
         let chunk = &self.chunks[(slot / CHUNK) as usize];
+        crate::barriers::flush(list);
         // SAFETY: an open list; our heap, the slot begun on it.
         unsafe {
             list.list
@@ -329,6 +333,7 @@ impl Queries {
             SLOTS_MOST.fetch_max(u64::from(self.used), Ordering::Relaxed);
         }
         let chunk = &self.chunks[(slot / CHUNK) as usize];
+        crate::barriers::flush(list);
         // SAFETY: an open list and our heap; no other host occlusion query
         // is active on it.
         unsafe {
@@ -595,6 +600,7 @@ pub(crate) fn close(list: &crate::host::HostList) {
         }
         // SAFETY: an open list; our heap and read-back buffer, the slots
         // begun and ended on this list.
+        crate::barriers::flush(list);
         unsafe {
             list.list
                 .ResolveQueryData(&chunk.heap, D3D12_QUERY_TYPE_OCCLUSION, 0, (used - from).min(CHUNK), &chunk.back, 0)

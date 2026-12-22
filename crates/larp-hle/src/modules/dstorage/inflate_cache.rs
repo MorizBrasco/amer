@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Short-lived working set for ordinary zlib requests. Changing the camera can
 //! repeatedly request the same compressed blocks, even when the file data is
 //! already in the OS cache. BCPack uses the separate persistent store.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! `larp_shader::sources` (part of what identifies the translator, and so
 //! of every kept translation's key) holds every source of the crate but the
 //! data entries of the rules by hash and the files only tests compile, each
@@ -12,6 +15,7 @@ use std::path::{Path, PathBuf};
 /// `emit/sites/table.rs`): each program's key takes its own entries, not
 /// the translator's.
 const DATA_ENTRIES: &str = "// The entries of ";
+const ONE_DATA_ENTRY: &str = "// One entry of ";
 
 /// Whether `name` (relative to `src`, `/`-separated) is a module its parent
 /// declares only for tests: `#[cfg(test)]` on the line before `mod <stem>;`.
@@ -55,11 +59,14 @@ const SCOPED: &[&str] = &[
     "emit/lower/perm.rs",
     "emit/own_bits.rs",
     "emit/rayquery.rs",
-    "emit/sites/plan.rs",
+    "emit/sites/derive.rs",
+    "emit/sites/local.rs",
 ];
 const AUX: &[&str] = &[
+    "emit/bitcode/verify.rs",
     "emit/buffer_tests.rs",
     "emit/host.rs",
+    "emit/partial_wave_tests.rs",
     "emit/rect.rs",
     "emit/validator.rs",
     "ir/tests.rs",
@@ -86,10 +93,12 @@ fn sources_holds_every_source_but_the_data_entries_once() {
         let in_core = core.iter().any(|s| *s == text);
         let in_scoped = scoped.iter().any(|s| *s == text);
         let in_aux = aux.iter().any(|s| *s == text);
-        if text.starts_with(DATA_ENTRIES) {
+        if text.starts_with(DATA_ENTRIES) || text.starts_with(ONE_DATA_ENTRY) {
             assert!(
-                name.starts_with("emit/by_hash/") || name == "emit/sites/table.rs",
-                "{name}: data entries outside `emit/by_hash/` and `emit/sites/table.rs`"
+                name.starts_with("emit/by_hash/")
+                    || name == "emit/sites/table.rs"
+                    || name.starts_with("emit/sites/table/"),
+                "{name}: data entries outside `emit/by_hash/` and `emit/sites/table*`"
             );
             assert!(
                 !in_core && !in_scoped && !in_aux,
@@ -173,8 +182,6 @@ fn core_reaches_scoped_only_at_known_sites() {
                 || trimmed.contains("self.perm_dynamic(")
                 || trimmed.contains(".pair_lanes(")
                 || trimmed.contains("dx_code(")
-                || trimmed.contains("mod plan;")
-                || trimmed.contains("plan::")
             {
                 actual_refs.push((name.clone(), trimmed.to_owned()));
             }
@@ -199,9 +206,6 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "Ok(x) => self.perm_constant(a, b, x),"),
         ("emit/lower.rs", "Err(sv) => self.perm_dynamic(a, b, sv),"),
         ("emit/shader.rs", "self.m.pair_lanes(counter)?;"),
-        ("emit/sites.rs", "mod plan;"),
-        ("emit/sites.rs", "pub(crate) use plan::note;"),
-        ("emit/sites.rs", "plan::substituted(c, native, p)"),
     ]
     .into_iter()
     .map(|(f, s)| (f.to_owned(), s.to_owned()))
@@ -268,10 +272,6 @@ fn core_reaches_scoped_only_at_known_sites() {
     assert_eq!(
         extract_exports("emit/rayquery.rs"),
         vec!["struct OpenQuery", "fn synthetic"]
-    );
-    assert_eq!(
-        extract_exports("emit/sites/plan.rs"),
-        vec!["fn substituted", "fn note"]
     );
     assert_eq!(
         extract_exports("emit/bitcode/pairs.rs"),

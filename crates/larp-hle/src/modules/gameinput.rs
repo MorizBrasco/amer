@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! `gameinput.dll`: input devices from the host. Gamepads (host slots 0-3)
 //! come from SDL3 when its DLL is there and starts (`sdl`: XInput's pads
 //! and the DualShock 4 and DualSense too), else from XInput (`host`);
@@ -261,10 +264,14 @@ struct PadActivity([AtomicU64; PADS]);
 impl PadActivity {
     const fn new() -> Self { Self([const { AtomicU64::new(0) }; PADS]) }
 
-    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
-        if pad.pressed() {
-            self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+    /// True at the start of a physical input burst, once per slot until its priority expires.
+    fn observe(&self, slot: usize, pad: &PadState, now: u64) -> bool {
+        if !pad.pressed() {
+            return false;
         }
+        // A late sample must not shorten the slot's active window.
+        let previous = self.0[slot].fetch_max(now.saturating_add(300_000), Ordering::Relaxed);
+        previous <= now
     }
 
     fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
@@ -281,8 +288,30 @@ impl PadActivity {
 
 static ACTIVITY: PadActivity = PadActivity::new();
 
+/// Both native HID and packet-based backends reach this before any keyboard mapping.
+fn observe_host_pad(slot: usize, pad: &PadState) {
+    if ACTIVITY.observe(slot, pad, now()) {
+        #[cfg(windows)]
+        mouse::on_controller_gesture();
+    }
+}
+
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+}
+
+#[cfg(test)]
+#[test]
+fn a_late_pad_sample_cannot_shorten_an_active_burst() {
+    use mouse::ControlsMode::Auto;
+    let activity = PadActivity::new();
+    let pressed = PadState { buttons: A, ..Default::default() };
+
+    assert!(activity.observe(0, &pressed, 200_000));
+    assert!(!activity.observe(0, &pressed, 100_000));
+    assert!(!activity.maps_keys(Auto, true, 499_999));
+    assert!(activity.maps_keys(Auto, true, 500_000));
+    assert!(activity.observe(0, &pressed, 500_000));
 }
 
 #[cfg(test)]
@@ -291,13 +320,13 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     use mouse::ControlsMode::{Auto, Mnk, Pad};
     let activity = PadActivity::new();
     let pressed = PadState { buttons: A, ..Default::default() };
-    activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10);
+    assert!(!activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10));
     assert!(activity.maps_keys(Auto, false, 10));
-    activity.observe(0, &pressed, 100);
+    assert!(activity.observe(0, &pressed, 100));
     assert!(!activity.maps_keys(Auto, true, 101));
     assert!(activity.maps_keys(Mnk, true, 101));
     // Polling a held, unchanged packet renews its priority.
-    activity.observe(0, &pressed, 290_100);
+    assert!(!activity.observe(0, &pressed, 290_100));
     activity.observe(1, &pressed, 300_000);
     activity.gone(0);
     assert!(!activity.maps_keys(Auto, true, 599_999));
@@ -351,7 +380,7 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        ACTIVITY.observe(slot, pad, now());
+        observe_host_pad(slot, pad);
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
@@ -1821,7 +1850,7 @@ mod host {
                 .count();
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
+                observe_host_pad(slot, &ps_pad);
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);

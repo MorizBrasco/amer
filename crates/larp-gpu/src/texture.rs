@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Host copies of the title's textures beside the statements that fill
 //! them (`crate::texevents`, `crate::mips`): what the host GPU writes into
 //! them by a copy or resolve ([`host_written`]), the copy that brings a
@@ -278,6 +281,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             ),
         );
     }
+    // Flush deferred title barriers before bracketing `source` for alias copy;
+    // otherwise `draw.rs`'s bind-time alias copy runs ahead of a pending
+    // RT/UAV -> SHADER_RESOURCE transition still sitting in `PendingBarriers`.
+    crate::barriers::flush(list);
     // Bracket `source` to `LAYOUT_COPY_SOURCE` around the read into
     // `through.buffer` when its current layout does not hold `COPY_SOURCE`
     // (e.g. `LAYOUT_SHADER_RESOURCE`).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! DXIL emission (decision 0003, step 3): a console vertex, pixel, compute
 //! or mesh shader as a PC DXIL container (SM 6.6) that host D3D12 accepts.
 //! Compute shaders keep the console's thread-group size; one that depends
@@ -101,6 +104,10 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+/// Wave64 programs on a 64-lane host where not every lane runs: translated; the 16-bit sum
+/// also run on a 64-lane GPU (Windows).
+#[cfg(test)]
+mod partial_wave_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -122,10 +129,11 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
-pub use sampler::StaticSampler;
+pub use sampler::{MIP_LOD_BIAS_MAX, MIP_LOD_BIAS_MIN, StaticSampler, lod_bias};
 pub use lower::{
-    host_float_bits, host_native_f16_override, host_nvidia, host_uses_native_f16, host_uses_wave32,
-    ieee_mul, memory_fast_fault, parse_host_native_f16_env, resolve_host_native_f16,
+    committed_guard, host_float_bits, host_native_f16_override, host_nvidia, host_uses_native_f16,
+    host_uses_wave32, ieee_mul, memory_fast_fault, parse_committed_guard_env,
+    parse_host_native_f16_env, resolve_host_native_f16, set_host_committed_guard,
     set_host_max_wave, set_host_nvidia, set_host_uses_native_f16,
 };
 pub use rect::rect_list_gs;
@@ -360,6 +368,33 @@ impl HostShader {
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
+}
+
+/// The extension marker travels with the selected DXIL (including cache hits
+/// and replacements): PSV UAVStructuredWithCounter, u127 space99, StructuredBuffer.
+pub fn uses_nvapi_op98(dxil: &[u8]) -> bool {
+    fn marker(dxil: &[u8]) -> Option<bool> {
+        let container = crate::Container::parse(dxil).ok()?;
+        let psv = container.part(crate::FourCC::PSV0)?.data;
+        let word = |s: &[u8]| Some(u32::from_le_bytes(s.get(..4)?.try_into().ok()?));
+        let table = psv.get(4usize.checked_add(word(psv)? as usize)?..)?;
+        let count = word(table)? as usize;
+        if count == 0 {
+            return Some(false);
+        }
+        let stride = word(table.get(4..)?)? as usize;
+        if stride < 24 {
+            return None;
+        }
+        let records = table.get(8..)?.get(..count.checked_mul(stride)?)?;
+        Some(records.chunks_exact(stride).any(|r| {
+            [9, sites::NVAPI_SPACE, sites::NVAPI_REGISTER, sites::NVAPI_REGISTER, 12]
+                .into_iter()
+                .zip(r.chunks_exact(4))
+                .all(|(n, bytes)| word(bytes) == Some(n))
+        }))
+    }
+    marker(dxil).unwrap_or(false)
 }
 
 /// One dword of user data and the root parameter that fills it.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Cards without mesh shaders (GTX 10 / Pascal, GTX 9 / Maxwell, Volta):
 //! the mesh shader patch's `d3d12.dll` beside `larp.exe`.
 //!

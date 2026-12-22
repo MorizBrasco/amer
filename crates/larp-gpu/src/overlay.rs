@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Panels of text the layer draws over the frame it presents: the settings
 //! menu (`larp_hle::settings`) in the middle, the performance panel
 //! ([`perf`]) in the top left corner, and the pipelines' progress
@@ -58,6 +61,9 @@ pub enum Band {
     /// size (each of its characters takes two columns); the other spans
     /// stand on its baseline.
     Head,
+    /// Like [`Band::Head`], with compact single-size notes stacked and
+    /// right-aligned in the empty space to the right of the large readout.
+    HeadNotes(Vec<(String, Tone)>),
     /// A thin bar across the row, `thick` pixels high before scaling, a
     /// pixel below the row's top: a dim track, the parts laid on it from
     /// the left (each's length in 65,535ths of the track, and its colour),
@@ -105,7 +111,7 @@ impl Panel {
     pub fn fit(mut self, least: u16) -> Self {
         let edge = self.columns;
         let width = |row: &Row, i: usize| {
-            let big = if row.band == Band::Head && i == 0 { 2 } else { 1 };
+            let big = if matches!(row.band, Band::Head | Band::HeadNotes(_)) && i == 0 { 2 } else { 1 };
             larp_core::i18n::display_width(&row.spans[i].text) as u16 * big
         };
         let mut wanted = edge.max(least);
@@ -125,6 +131,16 @@ impl Panel {
                     wanted = wanted.max(end);
                 }
                 reach = reach.max(end);
+            }
+            if let Band::HeadNotes(notes) = &row.band {
+                let note_max = notes
+                    .iter()
+                    .map(|(text, _)| larp_core::i18n::display_width(text) as u16)
+                    .max()
+                    .unwrap_or(0);
+                if note_max > 0 {
+                    wanted = wanted.max(reach + FIT_GAP + note_max);
+                }
             }
         }
         let moved = wanted - edge;
@@ -315,6 +331,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
         Band::Title => TITLE_H,
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
+        Band::HeadNotes(notes) => (2 * look.row).max(notes.len() as u32 * (GLYPH_H + 1)),
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
         Band::Plain | Band::Selected => look.row,
     }
@@ -429,12 +446,12 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 y += rh;
                 continue;
             }
-            Band::Plain | Band::Head => {}
+            Band::Plain | Band::Head | Band::HeadNotes(_) => {}
         }
         // Glyphs sit in the middle of their row. In a head row the first
         // span's are twice the size and the others stand on its baseline (a
         // glyph's is 14 of its 18 rows down).
-        let head = row.band == Band::Head;
+        let head = matches!(row.band, Band::Head | Band::HeadNotes(_));
         let first = y + rh.saturating_sub(GLYPH_H * if head { 2 } else { 1 }) / 2;
         for (n, span) in row.spans.iter().enumerate() {
             let (big, at) = match (head, n) {
@@ -443,6 +460,15 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 (false, _) => (1, first),
             };
             texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
+        }
+        if let Band::HeadNotes(notes) = &row.band {
+            let stack_h = notes.len() as u32 * (GLYPH_H + 1);
+            let stack_top = y + rh.saturating_sub(stack_h) / 2;
+            for (idx, (text, note_tone)) in notes.iter().enumerate() {
+                let w = larp_core::i18n::display_width(text) as u16;
+                let col = panel.columns.saturating_sub(w);
+                texts.push((u32::from(col), stack_top + idx as u32 * (GLYPH_H + 1), 1, text.as_str(), tone(*note_tone)));
+            }
         }
         y += rh;
     }

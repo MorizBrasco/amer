@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Control-flow structurisation (decision 0003): the program as one lane
 //! runs it, without EXEC.
 //!
@@ -104,6 +107,9 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// The nodes it may hold before it overflows: [`MAX_NODES`], or what
+    /// [`structure_sized`] asked for (capped at `1 << NODE_BITS`).
+    limit: usize,
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -140,6 +146,11 @@ impl Hasher for Fx {
 
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
+/// For [`structure_sized`]: nodes per pair of blocks. The ray-query sites' checks of
+/// `CS_TraceShadowRays_FullAdaptive` (`emit::sites`, 4 walks and their bodies in 1448 blocks)
+/// build about 4.65 per pair (9.7 million nodes); 8 leaves room for that, and a table only
+/// grows as far as its conditions need.
+const NODES_PER_BLOCK_PAIR: usize = 8;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -152,10 +163,10 @@ pub struct Meets {
     none: Set<Box<[u32]>>,
 }
 
-/// Bits of a node number in a slot of [`Bools::unique`] (every node number is below
-/// `MAX_NODES`); the hash bits above them tell most other nodes apart without reading them.
-const NODE_BITS: u32 = MAX_NODES.trailing_zeros();
-const _: () = assert!(MAX_NODES.is_power_of_two() && NODE_BITS < 32);
+/// Bits of a node number in a slot of [`Bools::unique`] (supports up to 64M nodes for
+/// [`structure_sized`]); the 6 hash bits above them tell most other nodes apart without reading them.
+const NODE_BITS: u32 = 26;
+const _: () = assert!(MAX_NODES.is_power_of_two() && MAX_NODES <= (1 << NODE_BITS) && NODE_BITS < 32);
 /// Slots in a fresh `unique` table; it doubles when more than half full.
 const UNIQUE_MIN: usize = 1 << 8;
 
@@ -205,6 +216,7 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            limit: MAX_NODES,
         }
     }
 
@@ -225,6 +237,7 @@ impl Bools {
     /// the root (here, it is the other way round).
     fn reversed(&self) -> Self {
         let mut b = Bools::new();
+        b.limit = self.limit;
         b.atoms = self.atoms.iter().rev().copied().collect();
         b.born = self.born.iter().rev().copied().collect();
         b.ids = b.atoms.iter().enumerate().map(|(v, &a)| (a, v as u32)).collect();
@@ -242,6 +255,7 @@ impl Bools {
             born: self.born.clone(),
             ids: self.ids.clone(),
             overflow: self.overflow,
+            limit: self.limit,
         }
     }
 
@@ -324,7 +338,7 @@ impl Bools {
             }
             at = (at + 1) & mask;
         }
-        if self.nodes.len() >= MAX_NODES {
+        if self.nodes.len() >= self.limit {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
             return Bool::FALSE;
@@ -617,6 +631,93 @@ impl Bools {
         }
         b
     }
+
+    fn node_count(&self, root: Bool) -> usize {
+        if root == Bool::FALSE || root == Bool::TRUE {
+            return 0;
+        }
+        let mut seen: HashSet<Bool> = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if cur == Bool::FALSE || cur == Bool::TRUE || !seen.insert(cur) {
+                continue;
+            }
+            let (v, lo, hi) = self.nodes[cur.0 as usize];
+            if v != TERMINAL {
+                stack.push(lo);
+                stack.push(hi);
+            }
+        }
+        seen.len()
+    }
+
+    /// Sound Coudert-Madre generalized cofactor (`restrict`): returns a BDD `r`
+    /// with `support(r) ⊆ support(f)` and `and(r, c) == and(f, c)` (so `r == f`
+    /// on every lane where `c` holds), strictly non-increasing in node count.
+    /// Never introduces any variable from `c` and never exhausts `MAX_NODES`.
+    fn bdd_restrict(&mut self, f: Bool, c: Bool) -> Bool {
+        let f = self.given(f, c);
+        if f == Bool::FALSE
+            || f == Bool::TRUE
+            || c == Bool::TRUE
+            || c == Bool::FALSE
+            || self.overflow
+            || self.nodes.len() + 4096 >= MAX_NODES
+        {
+            return f;
+        }
+        fn go(
+            b: &mut Bools,
+            f: Bool,
+            c: Bool,
+            memo: &mut Map<(Bool, Bool), Bool>,
+            budget: &mut usize,
+        ) -> Bool {
+            if f == Bool::FALSE
+                || f == Bool::TRUE
+                || c == Bool::TRUE
+                || c == Bool::FALSE
+                || b.overflow
+                || b.nodes.len() + 1024 >= MAX_NODES
+                || *budget == 0
+            {
+                return f;
+            }
+            if let Some(&r) = memo.get(&(f, c)) {
+                return r;
+            }
+            *budget -= 1;
+            let (vf, f0, f1) = b.nodes[f.0 as usize];
+            let (vc, c0, c1) = b.nodes[c.0 as usize];
+            let r = if vc < vf {
+                // Project `vc` out of `c` so `support(r) ⊆ support(f)` strictly holds.
+                let c_proj = b.or(c0, c1);
+                go(b, f, c_proj, memo, budget)
+            } else if vf < vc {
+                let lo = go(b, f0, c, memo, budget);
+                let hi = go(b, f1, c, memo, budget);
+                b.mk(vf, lo, hi)
+            } else if c0 == Bool::FALSE {
+                go(b, f1, c1, memo, budget)
+            } else if c1 == Bool::FALSE {
+                go(b, f0, c0, memo, budget)
+            } else {
+                let lo = go(b, f0, c0, memo, budget);
+                let hi = go(b, f1, c1, memo, budget);
+                b.mk(vf, lo, hi)
+            };
+            memo.insert((f, c), r);
+            r
+        }
+        let mut memo: Map<(Bool, Bool), Bool> = Map::default();
+        let mut budget = 8192usize;
+        let res = go(self, f, c, &mut memo, &mut budget);
+        if self.overflow || self.node_count(res) >= self.node_count(f) {
+            f
+        } else {
+            res
+        }
+    }
 }
 
 /// The lane booleans of a [`Bools`] in the opposite variable order, the latest atom at
@@ -740,6 +841,17 @@ pub struct Structured {
     /// in EXEC at the branch: after the region a wave the console took past it would have
     /// lanes it does not have on the console.
     pub leaks: HashSet<usize>,
+    /// Codegen-only cofactor-simplified guards (`bdd_restrict(e, reach)`): identical to
+    /// `guards` on every lane satisfying `reach[b]`, kept separate from semantic `guards`
+    /// so downstream analyses (`alike`, `covers`, `threading`, `own_bits`, etc.) see the
+    /// exact untouched `b.given` BDDs.
+    pub emit_guards: Vec<Vec<Option<Bool>>>,
+    /// Codegen-only cofactor-simplified branch conditions for non-wide branches (`when`
+    /// simplified modulo `reach[b]`), kept separate from semantic `exits`.
+    pub emit_exits: Vec<Option<Bool>>,
+    /// Per `(block, inst)` codegen-only simplified condition for `v_cndmask_b32` restricted
+    /// by the exact EXEC/reach mask under which the instruction writes its VGPR.
+    pub cndmask_conds: HashMap<(usize, usize), Bool>,
 }
 
 impl Structured {
@@ -798,8 +910,25 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    structure_in(program, wide, MAX_NODES)
+}
+
+/// [`structure`] with a table of conditions sized from the program rather than the fixed
+/// [`MAX_NODES`]: [`NODES_PER_BLOCK_PAIR`] for each pair of its blocks, at least that. For
+/// the ray-query sites' checks (`emit::sites`), which follow lane conditions through the
+/// whole of a program that holds many walks; the translation's own structurisation keeps the
+/// fixed table, so what it makes does not change.
+pub(crate) fn structure_sized(program: &Program) -> Result<Structured, ShaderError> {
+    let n = program.blocks.len();
+    let max_cap = 1usize << NODE_BITS;
+    let nodes = MAX_NODES.max(n.saturating_mul(n).saturating_mul(NODES_PER_BLOCK_PAIR)).min(max_cap);
+    structure_in(program, &HashSet::new(), nodes)
+}
+
+fn structure_in(program: &Program, wide: &HashSet<usize>, nodes: usize) -> Result<Structured, ShaderError> {
     let _zone = larp_tracy::zone!("shader: structurise");
     let mut l = Lanes::new(program)?;
+    l.b.limit = nodes;
     l.wide = wide.clone();
     for &b in wide {
         if let Some(slot) = l.wide_bits.get_mut(b) {
@@ -1157,7 +1286,7 @@ impl<'a> Lanes<'a> {
         let blocks = &self.p.blocks;
         let b = &mut self.b;
         let mut gcache: Map<(Bool, Bool), Option<Bool>> = Map::default();
-        let guards = blocks
+        let guards: Vec<Vec<Option<Bool>>> = blocks
             .iter()
             .enumerate()
             .map(|(n, block)| {
@@ -1183,7 +1312,7 @@ impl<'a> Lanes<'a> {
             })
             .collect();
         let mut when_cache: Map<(Bool, Bool), Bool> = Map::default();
-        let exits = blocks
+        let exits: Vec<LaneExit> = blocks
             .iter()
             .enumerate()
             .map(|(n, block)| match block.exit {
@@ -1300,6 +1429,71 @@ impl<'a> Lanes<'a> {
         if !sites.is_empty() && self.b.overflow {
             return Err(TOO_LARGE);
         }
+        // Codegen-only generalized cofactoring (`bdd_restrict`) kept strictly separate from
+        // semantic `guards`/`exits` so all downstream analyses (`alike`, `covers`, `threading`,
+        // `wave_wide`, `own_bits`, `made`, `sites/plan`, `resource`) stay bit-exact.
+        let mut emit_guards: Vec<Vec<Option<Bool>>> = guards.clone();
+        let mut emit_exits: Vec<Option<Bool>> = vec![None; blocks.len()];
+        let mut cndmask_conds: HashMap<(usize, usize), Bool> = HashMap::new();
+        if sites.is_empty() {
+            let mut eg_cache: Map<(Bool, Bool), Bool> = Map::default();
+            for (n, block) in blocks.iter().enumerate() {
+                let cn = cond[n];
+                for (i, g) in emit_guards[n].iter_mut().enumerate() {
+                    if let Some(orig) = *g
+                        && let Some(e) = execs[n][i]
+                    {
+                        let sim = *eg_cache
+                            .entry((e, cn))
+                            .or_insert_with(|| self.b.bdd_restrict(e, cn));
+                        if sim != orig {
+                            *g = Some(sim);
+                        }
+                    }
+                }
+                if let Exit::Branch { .. } = block.exit
+                    && !self.wide.contains(&n)
+                {
+                    let w = self.when[n].unwrap_or(Bool::FALSE);
+                    let sim = *eg_cache
+                        .entry((w, cn))
+                        .or_insert_with(|| self.b.bdd_restrict(w, cn));
+                    if let LaneExit::Branch { when, .. } = exits[n]
+                        && sim != when
+                    {
+                        emit_exits[n] = Some(sim);
+                    }
+                }
+            }
+            let mut cm_cache: Map<(Bool, Bool), Bool> = Map::default();
+            let low_masks: Map<Value, Bool> =
+                self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect();
+            for (n, block) in blocks.iter().enumerate() {
+                let cn = cond[n];
+                for (i, inst) in block.insts.iter().enumerate() {
+                    if inst.name() != "v_cndmask_b32" {
+                        continue;
+                    }
+                    let Fields::Valu(v) = &inst.fields else { continue };
+                    let Some(&Operand::Scalar { code, .. }) = v.src.get(2) else { continue };
+                    if code == NULL {
+                        continue;
+                    }
+                    let Some(val) = inst.read(Reg::S(code)) else { continue };
+                    let Some(&m) = low_masks.get(&val) else { continue };
+                    let known = match execs[n][i] {
+                        Some(e) => self.b.and(cn, e),
+                        None => cn,
+                    };
+                    let sim = *cm_cache
+                        .entry((m, known))
+                        .or_insert_with(|| self.b.bdd_restrict(m, known));
+                    if sim != m {
+                        cndmask_conds.insert((n, i), sim);
+                    }
+                }
+            }
+        }
         Ok(Structured {
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self
@@ -1322,6 +1516,9 @@ impl<'a> Lanes<'a> {
             left,
             revived,
             leaks,
+            emit_guards,
+            emit_exits,
+            cndmask_conds,
             bools: self.b,
             exits,
             guards,
@@ -1460,6 +1657,33 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
+        // Two mask phis at the same loop header whose forward edges carry identical masks and
+        // whose every back edge comes from the same `*_wrexec` instruction (writing the same
+        // value to both `dst` and `EXEC`, e.g. `s_andn2_wrexec_b64 s[8:9], s[8:9], exec`) are
+        // bit-identical on every iteration by induction; share the existing `Atom::Phi` so
+        // downstream waterfall proofs see `s[8:9] == EXEC` under WaveWide as well.
+        let born = self.index[block];
+        let existing = (0..self.phi_joins.len()).find_map(|idx| {
+            let pj = &self.phi_joins[idx];
+            if pj.block != block || pj.args.len() != args.len() {
+                return None;
+            }
+            let prev_id = pj.id;
+            let prev_derived = pj.derived;
+            let prev_args = pj.args.clone();
+            let same = args.iter().zip(&prev_args).enumerate().all(|(n, (&a, &b))| {
+                let (q, _) = self.incoming[block][n];
+                if self.index[q] < self.index[block] {
+                    self.mask(a).0 == self.mask(b).0
+                } else {
+                    self.same_wrexec_def(a, b)
+                }
+            });
+            same.then_some((prev_id, prev_derived))
+        });
+        if let Some((prev_id, prev_derived)) = existing {
+            return Some((self.b.atom(Atom::Phi(prev_id), born), derived || prev_derived));
+        }
         if self.phi_join_ids.insert(id) {
             self.phi_joins.push(PhiJoin {
                 block,
@@ -1468,8 +1692,41 @@ impl<'a> Lanes<'a> {
                 args,
             });
         }
-        let born = self.index[block];
         Some((self.b.atom(Atom::Phi(id), born), derived))
+    }
+
+    /// Whether two mask keys `a` and `b` are guaranteed bit-identical on a back edge:
+    /// either the exact same SSA pair, or the `dst` and `EXEC` outputs of the same
+    /// `s_*_wrexec_b{32,64}` instruction (which writes the identical result to both).
+    fn same_wrexec_def(&self, a: Key, b: Key) -> bool {
+        if a == b {
+            return true;
+        }
+        let (Some(&da0), Some(&da1), Some(&db0), Some(&db1)) = (
+            self.defs.get(&a.0),
+            self.defs.get(&a.1),
+            self.defs.get(&b.0),
+            self.defs.get(&b.1),
+        ) else {
+            return false;
+        };
+        if da0 != da1 || db0 != db1 || da0 != db0 {
+            return false;
+        }
+        let inst = &self.p.blocks[da0.0].insts[da0.1];
+        let Fields::Sop { dst, .. } = &inst.fields else {
+            return false;
+        };
+        let suffix = if self.p.wave64 { "_wrexec_b64" } else { "_wrexec_b32" };
+        if !inst.name().starts_with("s_") || !inst.name().ends_with(suffix) {
+            return false;
+        }
+        let dst_key = match dst {
+            Some(Operand::Scalar { code, .. }) => self.key(|r| inst.write(r), *code),
+            _ => None,
+        };
+        let exec_key = self.key(|r| inst.write(r), EXEC);
+        matches!((dst_key, exec_key), (Some(dk), Some(ek)) if (a == dk && b == ek) || (a == ek && b == dk))
     }
 
     fn operand(&mut self, inst: &Inst, op: &Operand) -> Option<(Bool, bool)> {
@@ -2081,5 +2338,73 @@ mod tests {
         let (x, y) = (Bool(n - 1), Bool(n - 2));
         assert_eq!(b.xor(x, y), c.xor(x, y));
         assert_eq!(b.nodes, c.nodes);
+    }
+
+    #[test]
+    fn bdd_restrict_is_sound_subset_of_support_and_shrinks() {
+        let mut b = Bools::new();
+        let a = b.atom(Atom::Lane(Value(1)), 0);
+        let c = b.atom(Atom::Lane(Value(2)), 1);
+        let d = b.atom(Atom::Lane(Value(3)), 2);
+        let extra = b.atom(Atom::Lane(Value(4)), 3);
+        let ac = b.and(a, c);
+        let na = b.not(a);
+        let nad = b.and(na, d);
+        let known = b.or(ac, nad);
+        let f = b.and(ac, extra);
+        let r = b.bdd_restrict(f, known);
+        assert_eq!(b.and(r, known), b.and(f, known));
+        let sup_f: HashSet<_> = b.support(f).into_iter().collect();
+        for atom in b.support(r) {
+            assert!(sup_f.contains(&atom), "bdd_restrict introduced foreign atom {atom:?}");
+        }
+        assert!(b.node_count(r) < b.node_count(f));
+    }
+
+    /// Under `structure_wide`, a waterfall loop (`s_mov_b64 s[8:9], exec; loop { v_cmpx_eq_u32;
+    /// s_andn2_wrexec_b64 s[8:9], s[8:9], exec; s_cbranch_execnz }`) entered with a non-trivial
+    /// EXEC must recognize `Phi(s[8:9]) == Phi(EXEC)` by induction so `resource::track` can
+    /// prove and collapse the waterfall.
+    #[test]
+    fn wrexec_mirror_phi_shares_atom_under_wave_wide() {
+        // Minimal Wave64 RDNA2 program:
+        //   0x00: v_cmpx_eq_u32 0, v0                  (sets EXEC = lane_cond)
+        //   0x04: s_cbranch_execz +4                   (wide skip -> 0x18 s_endpgm)
+        //   0x08: s_mov_b64 s[8:9], exec               (s[8:9] mirrors EXEC)
+        //   0x0c: v_cmpx_eq_u32 0, v1                  (loop header: select matching lanes)
+        //   0x10: s_andn2_wrexec_b64 s[8:9], s[8:9], exec
+        //   0x14: s_cbranch_execnz -3                  (back-edge -> 0x0c)
+        //   0x18: s_endpgm
+        let code: [u32; 7] = [
+            0x7da4_0080, // v_cmpx_eq_u32 0, v0
+            0xbf88_0004, // s_cbranch_execz +4
+            0xbe88_047e, // s_mov_b64 s[8:9], exec
+            0x7da4_0280, // v_cmpx_eq_u32 0, v1
+            0xbe88_3a08, // s_andn2_wrexec_b64 s[8:9], s[8:9] (SOP1 op 0x3a)
+            0xbf89_fffd, // s_cbranch_execnz -3
+            0xbf81_0000, // s_endpgm
+        ];
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let prog = crate::ir::build(&bytes, true, 2).expect("valid RDNA2 test program");
+        assert!(
+            prog.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_andn2_wrexec_b64"),
+            "decoded program must contain s_andn2_wrexec_b64"
+        );
+        // Mark block 0 (`s_cbranch_execz`) as WaveWide so loop-entry EXEC is non-trivial.
+        let wide: HashSet<usize> = HashSet::from([0]);
+        let st = structure_wide(&prog, &wide).expect("structure_wide succeeds");
+        let loop_b = prog
+            .blocks
+            .iter()
+            .enumerate()
+            .position(|(idx, b)| matches!(b.exit, Exit::Branch { taken, .. } if taken == idx))
+            .expect("single-block waterfall loop");
+        let s8 = prog.blocks[loop_b].phis.iter().find(|p| p.reg == Reg::S(8)).expect("s8 phi").value;
+        let s9 = prog.blocks[loop_b].phis.iter().find(|p| p.reg == Reg::S(9)).expect("s9 phi").value;
+        let ex0 = prog.blocks[loop_b].phis.iter().find(|p| p.reg == Reg::S(EXEC)).expect("exec lo phi").value;
+        let ex1 = prog.blocks[loop_b].phis.iter().find(|p| p.reg == Reg::S(EXEC + 1)).expect("exec hi phi").value;
+        let m_s89 = st.mask_bits(s8, Some(s9)).expect("s[8:9] mask tracked");
+        let m_exec = st.mask_bits(ex0, Some(ex1)).expect("exec mask tracked");
+        assert_eq!(m_s89, m_exec, "s[8:9] mirror phi must share Atom::Phi with EXEC under WaveWide");
     }
 }

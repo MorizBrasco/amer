@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Host pipelines for title pipelines (decision 0007, step 3): the
 //! title's graphics state with the translated shaders, under a root
 //! signature of our own that the translated shaders' bindings define
@@ -7,7 +10,8 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock, Weak};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -46,25 +50,33 @@ unsafe impl Send for GraphicsState {}
 // SAFETY: as above.
 unsafe impl Sync for GraphicsState {}
 
+fn default_rt_blend() -> D3D12_RENDER_TARGET_BLEND_DESC {
+    D3D12_RENDER_TARGET_BLEND_DESC {
+        SrcBlend: D3D12_BLEND_ONE,
+        DestBlend: D3D12_BLEND_ZERO,
+        BlendOp: D3D12_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D12_BLEND_ONE,
+        DestBlendAlpha: D3D12_BLEND_ZERO,
+        BlendOpAlpha: D3D12_BLEND_OP_ADD,
+        LogicOp: D3D12_LOGIC_OP_NOOP,
+        RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        ..Default::default()
+    }
+}
+
+fn default_stencil_op() -> D3D12_DEPTH_STENCILOP_DESC {
+    D3D12_DEPTH_STENCILOP_DESC {
+        StencilFailOp: D3D12_STENCIL_OP_KEEP,
+        StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+        StencilPassOp: D3D12_STENCIL_OP_KEEP,
+        StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
-        let target = D3D12_RENDER_TARGET_BLEND_DESC {
-            SrcBlend: D3D12_BLEND_ONE,
-            DestBlend: D3D12_BLEND_ZERO,
-            BlendOp: D3D12_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D12_BLEND_ONE,
-            DestBlendAlpha: D3D12_BLEND_ZERO,
-            BlendOpAlpha: D3D12_BLEND_OP_ADD,
-            LogicOp: D3D12_LOGIC_OP_NOOP,
-            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
-            ..Default::default()
-        };
-        let keep = D3D12_DEPTH_STENCILOP_DESC {
-            StencilFailOp: D3D12_STENCIL_OP_KEEP,
-            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
-            StencilPassOp: D3D12_STENCIL_OP_KEEP,
-            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
-        };
+        let target = default_rt_blend();
+        let keep = default_stencil_op();
         GraphicsState {
             blend: D3D12_BLEND_DESC {
                 RenderTarget: [target; 8],
@@ -130,35 +142,26 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
     )
 }
 
-/// The title's blend state as the host takes it: blending off on integer
-/// render targets. The console ignores blending there, and titles leave it
-/// on (the world sets it on an `R8_UINT` target), but D3D12 does not allow
-/// it: vkd3d-proton refuses such a pipeline with `E_INVALIDARG` ("using
-/// integer format is not supported"), and its draws are lost. With one
-/// description for every target, each target gets its own copy so the
-/// others keep theirs.
-fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
-    let count = (targets.NumRenderTargets as usize).min(8);
-    let per_target = blend.IndependentBlendEnable.as_bool();
-    let blends = |i: usize| {
-        blend.RenderTarget[if per_target { i } else { 0 }]
-            .BlendEnable
-            .as_bool()
-    };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
-        return *blend;
+/// Canonicalizes one active render target blend description: disables blending
+/// on integer targets (matching D3D12's requirement), normalizes disabled blend
+/// and logic-op fields to D3D12 defaults, and always preserves
+/// `RenderTargetWriteMask` (evaluated by D3D12 even when `BlendEnable` is false).
+fn canonical_rt_blend(rt: D3D12_RENDER_TARGET_BLEND_DESC, is_integer: bool) -> D3D12_RENDER_TARGET_BLEND_DESC {
+    let def = default_rt_blend();
+    let blend_enable = rt.BlendEnable.as_bool() && !is_integer;
+    let logic_op_enable = rt.LogicOpEnable.as_bool();
+    D3D12_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: blend_enable.into(),
+        LogicOpEnable: logic_op_enable.into(),
+        SrcBlend: if blend_enable { rt.SrcBlend } else { def.SrcBlend },
+        DestBlend: if blend_enable { rt.DestBlend } else { def.DestBlend },
+        BlendOp: if blend_enable { rt.BlendOp } else { def.BlendOp },
+        SrcBlendAlpha: if blend_enable { rt.SrcBlendAlpha } else { def.SrcBlendAlpha },
+        DestBlendAlpha: if blend_enable { rt.DestBlendAlpha } else { def.DestBlendAlpha },
+        BlendOpAlpha: if blend_enable { rt.BlendOpAlpha } else { def.BlendOpAlpha },
+        LogicOp: if logic_op_enable { rt.LogicOp } else { def.LogicOp },
+        RenderTargetWriteMask: rt.RenderTargetWriteMask,
     }
-    let mut host = *blend;
-    if !per_target {
-        host.IndependentBlendEnable = true.into();
-        host.RenderTarget = [blend.RenderTarget[0]; 8];
-    }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
-        }
-    }
-    host
 }
 
 impl GraphicsState {
@@ -279,8 +282,128 @@ impl GraphicsState {
             .collect();
     }
 
-    /// Everything the state holds, as text: part of a pipeline's name in
-    /// its blob on disk and of the key a title pipeline has across runs.
+    /// Canonical D3D12 blend state: normalizes provably don't-care slots
+    /// (`>= NumRenderTargets`, disabled blend/logic-op fields, redundant
+    /// `IndependentBlendEnable`, and blending on integer render targets) while
+    /// strictly preserving `AlphaToCoverageEnable` and active
+    /// `RenderTargetWriteMask`.
+    fn canonical_blend(&self) -> D3D12_BLEND_DESC {
+        let count = (self.targets.NumRenderTargets as usize).min(8);
+        let mut out = D3D12_BLEND_DESC {
+            AlphaToCoverageEnable: self.blend.AlphaToCoverageEnable.as_bool().into(),
+            IndependentBlendEnable: false.into(),
+            RenderTarget: [default_rt_blend(); 8],
+        };
+        if count == 0 {
+            return out;
+        }
+        let per_target = self.blend.IndependentBlendEnable.as_bool();
+        let mut active = [default_rt_blend(); 8];
+        for (i, slot) in active.iter_mut().enumerate().take(count) {
+            let src = self.blend.RenderTarget[if per_target { i } else { 0 }];
+            *slot = canonical_rt_blend(src, integer_format(self.targets.RTFormats[i]));
+        }
+        if active[1..count].iter().all(|rt| *rt == active[0]) {
+            out.RenderTarget[0] = active[0];
+        } else {
+            out.IndependentBlendEnable = true.into();
+            out.RenderTarget[..count].copy_from_slice(&active[..count]);
+        }
+        out
+    }
+
+    /// Canonical D3D12 rasterizer state: normalizes `BOOL` values to `0`/`1`,
+    /// `-0.0` bias floats to `+0.0`, `DepthBiasClamp` when both depth biases
+    /// are zero, and `AntialiasedLineEnable` when `MultisampleEnable` is true.
+    fn canonical_rasterizer(&self) -> D3D12_RASTERIZER_DESC {
+        let r = self.rasterizer;
+        let slope = if r.SlopeScaledDepthBias == 0.0 {
+            0.0
+        } else {
+            r.SlopeScaledDepthBias
+        };
+        let clamp = if r.DepthBias == 0 && slope == 0.0 {
+            0.0
+        } else if r.DepthBiasClamp == 0.0 {
+            0.0
+        } else {
+            r.DepthBiasClamp
+        };
+        let multisample = r.MultisampleEnable.as_bool();
+        D3D12_RASTERIZER_DESC {
+            FillMode: r.FillMode,
+            CullMode: r.CullMode,
+            FrontCounterClockwise: r.FrontCounterClockwise.as_bool().into(),
+            DepthBias: r.DepthBias,
+            DepthBiasClamp: clamp,
+            SlopeScaledDepthBias: slope,
+            DepthClipEnable: r.DepthClipEnable.as_bool().into(),
+            MultisampleEnable: multisample.into(),
+            AntialiasedLineEnable: if multisample {
+                false.into()
+            } else {
+                r.AntialiasedLineEnable.as_bool().into()
+            },
+            ForcedSampleCount: r.ForcedSampleCount,
+            ConservativeRaster: r.ConservativeRaster,
+        }
+    }
+
+    /// Canonical D3D12 depth/stencil state: normalizes disabled depth fields
+    /// (`DepthWriteMask`, `DepthFunc`) and disabled stencil fields
+    /// (`StencilReadMask`, `StencilWriteMask`, `FrontFace`, `BackFace`) to
+    /// D3D12 defaults. Never alters `depth_bounds` (evaluated independently).
+    fn canonical_depth(&self) -> D3D12_DEPTH_STENCIL_DESC {
+        let d = &self.depth;
+        let depth_enable = d.DepthEnable.as_bool();
+        let stencil_enable = d.StencilEnable.as_bool();
+        let keep = default_stencil_op();
+        D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: depth_enable.into(),
+            DepthWriteMask: if depth_enable {
+                d.DepthWriteMask
+            } else {
+                D3D12_DEPTH_WRITE_MASK_ALL
+            },
+            DepthFunc: if depth_enable {
+                d.DepthFunc
+            } else {
+                D3D12_COMPARISON_FUNC_LESS
+            },
+            StencilEnable: stencil_enable.into(),
+            StencilReadMask: if stencil_enable { d.StencilReadMask } else { 0xff },
+            StencilWriteMask: if stencil_enable { d.StencilWriteMask } else { 0xff },
+            FrontFace: if stencil_enable { d.FrontFace } else { keep },
+            BackFace: if stencil_enable { d.BackFace } else { keep },
+        }
+    }
+
+    /// Canonical render-target format array: zeroes unused format slots
+    /// `>= NumRenderTargets` to `DXGI_FORMAT_UNKNOWN`.
+    fn canonical_targets(&self) -> D3D12_RT_FORMAT_ARRAY {
+        let count = (self.targets.NumRenderTargets as usize).min(8);
+        let mut out = D3D12_RT_FORMAT_ARRAY {
+            RTFormats: [DXGI_FORMAT_UNKNOWN; 8],
+            NumRenderTargets: self.targets.NumRenderTargets,
+        };
+        out.RTFormats[..count].copy_from_slice(&self.targets.RTFormats[..count]);
+        out
+    }
+
+    /// Canonical index-buffer strip cut value: D3D12 ignores strip cuts on
+    /// point and patch topologies (`LINE` and `TRIANGLE` may still draw strips).
+    fn canonical_strip_cut(&self) -> D3D12_INDEX_BUFFER_STRIP_CUT_VALUE {
+        match self.topology {
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT | D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH => {
+                D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED
+            }
+            _ => self.strip_cut,
+        }
+    }
+
+    /// Everything the state holds, canonicalized on provably don't-care D3D12
+    /// fields, as text: part of a pipeline's name in its blob on disk and of
+    /// the key a title pipeline has across runs.
     pub(crate) fn describe(&self) -> String {
         let inputs: Vec<String> = self
             .inputs
@@ -300,13 +423,13 @@ impl GraphicsState {
         };
         format!(
             "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
-            self.blend,
+            self.canonical_blend(),
             self.sample_mask,
-            self.rasterizer,
-            self.depth,
-            self.strip_cut.0,
+            self.canonical_rasterizer(),
+            self.canonical_depth(),
+            self.canonical_strip_cut().0,
             self.topology.0,
-            self.targets,
+            self.canonical_targets(),
             self.depth_format.0,
             self.samples
         )
@@ -518,6 +641,8 @@ pub(crate) struct Stage {
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Root parameter of the NVAPI extension UAV table (`u127 space99`) when the stage uses op98.
+    pub(crate) nvapi_extn_param: Option<u32>,
     /// The program walks structures by the sites table
     /// (`larp_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
@@ -776,7 +901,7 @@ fn format_channel_mask(f: DXGI_FORMAT) -> u8 {
 /// actually observable by the PSO's RTVs, write masks, blend factors, and
 /// alpha-to-coverage. Returns `None` if `LogicOpEnable` is active.
 fn live_rt_mask(g: &GraphicsState) -> Option<u32> {
-    let blend = host_blend(&g.blend, &g.targets);
+    let blend = g.canonical_blend();
     let count = (g.targets.NumRenderTargets as usize).min(8);
     let independent = blend.IndependentBlendEnable.as_bool();
     let mut live = 0u32;
@@ -922,12 +1047,90 @@ fn geo_prune_key(
     }
 }
 
+/// Weak-referenced in-process PSO deduplication table keyed by
+/// `(device_raw, canonical_blob_name)`.
+///
+/// Holds only [`Weak`] pointers so it never extends a PSO's lifetime or leaks
+/// GPU/host memory; dead entries are swept periodically on insert.
+struct PsoDedupTable<T> {
+    entries: RwLock<HashMap<(usize, String), Weak<T>>>,
+    inserts_since_prune: AtomicUsize,
+    hits: AtomicU64,
+}
+
+impl<T> PsoDedupTable<T> {
+    const PRUNE_STRIDE: usize = 256;
+
+    fn new() -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+            inserts_since_prune: AtomicUsize::new(0),
+            hits: AtomicU64::new(0),
+        }
+    }
+
+    fn get(&self, device_raw: usize, name: &str) -> Option<Arc<T>> {
+        let map = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        let upgraded = map.get(&(device_raw, name.to_owned())).and_then(Weak::upgrade);
+        if upgraded.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        upgraded
+    }
+
+    fn insert_or_get(&self, device_raw: usize, name: String, value: Arc<T>) -> Arc<T> {
+        let mut map = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        let key = (device_raw, name);
+        if let Some(live) = map.get(&key).and_then(Weak::upgrade) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return live;
+        }
+        map.insert(key, Arc::downgrade(&value));
+        if self.inserts_since_prune.fetch_add(1, Ordering::Relaxed) + 1 >= Self::PRUNE_STRIDE {
+            self.inserts_since_prune.store(0, Ordering::Relaxed);
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        value
+    }
+
+    #[cfg(test)]
+    fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+static LIVE_PSOS: LazyLock<PsoDedupTable<ID3D12PipelineState>> = LazyLock::new(PsoDedupTable::new);
+
+/// Reuses a live [`ID3D12PipelineState`] with the same canonical `(device, name)`
+/// if one is already resident in memory; otherwise creates it without holding
+/// the table lock and registers a [`Weak`] reference for future deduplication.
+fn dedup_or_create(
+    device: &ID3D12Device,
+    name: &str,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<Arc<ID3D12PipelineState>> {
+    let device_raw = device.as_raw() as usize;
+    if let Some(live) = LIVE_PSOS.get(device_raw, name) {
+        super::blobs::note_last_name(name);
+        return Ok(live);
+    }
+    let pso = create()?;
+    Ok(LIVE_PSOS.insert_or_get(device_raw, name.to_owned(), Arc::new(pso)))
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
+    /// Shared ownership backing the [`LIVE_PSOS`] `Weak` deduplication entry.
+    _pso_shared: Arc<ID3D12PipelineState>,
     pub(crate) root: ID3D12RootSignature,
     /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch (`larpcity/larp#4234`).
     pub(crate) pso_unk: Option<windows::core::IUnknown>,
@@ -959,6 +1162,12 @@ pub(crate) struct HostPipeline {
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
 }
+
+// SAFETY: D3D12 pipeline state and root signature COM objects are free-threaded;
+// all other fields are immutable after creation or internally synchronized.
+unsafe impl Send for HostPipeline {}
+// SAFETY: as above.
+unsafe impl Sync for HostPipeline {}
 
 /// How [`with_rect_fallback`] ended.
 #[derive(Debug)]
@@ -1203,6 +1412,7 @@ impl HostPipeline {
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
         let dxil = |i: usize| code_slice(stage_dxil.get(i));
+        let native_nvapi = bound.iter().any(|s| s.nvapi_extn_param.is_some());
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1214,16 +1424,28 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let made = super::blobs::pipeline(
-                &name,
-                "compute",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
-                },
-            );
-            let pso = match made {
+            let made = dedup_or_create(&host.device, &name, || {
+                super::blobs::pipeline(
+                    &name,
+                    "compute",
+                    // SAFETY: the description points at live data; the cached
+                    // blob outlives the call.
+                    |cached| unsafe {
+                        let _slot = native_nvapi
+                            .then(|| {
+                                crate::nvapi::enter_extn_slot_space(
+                                    &host.device,
+                                    crate::nvapi::NVAPI_EXTN_REGISTER,
+                                    crate::nvapi::NVAPI_EXTN_SPACE,
+                                )
+                            })
+                            .transpose()?;
+                        host.device
+                            .CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    },
+                )
+            });
+            let pso_shared = match made {
                 Ok(pso) => pso,
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) if can_fallback => {
@@ -1241,6 +1463,7 @@ impl HostPipeline {
                     return None;
                 }
             };
+            let pso = (*pso_shared).clone();
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
@@ -1249,6 +1472,7 @@ impl HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
+                _pso_shared: pso_shared,
                 root,
                 pso_unk,
                 root_unk,
@@ -1292,7 +1516,18 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso_shared = match dedup_or_create(&host.device, &name, || {
+                let _slot = native_nvapi
+                    .then(|| {
+                        crate::nvapi::enter_extn_slot_space(
+                            &host.device,
+                            crate::nvapi::NVAPI_EXTN_REGISTER,
+                            crate::nvapi::NVAPI_EXTN_SPACE,
+                        )
+                    })
+                    .transpose()?;
+                mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name)
+            }) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -1311,6 +1546,7 @@ impl HostPipeline {
                     return None;
                 }
             };
+            let pso = (*pso_shared).clone();
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
@@ -1319,6 +1555,7 @@ impl HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
+                _pso_shared: pso_shared,
                 root,
                 pso_unk,
                 root_unk,
@@ -1362,7 +1599,7 @@ impl HostPipeline {
                     BytecodeLength: gs.len(),
                 }
             }),
-            BlendState: host_blend(&g.blend, &g.targets),
+            BlendState: g.canonical_blend(),
             SampleMask: sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
@@ -1396,6 +1633,15 @@ impl HostPipeline {
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
+                let _slot = native_nvapi
+                    .then(|| {
+                        crate::nvapi::enter_extn_slot_space(
+                            &host.device,
+                            crate::nvapi::NVAPI_EXTN_REGISTER,
+                            crate::nvapi::NVAPI_EXTN_SPACE,
+                        )
+                    })
+                    .transpose()?;
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
             super::blobs::pipeline(
@@ -1404,6 +1650,15 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
+                    let _slot = native_nvapi
+                        .then(|| {
+                            crate::nvapi::enter_extn_slot_space(
+                                &host.device,
+                                crate::nvapi::NVAPI_EXTN_REGISTER,
+                                crate::nvapi::NVAPI_EXTN_SPACE,
+                            )
+                        })
+                        .transpose()?;
                     host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
                 },
             )
@@ -1417,7 +1672,8 @@ impl HostPipeline {
                 if !with_gs {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
                 }
-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
+                let pso_name = name(rect_gs.as_ref().filter(|_| with_gs));
+                dedup_or_create(&host.device, &pso_name, || make(&desc, &pso_name))
             },
             super::blobs::passed_over,
             || {
@@ -1425,7 +1681,7 @@ impl HostPipeline {
                 host.log_messages();
             },
         );
-        let pso = match made {
+        let pso_shared = match made {
             Fallback::Made(pso, with_gs) => {
                 if !with_gs {
                     rect_gs = None;
@@ -1449,6 +1705,7 @@ impl HostPipeline {
                 return None;
             }
         };
+        let pso = (*pso_shared).clone();
         tracing::trace!(?shaders, "host pipeline: made");
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::trace!(
@@ -1467,6 +1724,7 @@ impl HostPipeline {
             compute: false,
             mesh: false,
             pso,
+            _pso_shared: pso_shared,
             root,
             pso_unk,
             root_unk,
@@ -1712,7 +1970,7 @@ fn mesh_pipeline(
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.canonical_blend()),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth,
@@ -1731,7 +1989,7 @@ fn mesh_pipeline(
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.canonical_blend()),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
@@ -1823,21 +2081,54 @@ fn bindings_as(
             None => translation(shader, quad, lists, stage_fallback)?,
         };
         let t = &translated.host;
+        let hash_u64 = u64::from_str_radix(&shader.hash, 16).ok();
+        let has_native_rtas = t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s));
+        let native_heap_views = hash_u64.is_some_and(larp_shader::emit::sites::heap_views);
+        let walks_listed = !has_native_rtas
+            && !native_heap_views
+            && hash_u64.is_some_and(larp_shader::emit::sites::listed);
         let mut stage = Stage {
             shader: (*shader).clone(),
             user_data: None,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
-            walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-            heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
+            nvapi_extn_param: None,
+            walks_listed,
+            heap_structures: (!stage_fallback && crate::shader_replace::heap_structures(&shader.hash))
+                || (!walks_listed && native_heap_views && larp_shader::emit::sites::host_ray_queries()),
             quad,
             lists,
             fallback: stage_fallback,
             plan: Plan::of(translated),
             specialized: None,
         };
+        let uses_nvapi = shader
+            .dxil_bytes(translated)
+            .is_some_and(|b| larp_shader::emit::uses_nvapi_op98(&b));
+        if uses_nvapi {
+            ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                NumDescriptors: 1,
+                BaseShaderRegister: crate::nvapi::NVAPI_EXTN_REGISTER,
+                RegisterSpace: crate::nvapi::NVAPI_EXTN_SPACE,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                    | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                OffsetInDescriptorsFromTableStart: 0,
+            }));
+            let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+            stage.nvapi_extn_param = Some(params.len() as u32);
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: range,
+                    },
+                },
+                ShaderVisibility: visibility,
+            });
+        }
         let dwords = t.user_data_dwords();
         if dwords > 0 {
             stage.user_data = Some((params.len() as u32, dwords));
@@ -2425,12 +2716,16 @@ mod direct_tests {
             Arc::new(Shader {
                 stage,
                 hash: stage.to_owned(),
-                container: Vec::new(),
+                full_hash: [0u8; 32],
+                container_len: 0,
+                container: std::sync::Mutex::new(None),
+                container_persisted: std::sync::atomic::AtomicBool::new(false),
                 translated: translated(host),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
                 lists: translated(lists),
                 pruned: std::sync::Mutex::new(HashMap::new()),
+                rules_digest: OnceLock::new(),
                 ambient: None,
             })
         };

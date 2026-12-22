@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
+
 //! `sources()` completeness, checked from outside the crate: `lib.rs` is
 //! itself one of the sources, and a test module in it would change the
 //! translator key of every kept translation.
@@ -29,6 +33,7 @@ fn relative(path: &Path) -> String {
 /// (`larp_shader::emit::rules_for`).
 fn exempt(relative: &str) -> bool {
     relative == "emit/sites/table.rs"
+        || relative.starts_with("emit/sites/table/")
         || (relative.starts_with("emit/by_hash/") && relative.ends_with(".rs"))
 }
 

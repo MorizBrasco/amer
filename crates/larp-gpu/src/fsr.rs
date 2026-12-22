@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! AMD FSR in place of the title's FidelityFX upscaler: the second answer
 //! of [`crate::dlss`], whose four entry points pass a context made for FSR
 //! here. The title's descriptions are FidelityFX's public API, the same
@@ -422,6 +425,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }
+        crate::barriers::flush(list);
         let host: Vec<_> = (0..7)
             .map(|i| match i {
                 OUTPUT => crate::dlss::output_resource(list, named[i]),
@@ -467,6 +471,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+        }
+        // Flush restore transitions before `dlssfg::dispatched()` reads depth/MV
+        // via CopyResource (prevents strict D3D12 resource-state mismatch on AMD).
+        if !moved.is_empty() {
+            crate::barriers::flush(list);
         }
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.

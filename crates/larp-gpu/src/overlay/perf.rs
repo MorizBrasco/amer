@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The performance panel, in a corner of the output: the title's frame rate and frame time over
 //! the last second (with the rate frame generation presents at, while it runs, in brackets after
 //! the title's) and a graph of the last frames' times, the same pair for the slowest hundredth and
@@ -446,6 +449,142 @@ mod sampler {
         }
     }
 
+    /// The card's last second, from the frame line.
+    /// Simple 3-line hardware summary shown in the right-top empty slot of F9 Medium:
+    /// Processor, GPU (VRAM), and RAM. Queried once after host init (`OnceLock`).
+    fn compact_cpu_name(raw: &str) -> String {
+        let mut s = raw.split('@').next().unwrap_or(raw).trim().to_owned();
+        for pat in [
+            "Intel(R) ",
+            "Core(TM) ",
+            "AMD ",
+            "CPU ",
+            " Processor",
+            " with Radeon Graphics",
+            " w/ Radeon Graphics",
+        ] {
+            s = s.replace(pat, "");
+        }
+        // Strip leading ordinal generation prefix like "13th Gen " or "12th Gen ".
+        let trimmed = s.trim();
+        let after_gen = trimmed
+            .find(" Gen ")
+            .filter(|&idx| idx <= 6 && trimmed[..idx].chars().next().is_some_and(|c| c.is_ascii_digit()))
+            .map_or(trimmed, |idx| trimmed[idx + 5..].trim());
+        // Strip trailing core count like "8-Core" / "12-Core" / "16-Core".
+        let mut parts: Vec<&str> = after_gen.split_whitespace().collect();
+        if parts.last().is_some_and(|w| w.ends_with("-Core") || w.eq_ignore_ascii_case("CPU")) {
+            parts.pop();
+        }
+        let joined = parts.join(" ");
+        truncate_chars(&joined, 18)
+    }
+
+    fn compact_gpu_name(raw: &str, vram_bytes: u64) -> String {
+        let mut s = raw.trim().to_owned();
+        for pat in [
+            "NVIDIA ",
+            "GeForce ",
+            "AMD ",
+            "Radeon(TM) ",
+            "Radeon ",
+            "Intel(R) ",
+            "Arc(TM) ",
+            " Laptop GPU",
+            " Graphics",
+        ] {
+            s = s.replace(pat, "");
+        }
+        let short = truncate_chars(&s.split_whitespace().collect::<Vec<_>>().join(" "), 14);
+        let vram_gb = (vram_bytes + (512 << 20)) >> 30;
+        if vram_gb > 0 {
+            format!("{short} ({vram_gb} GB)")
+        } else {
+            short
+        }
+    }
+
+    fn truncate_chars(s: &str, max_chars: usize) -> String {
+        if s.chars().count() <= max_chars {
+            s.to_owned()
+        } else {
+            s.chars().take(max_chars).collect::<String>().trim_end().to_owned()
+        }
+    }
+
+    fn query_cpu_name() -> String {
+        use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+        let subkey: Vec<u16> = "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0\0"
+            .encode_utf16()
+            .collect();
+        let value: Vec<u16> = "ProcessorNameString\0".encode_utf16().collect();
+        let mut buf = [0u16; 256];
+        let mut bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        // SAFETY: valid NUL-terminated UTF-16 strings and sized output buffer.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status == 0 && bytes >= 2 {
+            let n = (bytes as usize / 2).min(buf.len());
+            let end = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
+            let raw = String::from_utf16_lossy(&buf[..end]);
+            let clean = compact_cpu_name(&raw);
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+        "CPU".to_owned()
+    }
+
+    fn query_ram_label() -> String {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain POD struct filled by GlobalMemoryStatusEx.
+        let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: `dwLength` initialized to struct size.
+        if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
+            let gb = (mem.ullTotalPhys + (512 << 20)) >> 30;
+            return format!("{gb} GB RAM");
+        }
+        "RAM".to_owned()
+    }
+
+    fn hardware_specs() -> &'static [(String, Tone)] {
+        static SPECS: std::sync::OnceLock<Vec<(String, Tone)>> = std::sync::OnceLock::new();
+        SPECS.get_or_init(|| {
+            let cpu = query_cpu_name();
+            let gpu = crate::host::host_if_initialized()
+                .and_then(|h| h.adapter_description_and_memory())
+                .map(|(name, mem)| compact_gpu_name(&name, mem))
+                .unwrap_or_else(|| "GPU".to_owned());
+            let ram = query_ram_label();
+            vec![
+                (cpu, Tone::Text),
+                (gpu, Tone::Value),
+                (ram, Tone::Dim),
+            ]
+        })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn compact_hardware_names_format_cleanly_for_all_vendors() {
+        assert_eq!(compact_cpu_name("13th Gen Intel(R) Core(TM) i7-13620H"), "i7-13620H");
+        assert_eq!(compact_cpu_name("AMD Ryzen 7 7800X3D 8-Core Processor"), "Ryzen 7 7800X3D");
+        assert_eq!(compact_cpu_name("Intel(R) Core(TM) i5-12400F @ 2.50GHz"), "i5-12400F");
+        assert_eq!(compact_gpu_name("NVIDIA GeForce RTX 4050 Laptop GPU", 5920 << 20), "RTX 4050 (6 GB)");
+        assert_eq!(compact_gpu_name("AMD Radeon RX 7800 XT", 16300 << 20), "RX 7800 XT (16 GB)");
+        assert_eq!(compact_gpu_name("NVIDIA GeForce RTX 4090", 24564 << 20), "RTX 4090 (24 GB)");
+    }
+
     impl Sampler {
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
@@ -458,7 +597,7 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let (each, _, _, streamline) = super::generation();
+            let (each, fg_name, _, streamline) = super::generation();
             let shown = if streamline {
                 // (Streamline presents the generated frames itself: the title's rate times them.)
                 (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
@@ -472,8 +611,7 @@ mod sampler {
             };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
-            let mut header_ms = String::new();
-            if n > 0 {
+            let header_ms = if n > 0 {
                 let native = n as f32 * 1000.0 / sum;
                 if let Some(shown) = shown {
                     let fg_str = format!("{shown:.0}");
@@ -485,19 +623,19 @@ mod sampler {
                     after += width + 1;
                     head.push(span(after, "fps", Tone::Dim));
                     let shown_ms = if shown > 0.0 { 1000.0 / shown } else { f64::from(sum / n as f32) };
-                    header_ms = format!("{shown_ms:.1} ms");
+                    format!("{shown_ms:.1} ms")
                 } else {
                     let rate = format!("{native:.0}");
                     let after = rate.chars().count() as u16 * 2 + 1;
                     head.push(span(0, rate, Tone::Rgb(NATIVE_FPS)));
                     head.push(span(after, "fps", Tone::Dim));
-                    header_ms = format!("{:.1} ms", sum / n as f32);
+                    format!("{:.1} ms", sum / n as f32)
                 }
             } else {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
-                header_ms = "- ms".to_owned();
-            }
+                "- ms".to_owned()
+            };
             let amer_header = Row {
                 band: Band::Plain,
                 spans: vec![
@@ -505,7 +643,8 @@ mod sampler {
                     right(header_ms, Tone::Value),
                 ],
             };
-            let mut rows = vec![amer_header, Row { band: Band::Head, spans: head }];
+            let specs = hardware_specs().to_vec();
+            let mut rows = vec![amer_header, Row { band: Band::HeadNotes(specs), spans: head }];
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
@@ -537,6 +676,20 @@ mod sampler {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
                 }
             }
+            // Active frame generation backend & multiplier so F9 Medium screenshots/HUD clearly show it.
+            let (fg_label, fg_tone) = if each > 1 && !fg_name.is_empty() {
+                let detail = if fg_name == "DLSS" && each > 2 && !streamline {
+                    format!("DLSS MFG {each}x")
+                } else if fg_name == "DLSS" && streamline {
+                    format!("DLSS {each}x (SL)")
+                } else {
+                    format!("{fg_name} {each}x")
+                };
+                (detail, Tone::Rgb(GENERATED))
+            } else {
+                ("Off (Native)".to_owned(), Tone::Dim)
+            };
+            rows.push(line("Frame Gen", fg_label, fg_tone));
             // The card's last second, from the frame line.
             let [busy, copied] =
                 [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));

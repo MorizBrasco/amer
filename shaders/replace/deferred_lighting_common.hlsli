@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 // Shared clustered deferred main lighting implementation for two fullscreen
 // pixel shaders that differ only in the sheen/fuzz BRDF path:
 //   - 1cd9bc634417a981 (LARP_SHEEN_FUZZ = 0): standard PBR

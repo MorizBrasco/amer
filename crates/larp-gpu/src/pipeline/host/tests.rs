@@ -1,8 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::BOOL;
 
-use super::{Fallback, GraphicsState, with_rect_fallback};
+use super::{Fallback, GraphicsState, PsoDedupTable, with_rect_fallback};
 
 /// A state with one input element per record: `[semantic_index, format,
 /// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.
@@ -137,4 +145,280 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
     assert_eq!(retries, 0);
     let (made, ..) = run(false, &[Outcome::PassedOver]);
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
+}
+
+#[test]
+fn canonical_describe_collapses_unused_rt_formats_and_blend_slots() {
+    let mut a = GraphicsState::default();
+    a.targets.NumRenderTargets = 1;
+    a.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    let mut b = GraphicsState::default();
+    b.targets.NumRenderTargets = 1;
+    b.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    // Garbage in inactive RT format slots >= NumRenderTargets.
+    b.targets.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    b.targets.RTFormats[7] = DXGI_FORMAT_R32_UINT;
+    // Garbage in inactive blend slots >= NumRenderTargets, plus redundant IndependentBlendEnable.
+    b.blend.IndependentBlendEnable = true.into();
+    b.blend.RenderTarget[1].BlendEnable = true.into();
+    b.blend.RenderTarget[1].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+    b.blend.RenderTarget[1].RenderTargetWriteMask = 0x01;
+    b.blend.RenderTarget[5].LogicOpEnable = true.into();
+    b.blend.RenderTarget[5].LogicOp = D3D12_LOGIC_OP_XOR;
+
+    assert_eq!(a.describe(), b.describe());
+
+    // Changing an active RT format MUST NOT collide.
+    let mut c = GraphicsState::default();
+    c.targets.NumRenderTargets = 1;
+    c.targets.RTFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    assert_ne!(a.describe(), c.describe());
+}
+
+#[test]
+fn canonical_describe_collapses_disabled_blend_and_logic_op_but_preserves_write_mask() {
+    let mut a = GraphicsState::default();
+    a.targets.NumRenderTargets = 1;
+    a.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    a.blend.RenderTarget[0].BlendEnable = false.into();
+    a.blend.RenderTarget[0].LogicOpEnable = false.into();
+    a.blend.RenderTarget[0].RenderTargetWriteMask = 0x05;
+
+    let mut b = GraphicsState::default();
+    b.targets.NumRenderTargets = 1;
+    b.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    b.blend.RenderTarget[0].BlendEnable = false.into();
+    b.blend.RenderTarget[0].LogicOpEnable = false.into();
+    b.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+    b.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+    b.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_REV_SUBTRACT;
+    b.blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_DEST_ALPHA;
+    b.blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_DEST_ALPHA;
+    b.blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_MAX;
+    b.blend.RenderTarget[0].LogicOp = D3D12_LOGIC_OP_INVERT;
+    b.blend.RenderTarget[0].RenderTargetWriteMask = 0x05;
+
+    assert_eq!(a.describe(), b.describe());
+
+    // RenderTargetWriteMask is ALWAYS active on bound RTs even when BlendEnable=FALSE!
+    let mut c = GraphicsState::default();
+    c.targets.NumRenderTargets = 1;
+    c.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    c.blend.RenderTarget[0].BlendEnable = false.into();
+    c.blend.RenderTarget[0].RenderTargetWriteMask = 0x0f;
+    assert_ne!(a.describe(), c.describe());
+}
+
+#[test]
+fn canonical_describe_collapses_identical_independent_blend_and_integer_rt_blend() {
+    let mut a = GraphicsState::default();
+    a.targets.NumRenderTargets = 2;
+    a.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    a.targets.RTFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    a.blend.IndependentBlendEnable = false.into();
+    a.blend.RenderTarget[0].RenderTargetWriteMask = 0x07;
+
+    let mut b = GraphicsState::default();
+    b.targets.NumRenderTargets = 2;
+    b.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    b.targets.RTFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    b.blend.IndependentBlendEnable = true.into();
+    b.blend.RenderTarget[0].RenderTargetWriteMask = 0x07;
+    b.blend.RenderTarget[1].RenderTargetWriteMask = 0x07;
+    b.blend.RenderTarget[1].SrcBlend = D3D12_BLEND_DEST_COLOR; // BlendEnable is false
+
+    assert_eq!(a.describe(), b.describe());
+
+    // Integer RT disables blending: BlendEnable=TRUE with garbage factors collapses to BlendEnable=FALSE.
+    let mut int_off = GraphicsState::default();
+    int_off.targets.NumRenderTargets = 1;
+    int_off.targets.RTFormats[0] = DXGI_FORMAT_R8_UINT;
+    int_off.blend.RenderTarget[0].BlendEnable = false.into();
+    int_off.blend.RenderTarget[0].RenderTargetWriteMask = 0x01;
+
+    let mut int_on = GraphicsState::default();
+    int_on.targets.NumRenderTargets = 1;
+    int_on.targets.RTFormats[0] = DXGI_FORMAT_R8_UINT;
+    int_on.blend.RenderTarget[0].BlendEnable = true.into();
+    int_on.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+    int_on.blend.RenderTarget[0].RenderTargetWriteMask = 0x01;
+
+    assert_eq!(int_off.describe(), int_on.describe());
+}
+
+#[test]
+fn canonical_describe_preserves_active_blend_alpha_to_coverage_and_sample_mask() {
+    let mut base = GraphicsState::default();
+    base.targets.NumRenderTargets = 1;
+    base.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    base.blend.RenderTarget[0].BlendEnable = true.into();
+    base.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+    base.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+
+    let mut diff_src = GraphicsState::default();
+    diff_src.targets.NumRenderTargets = 1;
+    diff_src.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    diff_src.blend.RenderTarget[0].BlendEnable = true.into();
+    diff_src.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+    diff_src.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+    assert_ne!(base.describe(), diff_src.describe());
+
+    // AlphaToCoverageEnable MUST be preserved even when NumRenderTargets == 0!
+    let a2c_off = GraphicsState::default();
+    let mut a2c_on = GraphicsState::default();
+    a2c_on.blend.AlphaToCoverageEnable = true.into();
+    assert_ne!(a2c_off.describe(), a2c_on.describe());
+
+    // sample_mask MUST NEVER be normalized!
+    let mut masked = GraphicsState::default();
+    masked.sample_mask = 0x0000_0001;
+    assert_ne!(a2c_off.describe(), masked.describe());
+}
+
+#[test]
+fn canonical_describe_collapses_disabled_depth_and_stencil_but_preserves_active_and_bounds() {
+    let mut d_a = GraphicsState::default();
+    d_a.depth.DepthEnable = false.into();
+    d_a.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    d_a.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+    d_a.depth.StencilEnable = false.into();
+    d_a.depth.StencilReadMask = 0x01;
+    d_a.depth.StencilWriteMask = 0x02;
+    d_a.depth.FrontFace.StencilFailOp = D3D12_STENCIL_OP_REPLACE;
+    d_a.depth.BackFace.StencilFunc = D3D12_COMPARISON_FUNC_EQUAL;
+
+    let mut d_b = GraphicsState::default();
+    d_b.depth.DepthEnable = false.into();
+    d_b.depth.StencilEnable = false.into();
+
+    assert_eq!(d_a.describe(), d_b.describe());
+
+    // depth_bounds is evaluated independently of DepthEnable and MUST NOT collide.
+    let mut d_bounds = GraphicsState::default();
+    d_bounds.depth.DepthEnable = false.into();
+    d_bounds.depth_bounds = true;
+    assert_ne!(d_b.describe(), d_bounds.describe());
+
+    // Active DepthEnable MUST preserve DepthWriteMask and DepthFunc.
+    let mut d_on_a = GraphicsState::default();
+    d_on_a.depth.DepthEnable = true.into();
+    d_on_a.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+    let mut d_on_b = GraphicsState::default();
+    d_on_b.depth.DepthEnable = true.into();
+    d_on_b.depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    assert_ne!(d_on_a.describe(), d_on_b.describe());
+
+    // Active StencilEnable MUST preserve masks and face ops.
+    let mut s_on_a = GraphicsState::default();
+    s_on_a.depth.StencilEnable = true.into();
+    s_on_a.depth.StencilReadMask = 0x0f;
+    let mut s_on_b = GraphicsState::default();
+    s_on_b.depth.StencilEnable = true.into();
+    s_on_b.depth.StencilReadMask = 0xff;
+    assert_ne!(s_on_a.describe(), s_on_b.describe());
+}
+
+#[test]
+fn canonical_describe_collapses_rasterizer_dont_cares_and_point_patch_strip_cut_only() {
+    let mut r_a = GraphicsState::default();
+    r_a.rasterizer.DepthBias = 0;
+    r_a.rasterizer.SlopeScaledDepthBias = -0.0;
+    r_a.rasterizer.DepthBiasClamp = 1.5; // don't-care when DepthBias == 0 && SlopeScaledDepthBias == 0
+    r_a.rasterizer.MultisampleEnable = BOOL(2); // non-1 truthy BOOL
+    r_a.rasterizer.AntialiasedLineEnable = true.into(); // don't-care when MultisampleEnable == true
+    r_a.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    r_a.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
+
+    let mut r_b = GraphicsState::default();
+    r_b.rasterizer.DepthBias = 0;
+    r_b.rasterizer.SlopeScaledDepthBias = 0.0;
+    r_b.rasterizer.DepthBiasClamp = 0.0;
+    r_b.rasterizer.MultisampleEnable = true.into();
+    r_b.rasterizer.AntialiasedLineEnable = false.into();
+    r_b.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    r_b.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+
+    assert_eq!(r_a.describe(), r_b.describe());
+
+    // strip_cut MUST be preserved for TRIANGLE and LINE topologies (strips are set dynamically).
+    let mut tri_a = GraphicsState::default();
+    tri_a.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    tri_a.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
+    let mut tri_b = GraphicsState::default();
+    tri_b.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    tri_b.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+    assert_ne!(tri_a.describe(), tri_b.describe());
+
+    // FrontCounterClockwise MUST be preserved even when CullMode == NONE (SV_IsFrontFace / stencil).
+    let mut ccw_a = GraphicsState::default();
+    ccw_a.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+    ccw_a.rasterizer.FrontCounterClockwise = false.into();
+    let mut ccw_b = GraphicsState::default();
+    ccw_b.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+    ccw_b.rasterizer.FrontCounterClockwise = true.into();
+    assert_ne!(ccw_a.describe(), ccw_b.describe());
+}
+
+struct DropSpy {
+    id: usize,
+    drops: Arc<AtomicUsize>,
+}
+
+impl Drop for DropSpy {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn pso_dedup_table_reuses_live_entry_drops_when_unreferenced_and_prunes_dead_weaks() {
+    let table = PsoDedupTable::<DropSpy>::new();
+    let drops = Arc::new(AtomicUsize::new(0));
+
+    let a = table.insert_or_get(1, "key-a".into(), Arc::new(DropSpy { id: 1, drops: drops.clone() }));
+    assert_eq!(a.id, 1);
+    assert_eq!(table.hits(), 0);
+
+    // Identical (device, key) hits live Weak entry and returns the exact same Arc.
+    let hit = table.get(1, "key-a").expect("live entry must hit");
+    assert!(Arc::ptr_eq(&a, &hit));
+    assert_eq!(table.hits(), 1);
+
+    // Concurrent race on insert_or_get returns the existing live Arc and drops the duplicate.
+    let race = table.insert_or_get(1, "key-a".into(), Arc::new(DropSpy { id: 2, drops: drops.clone() }));
+    assert!(Arc::ptr_eq(&a, &race));
+    assert_eq!(drops.load(Ordering::Relaxed), 1, "duplicate raced PSO must drop immediately");
+    assert_eq!(table.hits(), 2);
+
+    // Different device_raw or different key MUST NOT collide.
+    assert!(table.get(2, "key-a").is_none());
+    assert!(table.get(1, "key-b").is_none());
+
+    // Dropping all strong Arcs releases the underlying PSO and makes get() miss cleanly.
+    drop(race);
+    drop(hit);
+    drop(a);
+    assert_eq!(drops.load(Ordering::Relaxed), 2);
+    assert!(table.get(1, "key-a").is_none());
+
+    // Recreating after drop succeeds with a fresh object.
+    let recreated = table.insert_or_get(1, "key-a".into(), Arc::new(DropSpy { id: 3, drops: drops.clone() }));
+    assert_eq!(recreated.id, 3);
+
+    // Inserting >= PRUNE_STRIDE transient entries sweeps dead Weak entries.
+    for i in 0..PsoDedupTable::<DropSpy>::PRUNE_STRIDE {
+        let tmp = table.insert_or_get(
+            1,
+            format!("transient-{i}"),
+            Arc::new(DropSpy { id: 100 + i, drops: drops.clone() }),
+        );
+        drop(tmp);
+    }
+    assert!(
+        table.len() < 10,
+        "dead Weak entries should be pruned on PRUNE_STRIDE (256 inserts), got len={}",
+        table.len()
+    );
+    assert!(table.get(1, "key-a").is_some(), "live entry must survive pruning");
 }

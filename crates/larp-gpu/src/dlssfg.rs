@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Frame generation between the title's presented frames, by one of two
 //! generators: NVIDIA's DLSS frame generation, or AMD's FSR frame
 //! generation ([`crate::fsrfg`]). How many frames are generated to each of
@@ -901,7 +904,7 @@ struct CopyPool {
 
 /// A dispatch's claim on a pair. Dropping an unused dispatch lets the pair
 /// go; a consumer retires it with the point after which its read has ended.
-pub(crate) struct CopyLease {
+struct CopyLease {
     copies: Arc<InputCopies>,
     retired: bool,
 }
@@ -1205,6 +1208,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let (depth, vectors) = (&depth_copy.texture, &vectors_copy.texture);
     let Some(lease) = input_copies(depth, vectors) else { return };
     let copies = &lease.copies;
+    // Flush deferred title barriers before copying depth & motion vectors.
+    crate::barriers::flush(list);
     const COPY_SOURCE: u32 = 0x800;
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     list.uses(
@@ -1339,7 +1344,7 @@ impl XefgLease {
 pub(crate) struct XefgInputs {
     pub(crate) depth: ID3D12Resource,
     pub(crate) vectors: ID3D12Resource,
-    /// Retired against the `GRAPHICS` fence right after XeSS FG's present list submits.
+    /// Retired against the `GRAPHICS` fence after XeSS FG's proxy `Present()` completes submission.
     pub(crate) lease: XefgLease,
     pub(crate) render: [u32; 2],
     pub(crate) vectors_size: [u32; 2],
@@ -3369,6 +3374,18 @@ pub(crate) fn present(
                             }
                         });
                         let [right, up, forward, position] = view.axes();
+                        // In 2-plane mode (`!over.is_empty()`), `pictures.kept` is already 100%
+                        // HUD-less (HUD is blended on `over[0]` after generation). Passing it as
+                        // `hudless` to AMD FSR FG disables FSR's optical-flow auto-HUD heuristic
+                        // that otherwise misclassifies a screen-stationary car over a fast road.
+                        let fsr_self_hudless = !over.is_empty()
+                            && context.library() == crate::ffx::Library::Amd
+                            && !std::env::var("LARP_FSR_FG_HUDLESS_SELF")
+                                .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+                        let fsr_hudless = hudless
+                            .as_ref()
+                            .map(|h| &h.texture)
+                            .or_else(|| fsr_self_hudless.then_some(&pictures.kept));
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
                             depth: &inputs.copies.depth,
@@ -3388,7 +3405,7 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref().map(|h| &h.texture),
+                            hudless: fsr_hudless,
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {

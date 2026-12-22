@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Exports the two data symbols the D3D12 loader reads to pick the Agility
 //! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders.
 //!
@@ -389,8 +392,7 @@ fn replacements() {
         .collect();
         for (dir, heap_size, opt_flag, rt_counts, miss) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            let ext = if miss { "miss.dxil" } else { "dxil" };
-            let to = dir.join(format!("{name}.{ext}"));
+            let to = dir.join(if miss { format!("{name}.miss.dxil") } else { format!("{name}.dxil") });
             if same_defines && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }

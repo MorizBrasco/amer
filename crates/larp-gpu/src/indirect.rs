@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Indirect execution's arguments, bounded before the GPU reads them. The
 //! title's own compute passes write most of them; a pass we drop or
 //! translate wrongly leaves whatever the memory held, and a draw of four
@@ -735,6 +738,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootShaderResourceView(2, src_gpu);
         // Not written in the check mode.
         l.SetComputeRootUnorderedAccessView(3, budget);
+        crate::barriers::flush_for_clamp(list, src, None);
         l.Dispatch(1, 1, 1);
     }
     true
@@ -764,6 +768,7 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    crate::barriers::flush_for_clamp(list, src.0, count.map(|(b, _)| b));
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The mouse on the title's world map (build 1.0.2.1; RVAs from the
 //! preferred base `0x140000000`), with mouse and keyboard on (not
 //! `LARP_CONTROLS=pad`; `LARP_MAP_MOUSE=0` turns this part off).
@@ -36,7 +39,8 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
-use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 /// What the map's clicks press on the pad in one poll (`gameinput::mouse` turns it into pad bits).
@@ -338,10 +342,14 @@ pub fn is_map_active() -> bool {
 }
 
 fn forget_map() {
-    LIVE_MAP_HANDLER.store(0, Ordering::Release);
+    let was_live = LIVE_MAP_HANDLER.swap(0, Ordering::AcqRel) != 0
+        || LAST_MAP_UPDATE_US.swap(0, Ordering::AcqRel) != 0;
     LIVE_MAP_CAM.store(0, Ordering::Release);
-    LAST_MAP_UPDATE_US.store(0, Ordering::Release);
     CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    if was_live {
+        #[cfg(windows)]
+        crate::modules::gameinput::mouse::on_map_closed();
+    }
 }
 
 unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
@@ -798,6 +806,26 @@ impl Ui {
         }
         out
     }
+}
+
+/// Whether the Windows pointer is currently inside `hwnd`'s client area while
+/// the world map is open, so the Windows arrow stays hidden and only the map's
+/// own cursor ring is shown.
+pub(crate) fn pointer_on_map(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut at = POINT { x: 0, y: 0 };
+    let mut rect = RECT::default();
+    // SAFETY: plain queries on a live window handle.
+    if unsafe {
+        wm::GetCursorPos(&mut at) == 0
+            || ScreenToClient(hwnd, &mut at) == 0
+            || wm::GetClientRect(hwnd, &mut rect) == 0
+    } {
+        return false;
+    }
+    at.x >= rect.left && at.x < rect.right && at.y >= rect.top && at.y < rect.bottom
 }
 
 fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {

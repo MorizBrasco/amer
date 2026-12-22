@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
+// Per GNU GPL v3.0 (Sections 4, 5 & 7b), copies and forks must preserve this notice.
 //! The card's memory as one budget for the whole layer: what the system
 //! allows, what the layer aims to stay under, and what each pool may be
 //! asked to give up for it.
@@ -619,6 +622,36 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
+
+/// Physical VRAM boundary below which `<= 6 GiB` tiny-card memory tuners apply.
+/// `8 GiB+` and `12 GiB+` GPUs sit at or above this threshold and run without
+/// any 6 GB tuners.
+pub const TINY_CARD_UNDER: u64 = 7 << 30;
+
+/// Dedicated physical video memory of the active GPU adapter in bytes, or `0`
+/// before the D3D12 host initializes.
+pub fn dedicated_memory_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&b) = BYTES.get() {
+        return b;
+    }
+    let Some(host) = crate::host::host_if_initialized() else {
+        return 0;
+    };
+    let bytes = host.adapter_memory();
+    if bytes > 0 {
+        *BYTES.get_or_init(|| bytes)
+    } else {
+        0
+    }
+}
+
+/// Whether the active GPU is in the `<= 6 GiB` tiny-VRAM tier (`dedicated < 7 GiB`).
+/// Returns `false` for `8 GiB+` and `12 GiB+` cards.
+pub fn is_tiny_card() -> bool {
+    let bytes = dedicated_memory_bytes();
+    bytes > 0 && bytes < TINY_CARD_UNDER
+}
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);

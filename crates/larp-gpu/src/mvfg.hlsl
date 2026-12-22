@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 // mvfg.hlsl - larp's own frame generation from the title's motion vectors and depth (crate::mvfg). Ported from the
 // PS5 frame generator of the same title (ps5-mvfg fork, native/m3b3/mvfg.comp); the rules and their numbers were tuned
 // there against real frames. One source, compiled once per pass with PASS defined.
@@ -446,8 +449,8 @@ bool near_edge(bool inA_, int2 q, float zP)
                 }
             const float lA = luma(cA.rgb);
             const float out_dist = max(lmin - lA, lA - lmax);
-            const float thresh = max(14.0, 0.35 * (lmax - lmin));
-            const float reject = saturate((out_dist - thresh) / 18.0);
+            const float thresh = max(10.0, 0.28 * (lmax - lmin));
+            const float reject = saturate((out_dist - thresh) / 14.0);
             softA *= (1.0 - reject);
         }
     }
@@ -518,6 +521,38 @@ bool near_edge(bool inA_, int2 q, float zP)
     // a thin near thing (a pole, a wire) passing between its places in A and B: both frames show the far background
     const float z0 = min(meters(dA0), meters(rzB(r)));
     const bool thin = visA && visB && z0 > 15.0 && meters(v.z) < z0 * 0.9;
+    // Stationary foreground vehicle / player lock while driving: the car stays nearly
+    // fixed on screen (|mA0|, |mB0| < 2.5 px) while the asphalt behind rushes past.
+    // Prevent dilated/splatted road MVs or glass/edge depth bleed from creating double-image
+    // ghosts around the car body, spoiler, mirrors, tires, and rear window.
+    if (!thin && (flags & F_NOSHADE) == 0u)
+    {
+        const int2 rA0 = clamp(int2(float2(p) / scA), int2(0, 0), int2(rszA) - 1);
+        const float2 mA0 = mA(rA0) * scA;
+        const float2 mB0 = mB(r) * sc;
+        const float4 still_col = a0 * (1.0 - t) + b0 * t;
+        const float3 d_ws = abs(o.rgb - still_col.rgb);
+        const float dw_still = max(d_ws.r, max(d_ws.g, d_ws.b));
+        const float mv_len = length(m);
+        if (z0 < 18.0 && length(mA0) < 2.5 && length(mB0) < 2.5 && (mv_len > 2.5 || dw_still > 8.0))
+        {
+            const float k_move = saturate(max((mv_len - 2.0) / 3.5, (dw_still - 6.0) / 12.0));
+            const float k_same = 1.0 - saturate((du - 16.0) / 14.0);
+            o = lerp(o, still_col, k_move * k_same);
+        }
+        else if (z0 < 22.0 && mv_len > 4.0 && du < 14.0 && dw_still > 16.0)
+        {
+            // Rear glass / wheel-arch translucent bleed: depth saw the road behind the glass,
+            // so road MV warped the car's reflection into a ghost even though the car pixel
+            // and its 5-tap local neighborhood stayed stationary between real frames A and B.
+            const float3 A0_g = lp5(frameA, float2(p)), B0_g = lp5(frameB, float2(p));
+            const float3 d0_g = abs(A0_g - B0_g);
+            const float d0_max = max(d0_g.r, max(d0_g.g, d0_g.b));
+            const float k_glass = (1.0 - saturate((d0_max - 6.0) / 8.0)) * saturate((dw_still - 14.0) / 14.0);
+            if (k_glass > 0.0)
+                o = lerp(o, still_col, k_glass);
+        }
+    }
     // text that is not in the title's interface plane (subtitles): the place and at least three of its four neighbors
     // 2 px away unchanged between A and B
     bool text_here = false;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
+// Per GNU GPL v3.0 (Sections 4, 5 & 7b), copies and forks must preserve this notice.
 //! Kept textures asked for again soon after their drop keep their place
 //! (`LARP_KEPT_AGAIN=0|1`, default ON; ported cleanly from larp-dilih #61).
 //!

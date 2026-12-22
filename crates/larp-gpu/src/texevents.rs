@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Textures driven by the title's events: placed views, and texture
 //! objects the title fills. Textures the host writes hold what the host
 //! wrote (`crate::texture`), but for a lock of the title's that writes one
@@ -863,6 +866,7 @@ impl Registry {
         if !self.waiting.is_empty()
             && let Some(waiting) = self.waiting.remove(&address)
         {
+            WAITING_KEYS.store(self.waiting.len(), std::sync::atomic::Ordering::Release);
             for e in waiting {
                 e.hosted.leave();
             }
@@ -875,6 +879,10 @@ impl Registry {
         before.into_iter().chain(self.entries.range(start..end).map(|(a, _)| *a)).collect()
     }
 }
+
+/// Exact mirror of `Registry::waiting.len()` so `handles_sent` skips acquiring
+/// the global `REGISTRY.write()` lock whenever zero mip handles are waiting.
+static WAITING_KEYS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 static REGISTRY: std::sync::RwLock<Option<Registry>> = std::sync::RwLock::new(None);
 
@@ -1098,18 +1106,8 @@ fn send_late(late: &Arc<Late>) {
         let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
         let work = move || {
             crate::host::background_thread();
-            while let Ok(mut late) = receive.recv() {
-                loop {
-                    read_late(&late, false);
-                    match receive.try_recv() {
-                        Ok(next) => late = next,
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {
-                            shrink_read_scratch();
-                            break;
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
-                    }
-                }
+            for late in receive {
+                read_late(&late, false);
             }
         };
         match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
@@ -1457,23 +1455,6 @@ enum Reader {
     Object,
     #[cfg(feature = "diagnostics")]
     Check,
-}
-
-/// Maximum retained capacity of each thread's [`READ`] staging scratch when
-/// idle so texture reader threads cannot permanently pin multi-megabyte
-/// buffers after an outlier large texture, without reallocating mid-burst (#9).
-const MAX_RETAINED_READ: usize = 4 << 20;
-
-/// Shrinks this thread's [`READ`] staging scratch back to [`MAX_RETAINED_READ`]
-/// once a worker queue or drain burst goes idle.
-fn shrink_read_scratch() {
-    READ.with(|read| {
-        let mut read = read.borrow_mut();
-        if read.capacity() > MAX_RETAINED_READ {
-            read.clear();
-            read.shrink_to(MAX_RETAINED_READ);
-        }
-    });
 }
 
 /// `f` with `size` bytes from `address` of which only the pieces `runs`
@@ -2881,6 +2862,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
         };
         if waits {
             r.waiting.entry(handle).or_default().push(entry);
+            WAITING_KEYS.store(r.waiting.len(), std::sync::atomic::Ordering::Release);
             add(HANDLE_WAITED, 1);
             return false;
         }
@@ -2888,6 +2870,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             old.hosted.leave();
         }
         if let Some(passed) = r.waiting.remove(&handle) {
+            WAITING_KEYS.store(r.waiting.len(), std::sync::atomic::Ordering::Release);
             add(HANDLE_PASSED, passed.len() as u64);
             for e in passed {
                 e.hosted.leave();
@@ -2909,6 +2892,9 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// earlier and never shown, are passed over. One that waits behind it
 /// stays, for the drain that sends it.
 pub(crate) fn handles_sent(sent: &[(u64, Arc<Hosted>)]) {
+    if sent.is_empty() || WAITING_KEYS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let made: Vec<u64> = with_registry(|r| {
         sent.iter().filter(|(handle, hosted)| handle_sent_in(r, *handle, hosted)).map(|(handle, _)| *handle).collect()
     });
@@ -2924,6 +2910,7 @@ fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
         let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
         if waiting.is_empty() {
             r.waiting.remove(&handle);
+            WAITING_KEYS.store(r.waiting.len(), std::sync::atomic::Ordering::Release);
         }
         let Some(entry) = ahead.pop() else { return false };
         add(HANDLE_PASSED, ahead.len() as u64);
@@ -5416,31 +5403,5 @@ mod arena_burst_tests {
         assert!(ahead(Some(0), 1, false));
         assert!(!ahead(Some(0), SPARES, false));
         assert!(!ahead(Some(ARENA), 0, true));
-    }
-}
-
-#[cfg(test)]
-mod read_scratch_tests {
-    use super::{MAX_RETAINED_READ, READ, Reader, shrink_read_scratch, with_runs};
-
-    #[test]
-    fn read_scratch_retains_during_burst_and_shrinks_when_idle() {
-        let big = MAX_RETAINED_READ + (1 << 20);
-        let (len, _) = with_runs(0, big, &[], Reader::Thread, |buf| buf.len());
-        assert_eq!(len, big);
-        // Retained across consecutive reads in a burst (no mid-burst churn).
-        READ.with(|read| assert!(read.borrow().capacity() >= big));
-
-        // Shrunk back to MAX_RETAINED_READ once the worker queue or drain goes idle.
-        shrink_read_scratch();
-        READ.with(|read| assert!(read.borrow().capacity() <= MAX_RETAINED_READ));
-
-        let (small_len, _) = with_runs(0, 1024, &[], Reader::Thread, |buf| buf.len());
-        assert_eq!(small_len, 1024);
-        shrink_read_scratch();
-        READ.with(|read| {
-            let cap = read.borrow().capacity();
-            assert!((1024..=MAX_RETAINED_READ).contains(&cap), "unexpected cap {cap}");
-        });
     }
 }

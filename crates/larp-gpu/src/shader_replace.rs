@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Our own compiled shaders in place of the translator's output, chosen by
 //! the title program's hash (the binding contract: `shaders/replace/README.md`).
 //!
@@ -989,6 +992,37 @@ fn views_text(views: &[View]) -> String {
         .map(|v| format!("t{}={}/{}{}", SLOT_RTAS + v.k, v.slot, v.dword, positions(v)))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+static REPLACEMENTS_READ_POSITIONS: OnceLock<bool> = OnceLock::new();
+
+/// Whether any replacement file (or variant) in the active replacement folder binds
+/// the triangle positions pool (`u<SLOT_POOL> space1`). When `false` (e.g. `Hybrid-10`
+/// with 0 RT shaders), native NVAPI op98 can safely elide all BLAS position copies.
+pub(crate) fn replacements_read_positions() -> bool {
+    let folder = FOLDER.get();
+    if folder.is_none() {
+        return false;
+    }
+    *REPLACEMENTS_READ_POSITIONS.get_or_init(|| {
+        let read = match folder {
+            Some(Ok(files)) => files.values().any(reads_positions_in_any_variant),
+            _ => true,
+        };
+        tracing::info!(
+            read,
+            "shader replacements: whether any replacement binds the triangle positions pool"
+        );
+        read
+    })
+}
+
+fn reads_positions_in_any_variant(file: &File) -> bool {
+    reads_positions(file)
+        || [&file.wide, &file.od, &file.counted]
+            .into_iter()
+            .flatten()
+            .any(|v| reads_positions_in_any_variant(v))
 }
 
 /// Whether a container binds the positions' pool (`u<SLOT_POOL> space1`).

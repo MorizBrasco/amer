@@ -3,10 +3,11 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "6.0.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
+repository = "https://github.com/MorizBrasco/amer"
 publish = false
 
 [workspace.dependencies]
@@ -38,6 +39,9 @@ memchr = "2.8.3"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# Fast zstd level-1 compression and SIMD IEEE CRC32 for crash-safe sharded cache packfiles.
+zstd = { version = "0.14.5", default-features = false }
+crc32fast = "1.5.6"
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
@@ -48,6 +52,7 @@ mimalloc = { version = "0.1.52", default-features = false }
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(larp_pgo_gen)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -68,9 +73,10 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Across crates: every title call enters `larp-hle` and crosses into
-# `larp-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+# Full cross-crate Fat LTO + single codegen unit for maximum inlining across
+# `larp-hle` <-> `larp-gpu` hot paths (draw submission, barrier dispatch, feeds).
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),

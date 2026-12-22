@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The title's depth of field, as its programs name it ([`PROGRAMS`]).
 //! Nothing here changes what is drawn: the list is what a switch for the
 //! effect (issue #446, `LARP_DOF`) would act on, and there is none yet.
@@ -148,6 +151,38 @@ pub fn program(hash: &str) -> Option<&'static Program> {
     PROGRAMS.iter().find(|p| p.hash == hash)
 }
 
+/// Live toggle for Depth of Field (`depth_of_field` in F10 / `settings.ini`,
+/// default ON). When disabled (`true`), [`crate::pipeline::is_skipped`] drops
+/// ONLY the safe DoF blur/prefilter passes and the alpha-blended in-place
+/// `PS_CompositeIndirectDrawBlend` (`456f02b52910aabc`) onto `SceneColor`,
+/// leaving `SceneColor`, `Role::Focus`, `Role::Lens`, `Role::Downsample`, and
+/// `Role::AwareResolve` 100% untouched.
+static DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets whether Depth of Field is enabled (`true` = default title DoF, `false` = skipped live).
+pub fn ask(enabled: bool) {
+    DISABLED.store(!enabled, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether Depth of Field is currently disabled.
+#[inline]
+pub fn is_disabled() -> bool {
+    DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `hash` is a DoF pass that can be safely skipped live without leaving
+/// any non-blended output target unwritten.
+pub fn is_skippable_hash(hash: &str) -> bool {
+    const BLEND_COMPOSITE: &str = "456f02b52910aabc";
+    if hash == BLEND_COMPOSITE {
+        return true;
+    }
+    matches!(
+        program(hash).map(|p| p.role),
+        Some(Role::Prefilter | Role::Blur)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +239,16 @@ mod tests {
         assert_eq!(program("a1bf269d5b19f025"), None);
         assert_eq!(program("8BDF68156179F2A0"), None);
         assert_eq!(program(""), None);
+    }
+
+    #[test]
+    fn dof_skip_never_drops_aware_resolve_or_non_blend_composites() {
+        assert!(is_skippable_hash("456f02b52910aabc")); // PS_CompositeIndirectDrawBlend (alpha-blend)
+        assert!(is_skippable_hash("03c01507703d7449")); // CS_MainBlur
+        assert!(is_skippable_hash("44fdeb707f882b7d")); // CS_PrefilterBoundaryColor
+        assert!(!is_skippable_hash("83d6b67393c1aa6d")); // AwareResolve
+        assert!(!is_skippable_hash("8bdf68156179f2a0")); // CS_Composite (non-blend UAV write)
+        assert!(!is_skippable_hash("fc1d3a0b71275bae")); // PS_Composite (non-blend full-screen)
+        assert!(!is_skippable_hash("2d4c9dc7640457e3")); // PS_DownsampleDepth
     }
 }
