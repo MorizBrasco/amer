@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Lane pairs: a module written for waves of 64 lanes, rewritten so that every thread carries
 //! two of those lanes, for a host whose waves have 32.
 //!
@@ -369,7 +372,27 @@ impl Module {
         };
         let k32 = self.i32(32);
         let lane_b = self.make(&mut pro, i32t, Op::Bin(Bin::Add, lane_a, k32));
-        let base = match counter {
+        let mut used = HashSet::new();
+        for &b in &rpo {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(x) = v {
+                        used.insert(x);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(x), ..)) = self.blocks[b].term {
+                used.insert(x);
+            }
+        }
+        let needs_flat = rpo.iter().any(|&b| {
+            self.blocks[b]
+                .body
+                .iter()
+                .any(|&i| used.contains(&i) && self.dx_code(i) == Some(FLAT_THREAD_ID))
+        });
+        let mut reservation = None;
+        let base = match counter.filter(|_| needs_flat) {
             None => self.i32(0),
             Some((lds, slot, mode)) => {
                 let TypeDef::Ptr(arr, space) = self.types[self.type_of(lds).0 as usize] else {
@@ -382,18 +405,17 @@ impl Module {
                 let (zero, slot) = (self.i32(0), self.i32(slot));
                 let void = self.void();
                 let ptr = self.make(&mut pro, pty, Op::Gep(arr, lds, vec![zero, slot]));
-                self.make(&mut pro, void, Op::Store(ptr, zero));
-                let f = self.dx_func("barrier", Attr::NoDuplicate, void, &[i32t]);
-                let (code, mode) = (self.i32(BARRIER as u32), self.i32(mode));
-                self.make(&mut pro, void, Op::Call(f, vec![code, mode]));
                 let first = {
                     let i1t = self.int(1);
                     self.make(&mut pro, i1t, Op::Cmp(pred::EQ, lane_a, zero))
                 };
+                self.make(&mut pro, void, Op::Store(ptr, zero));
+                let f = self.dx_func("barrier", Attr::NoDuplicate, void, &[i32t]);
+                let (code, mode) = (self.i32(BARRIER as u32), self.i32(mode));
+                self.make(&mut pro, void, Op::Call(f, vec![code, mode]));
                 let k64 = self.i32(64);
-                let add = self.make(&mut pro, i32t, Op::Select(first, k64, zero));
-                let ptr = self.make(&mut pro, pty, Op::Gep(arr, lds, vec![zero, slot]));
-                let old = self.make(&mut pro, i32t, Op::AtomicRmw(Rmw::Add, ptr, add));
+                let old = self.make(&mut pro, i32t, Op::AtomicRmw(Rmw::Add, ptr, k64));
+                reservation = Some((ptr, old, first));
                 let f = self.dx_func("waveReadLaneFirst.i32", Attr::NoUnwind, i32t, &[i32t]);
                 let code = self.i32(WAVE_READ_FIRST as u32);
                 self.make(&mut pro, i32t, Op::Call(f, vec![code, old]))
@@ -439,6 +461,9 @@ impl Module {
             let mut op = p.m.insts[i as usize].op.clone();
             map_operands(&mut op, |v| *v = p.at(*v, lane));
             p.m.insts[i as usize].op = op;
+        }
+        if let Some((ptr, old, first)) = reservation {
+            self.guard_wave_counter(ptr, old, first)?;
         }
         self.well_formed()
     }

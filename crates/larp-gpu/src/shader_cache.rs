@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Translated shaders kept on disk (decision 0003): under the configured
 //! cache folder, keyed by the container's content, by the translator
 //! that translated it (the BLAKE3 of its sources and settings, [`build`]),
@@ -14,26 +17,125 @@
 //! are ignored anyway).
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, UserData};
-use larp_shader::resource::RootIndexedView;
-use larp_shader::{HwStage, RootType};
+use larp_pipeline::{Cache, CacheKey, Converter};
+use larp_shader::emit::HostShader;
+#[cfg(test)]
+use larp_shader::HwStage;
+
+use crate::packfile::{PackRead, PackStore, pack_enabled};
+use crate::shader_cache_codec::{decode, encode};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+static PACK: OnceLock<Arc<PackStore>> = OnceLock::new();
+static CONTAINER_PACK: OnceLock<Arc<PackStore>> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
+    match Cache::open(&dir) {
         Ok(cache) => {
+            if pack_enabled() {
+                match PackStore::open(&dir) {
+                    Ok(pack) => {
+                        let _ = PACK.set(Arc::new(pack));
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "shader cache: packfile store could not be opened, using loose entries"
+                    ),
+                }
+                let containers_dir = dir.join("containers");
+                match PackStore::open(&containers_dir) {
+                    Ok(pack) => {
+                        let _ = CONTAINER_PACK.set(Arc::new(pack));
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "shader cache: container packfile store could not be opened, containers remain pinned in RAM"
+                    ),
+                }
+            }
             let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
     }
+}
+
+/// Persists a raw console shader container by its full 64-char BLAKE3 hex key
+/// into the sharded container packfile store so heap RAM can be shed safely.
+pub(crate) fn persist_container(full_hex: &str, bytes: &[u8]) -> bool {
+    let Some(pack) = CONTAINER_PACK.get() else {
+        return false;
+    };
+    pack.put_if_absent(full_hex, bytes).unwrap_or(false)
+}
+
+/// Reloads a previously shed console shader container by its full 64-char
+/// BLAKE3 hex key from the sharded container packfile store.
+pub(crate) fn load_container(full_hex: &str) -> Option<Vec<u8>> {
+    let pack = CONTAINER_PACK.get()?;
+    match pack.get(full_hex) {
+        PackRead::Hit(bytes) => Some(bytes),
+        PackRead::Miss | PackRead::Corrupt => None,
+    }
+}
+
+/// Fast O(1)/stat persistence check for a translated shader entry without
+/// reading or decoding its DXIL bytes from disk.
+pub(crate) fn is_persisted(container: &[u8], id: &'static str, extra: &[u8]) -> bool {
+    crate::nvapi::qualify_rt_positions();
+    let Some(cache) = CACHE.get() else {
+        return false;
+    };
+    let build_digest = build();
+    let wave32 = larp_shader::emit::host_uses_wave32();
+    let diagnostics = larp_shader::emit::differs_by_diagnostics(container);
+    let rules = larp_shader::emit::rules_for(container);
+    let input = [
+        &build_digest[..],
+        &[u8::from(wave32)],
+        &[u8::from(diagnostics)],
+        &rules[..],
+        extra,
+        container,
+    ]
+    .concat();
+    struct KeyOnly(&'static str);
+    impl Converter for KeyOnly {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+        fn version(&self) -> u32 {
+            3
+        }
+        fn convert(&self, _input: &[u8]) -> anyhow::Result<Vec<u8>> {
+            unreachable!("KeyOnly only computes cache keys")
+        }
+    }
+    let key = CacheKey::new(&KeyOnly(id), &input);
+    if let Some(pack) = PACK.get()
+        && pack.contains(&key.to_hex())
+    {
+        return true;
+    }
+    cache.path_for(&key).is_file()
+}
+
+/// This translator's key ([`build`]) as hex: what `larp precompile` filled the
+/// shader cache for.
+pub(crate) fn key_hex() -> String {
+    blake3::Hash::from_bytes(*build()).to_hex().to_string()
+}
+
+/// Translates `container` into the on-disk shader cache without keeping it in
+/// the pipeline table (used by `larp precompile`); whether it translated.
+pub(crate) fn translate_into_cache(container: &[u8]) -> bool {
+    crate::descriptor::host::probe_view_limit();
+    host_shader(container).is_ok()
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -43,10 +145,11 @@ pub(crate) fn counts() -> (u64, u64) {
 
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
-/// and of the translation settings it runs with (the loop limit, the view heap's null slot and the
-/// end of the title's slots there, the clean-up passes, and every
-/// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
+/// program's key takes its own, [`cached`]), of `shader_cache_codec.rs` (the
+/// entries' wire-format encoding), and of the translation settings it runs with
+/// (the loop limit, the view heap's null slot and the end of the title's slots
+/// there, the clean-up passes, and every `LARP_` switch a translation reads,
+/// `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -58,7 +161,7 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache_codec.rs")]) {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
@@ -75,9 +178,13 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`),
+        // and whether RayQuery `Committed*` getters are guarded (AMD/Intel or env).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        hash.update(&[u8::from(larp_shader::emit::committed_guard())]);
         hash.update(&[u8::from(larp_shader::emit::host_uses_native_f16())]);
+        crate::nvapi::qualify_rt_positions();
+        hash.update(&[u8::from(larp_shader::emit::sites::nvapi_op98())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -169,9 +276,11 @@ fn translation_extra(
     extra: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    crate::nvapi::qualify_rt_positions();
     match CACHE.get() {
-        Some(cache) => cached_extra(
+        Some(cache) => cached_extra_with_pack(
             cache,
+            PACK.get().map(Arc::as_ref),
             id,
             build(),
             larp_shader::emit::host_uses_wave32(),
@@ -238,8 +347,25 @@ fn cached(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn cached_extra(
     cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    extra: &[u8],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    cached_extra_with_pack(cache, None, id, build, wave32, diagnostics, rules, extra, container, translate)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_extra_with_pack(
+    cache: &Cache,
+    pack: Option<&PackStore>,
     id: &'static str,
     build: &[u8; 32],
     wave32: bool,
@@ -266,6 +392,55 @@ fn cached_extra(
         translate,
         ran: AtomicBool::new(false),
     };
+
+    if let Some(pack) = pack {
+        let key = CacheKey::new(&converter, &input);
+        let key_hex = key.to_hex();
+
+        // 1. Check sharded zstd-1 + CRC32 packfile first.
+        match pack.get(&key_hex) {
+            PackRead::Hit(bytes) => {
+                if let Some(shader) = decode(&bytes) {
+                    HITS.fetch_add(1, Ordering::Relaxed);
+                    tracing::trace!(key = %key_hex, "shader cache: from packfile");
+                    return Ok(shader);
+                }
+                tracing::debug!(key = %key_hex, "shader cache: packfile entry undecodable, checking loose cache");
+            }
+            PackRead::Corrupt => {
+                tracing::debug!(key = %key_hex, "shader cache: packfile CRC/framing mismatch, checking loose cache");
+            }
+            PackRead::Miss => {}
+        }
+
+        // 2. Seamlessly fall back to existing legacy loose file (never deleted or overwritten).
+        let loose_path = cache.path_for(&key);
+        if loose_path.is_file() {
+            let read = {
+                let _zone = larp_tracy::zone!("shader cache: read");
+                std::fs::read(&loose_path).ok().and_then(|b| decode(&b))
+            };
+            if let Some(shader) = read {
+                HITS.fetch_add(1, Ordering::Relaxed);
+                tracing::trace!(path = %loose_path.display(), "shader cache: from legacy loose cache");
+                return Ok(shader);
+            }
+        }
+
+        // 3. Cache miss: translate and append to sharded packfile.
+        let shader = (converter.translate)(container)?;
+        let encoded = {
+            let _zone = larp_tracy::zone!("shader cache: encode");
+            encode(&shader)
+        };
+        if pack.put(&key_hex, &encoded).is_ok() {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(key = %key_hex, "shader cache: translated and packed");
+            return Ok(shader);
+        }
+        // Pack write failed: fall through to legacy loose file cache.
+    }
+
     for _ in 0..2 {
         let path = cache
             .get_or_convert(&converter, &input)
@@ -289,260 +464,6 @@ fn cached_extra(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
-}
-
-const MAGIC: &[u8; 4] = b"VSH1";
-const STAGES: [HwStage; 8] = [
-    HwStage::Ls,
-    HwStage::Hs,
-    HwStage::Es,
-    HwStage::Gs,
-    HwStage::Vs,
-    HwStage::Ps,
-    HwStage::Ms,
-    HwStage::Cs,
-];
-
-fn root_code(r: RootType) -> u32 {
-    match r {
-        RootType::Constants => 0,
-        RootType::Descriptor => 1,
-        RootType::Table => 2,
-        RootType::ImmediateSampler => 3,
-        RootType::ResourceHeap => 4,
-        RootType::SamplerHeap => 5,
-        RootType::Other(x) => 6 + x,
-    }
-}
-
-fn root_type(code: u32) -> RootType {
-    match code {
-        0 => RootType::Constants,
-        1 => RootType::Descriptor,
-        2 => RootType::Table,
-        3 => RootType::ImmediateSampler,
-        4 => RootType::ResourceHeap,
-        5 => RootType::SamplerHeap,
-        x => RootType::Other(x - 6),
-    }
-}
-
-/// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
-    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
-    let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
-    word(&mut out, stage);
-    word(&mut out, s.dxil.len() as u32);
-    out.extend(&s.dxil);
-    word(&mut out, s.user_data.len() as u32);
-    for u in &s.user_data {
-        for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, s.samplers.len() as u32);
-    for sampler in &s.samplers {
-        for &v in sampler {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, s.static_samplers.len() as u32);
-    for t in &s.static_samplers {
-        let [u, v, w] = t.address;
-        let words = [
-            t.filter,
-            u,
-            v,
-            w,
-            t.mip_lod_bias.to_bits(),
-            t.max_anisotropy,
-            t.comparison,
-            t.border,
-            t.min_lod.to_bits(),
-            t.max_lod.to_bits(),
-        ];
-        for v in words {
-            word(&mut out, v);
-        }
-    }
-    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
-        word(&mut out, slots.len() as u32);
-        out.extend(slots);
-    }
-    word(&mut out, s.root_indexed_views.len() as u32);
-    for view in &s.root_indexed_views {
-        for value in [
-            u32::from(view.table_slot),
-            u32::from(view.constant_slot),
-            view.constant_dword,
-            view.byte_offset,
-            u32::from(view.shift),
-        ] {
-            word(&mut out, value);
-        }
-    }
-    word(&mut out, s.half_views.len() as u32);
-    for &(slot, dword) in &s.half_views {
-        word(&mut out, u32::from(slot));
-        word(&mut out, dword);
-    }
-    word(&mut out, s.half_accesses);
-    for n in s.lds_meetings {
-        word(&mut out, n);
-    }
-    word(&mut out, s.constant_reads.len() as u32);
-    for &(slot, dword, end, computed) in &s.constant_reads {
-        for value in [u32::from(slot), dword, end, computed] {
-            word(&mut out, value);
-        }
-    }
-    word(&mut out, s.slot_views.len() as u32);
-    for &(slot, entry) in &s.slot_views {
-        word(&mut out, u32::from(slot));
-        word(&mut out, entry);
-    }
-    word(&mut out, s.direct_constants.len() as u32);
-    for d in &s.direct_constants {
-        for value in [u32::from(d.root_slot), u32::from(d.table_param), d.entry, d.end] {
-            word(&mut out, value);
-        }
-    }
-    out
-}
-
-fn decode(bytes: &[u8]) -> Option<HostShader> {
-    struct Reader<'a>(&'a [u8]);
-    impl<'a> Reader<'a> {
-        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = self.0.split_at_checked(n)?;
-            self.0 = rest;
-            Some(head)
-        }
-        fn word(&mut self) -> Option<u32> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-        }
-        fn list(&mut self) -> Option<Vec<u8>> {
-            let n = self.word()? as usize;
-            Some(self.take(n)?.to_vec())
-        }
-    }
-    let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
-        return None;
-    }
-    let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
-    let n = r.word()? as usize;
-    let mut user_data = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        user_data.push(UserData {
-            index: r.word()?,
-            slot: u8::try_from(r.word()?).ok()?,
-            root: root_type(r.word()?),
-            dword: r.word()?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        samplers.push([r.word()?, r.word()?, r.word()?, r.word()?]);
-    }
-    let n = r.word()? as usize;
-    let mut static_samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        static_samplers.push(StaticSampler {
-            filter: r.word()?,
-            address: [r.word()?, r.word()?, r.word()?],
-            mip_lod_bias: f32::from_bits(r.word()?),
-            max_anisotropy: r.word()?,
-            comparison: r.word()?,
-            border: r.word()?,
-            min_lod: f32::from_bits(r.word()?),
-            max_lod: f32::from_bits(r.word()?),
-        });
-    }
-    let root_cbvs = r.list()?;
-    let root_srvs = r.list()?;
-    let root_uavs = r.list()?;
-    let n = r.word()? as usize;
-    let mut root_indexed_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        root_indexed_views.push(RootIndexedView {
-            table_slot: u8::try_from(r.word()?).ok()?,
-            constant_slot: u8::try_from(r.word()?).ok()?,
-            constant_dword: r.word()?,
-            byte_offset: r.word()?,
-            shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut half_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    let half_accesses = r.word()?;
-    let lds_meetings = [r.word()?, r.word()?];
-    let n = r.word()? as usize;
-    let mut constant_reads = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        constant_reads.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?, r.word()?));
-    }
-    let n = r.word()? as usize;
-    let mut slot_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    let n = r.word()? as usize;
-    let mut direct_constants = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        direct_constants.push(DirectConstant {
-            root_slot: u8::try_from(r.word()?).ok().filter(|&s| larp_shader::emit::is_direct_constant_slot(s))?,
-            table_param: u8::try_from(r.word()?).ok()?,
-            entry: r.word()?,
-            // (The host keeps that many bytes readable: none read is no entry's.)
-            end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
-        });
-    }
-    r.0.is_empty().then_some(HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-        half_views,
-        half_accesses,
-        lds_meetings,
-        constant_reads,
-        slot_views,
-        direct_constants,
-    })
-}
-
-/// An entry of a translation with root SRVs of table constant views reads
-/// back as it was written, and one cut short or with a slot that is not one
-/// of theirs does not.
-#[test]
-fn direct_constants_read_back_as_written() {
-    use larp_shader::emit::SLOT_DIRECT_BASE;
-    let mut s = larp_shader::emit::host::stub_ps();
-    s.root_cbvs = vec![SLOT_DIRECT_BASE, SLOT_DIRECT_BASE + 1];
-    s.direct_constants = vec![
-        DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 3, entry: 7, end: 64 },
-        DirectConstant { root_slot: SLOT_DIRECT_BASE + 1, table_param: 0, entry: 0, end: 65_280 },
-    ];
-    let bytes = encode(&s);
-    assert_eq!(decode(&bytes), Some(s.clone()));
-    assert_eq!(decode(&bytes[..bytes.len() - 4]), None);
-    let mut other = s.clone();
-    other.direct_constants[0].root_slot = larp_shader::emit::SLOT_TABLES;
-    assert_eq!(decode(&encode(&other)), None);
-    s.direct_constants.clear();
-    assert_ne!(encode(&s), bytes);
 }
 
 #[cfg(test)]
@@ -663,4 +584,113 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}
+
+#[cfg(test)]
+#[test]
+fn packfile_shader_cache_roundtrip_and_loose_fallback() {
+    use std::sync::atomic::AtomicUsize;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("amer-shader-pack-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("open cache");
+
+    let stub = |tag: u8| -> HostShader {
+        HostShader {
+            stage: HwStage::Ps,
+            dxil: vec![0x44, 0x58, 0x42, 0x43, tag, 0x11, 0x22, 0x33],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            direct_constants: Vec::new(),
+        }
+    };
+
+    let build_digest = [0xBBu8; 32];
+    let rules = [0x11u8; 32];
+
+    // 1. Seed a legacy loose file (simulating v5.2.8.1 cache).
+    let legacy_container = b"legacy-loose-shader-v5281";
+    let legacy_res = cached(&cache, "shader.dxil", &build_digest, true, false, &rules, legacy_container, |_| {
+        Ok(stub(0xA1))
+    })
+    .unwrap();
+    assert_eq!(legacy_res.dxil[4], 0xA1);
+
+    // 2. Open PackStore alongside legacy loose cache: legacy entry hits without translating.
+    let pack = PackStore::open(&dir).expect("open packfile store");
+    let misses = AtomicUsize::new(0);
+    let from_loose = cached_extra_with_pack(
+        &cache,
+        Some(&pack),
+        "shader.dxil",
+        &build_digest,
+        true,
+        false,
+        &rules,
+        &[],
+        legacy_container,
+        |_| {
+            misses.fetch_add(1, Ordering::Relaxed);
+            Ok(stub(0xFF))
+        },
+    )
+    .unwrap();
+    assert_eq!(misses.load(Ordering::Relaxed), 0);
+    assert_eq!(from_loose.dxil[4], 0xA1);
+
+    // 3. New entry is written to packfile (not loose) and hits after reopen.
+    let new_container = b"new-packed-shader-gate23";
+    let packed = cached_extra_with_pack(
+        &cache,
+        Some(&pack),
+        "shader.dxil",
+        &build_digest,
+        true,
+        false,
+        &rules,
+        &[],
+        new_container,
+        |_| {
+            misses.fetch_add(1, Ordering::Relaxed);
+            Ok(stub(0xB2))
+        },
+    )
+    .unwrap();
+    assert_eq!(misses.load(Ordering::Relaxed), 1);
+    assert_eq!(packed.dxil[4], 0xB2);
+
+    let reopened = PackStore::open(&dir).expect("reopen packfile store");
+    let warm = cached_extra_with_pack(
+        &cache,
+        Some(&reopened),
+        "shader.dxil",
+        &build_digest,
+        true,
+        false,
+        &rules,
+        &[],
+        new_container,
+        |_| {
+            misses.fetch_add(1, Ordering::Relaxed);
+            Ok(stub(0xEE))
+        },
+    )
+    .unwrap();
+    assert_eq!(misses.load(Ordering::Relaxed), 1);
+    assert_eq!(warm.dxil[4], 0xB2);
+
+    std::fs::remove_dir_all(dir).expect("remove test pack cache");
 }

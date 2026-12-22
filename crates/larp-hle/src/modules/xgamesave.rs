@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! XGameSave: the user's game saves, kept on the host under the title's
 //! data directory, next to persistent local storage (`runtime::Title::
 //! saves`), never in the cache. A provider is a folder per user and

@@ -1,4 +1,7 @@
 // The entries of `by_hash::WHOLE`: data only, read by the code there (which says what
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
@@ -262,4 +265,14 @@
     // WaveWide prevents 4x4 square artifacts on car paint and glass (#2935).
     (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
     (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
+    // P1A Pure Native CS rules (0% 90k-PSO cache invalidation; verified 7/7 banks on RTX 4050):
+    // CS_ShadowRenderTiledCascades: 30->2 barriers, -58.29% GPU time (3150->1314 us) on RTX 4050.
+    (0x191e_caed_66ee_a3b1, Rule::LanePairs),
+    // Water transmission / submerged volume passes (previously in 86-rep, waterline parity):
+    (0x6871_d6e4_b3ac_9a10, Rule::WaveWide),     // CS_TransmissionVolumetrics
+    (0xa101_79ab_7eda_0dc3, Rule::WaveWide),     // CS_TransmissionVolumetrics_VolumePortalsOnly
+    (0x926c_46ba_b3b8_6bd6, Rule::WaveWideMade), // Submerged volume transmission
+    // Particle sprite / cylinder emitter passes (keep whole-wave rank & allocation, avoid stripped skips):
+    (0xc9da_71da_40af_2e28, Rule::WaveWideMade), // ptfx_CS_PreRenderSprite
+    (0xdf3c_f10a_274e_26ca, Rule::WaveWideMade), // CS_Emit_Static_Cylinder
 ]

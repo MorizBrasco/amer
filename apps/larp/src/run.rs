@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -284,6 +287,10 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::population(&hash, image.base());
+    // Live screen effect toggles (vignette, film grain, lens flares, chromatic aberration).
+    // SAFETY: mapped title image, before title code runs.
+    unsafe { larp_hle::screenfx::install(&hash, image.base()) };
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Streamed mip levels held on the card only, under handles.
 //!
 //! The title's mip streaming kept the address of a range of its memory in a
@@ -921,10 +924,20 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 /// (`crate::texevents::handle_released`, under the handles' lock: a change
 /// that completes on a worker finds the record gone, and shows nothing at
 /// the handle again).
+/// Number of live loaded-texture handles whose first upload has not yet been
+/// marked sent (`mips::sent`). When 0 (99.99% of submissions), `mips::sent`
+/// returns immediately without taking the global `MIPS` mutex (eliminating
+/// multi-ms submit-thread stalls behind E-core `larp-mip-compaction`).
+static LOADED_UNSENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
-    slot.record = None;
+    if let Some(old) = slot.record.take()
+        && old.loaded.as_ref().is_some_and(|l| !l.sent)
+    {
+        LOADED_UNSENT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
     crate::texevents::handle_released(handle);
@@ -2764,9 +2777,13 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         }),
     }
     let handle = with_mips(|m| {
+        let unsent_loaded = record.loaded.as_ref().is_some_and(|l| !l.sent);
         let handle = insert(m, record);
         if handle == HANDLE {
             return handle;
+        }
+        if unsent_loaded {
+            LOADED_UNSENT.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         // The entry and the ops under the queue's lock, as at a change's
         // completion: a drain takes both or neither.
@@ -3019,6 +3036,9 @@ thread_local! {
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
 pub(crate) fn sent(handles: impl IntoIterator<Item = u64>) {
+    if LOADED_UNSENT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     // (Under one taking of the handles' lock: a submission's exchanges.)
     with_mips(|m| {
         for handle in handles {
@@ -3026,7 +3046,10 @@ pub(crate) fn sent(handles: impl IntoIterator<Item = u64>) {
                 && let Some(l) = r.loaded.as_mut()
             {
                 l.unsent = None;
-                l.sent = true;
+                if !l.sent {
+                    l.sent = true;
+                    LOADED_UNSENT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                }
             }
         }
     });

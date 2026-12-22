@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Where the card's time goes: as zones in the profiler (builds that are
 //! its client, `larp_tracy::ON`), and in any build with
 //! `LARP_CARD_TIMES` set as sums by what ran, printed with the frame

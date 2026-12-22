@@ -1,4 +1,11 @@
-# Credits
+# Credits & Copyright
+
+## AMER Project
+
+- **[MorizBrasco/amer](https://github.com/MorizBrasco/amer)** (GNU GPL v3.0 or later)
+  Copyright (C) 2026 **Moriz Brasco**.
+  Original AMER Launcher (`AmerLauncher.exe`), AMER shader/runtime optimizations, VRAM management, Frame Generation & Game Filter integrations, and release packaging.
+  Any fork, copy, or redistribution of AMER code or binaries must preserve this attribution, `NOTICE`, `CREDITS.md`, and `LICENSE` per **GNU GPL v3.0 (Sections 4, 5 & 7b)**.
 
 AMER is built on top of the work of upstream developers and community contributors. Full credit goes to the projects and authors below.
 

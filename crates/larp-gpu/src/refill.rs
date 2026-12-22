@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Bounded upload heap growth, adapted from otormund's VODKA #677 (a25f70de7d).
 //! Keeps upload refill coordination separate from texture arenas, which can
 //! themselves request upload heaps.

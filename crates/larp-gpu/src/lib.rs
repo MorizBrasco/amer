@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! D3D12.X on host D3D12.
 //!
 //! D3D12.X records commands from code inlined into the title, which writes
@@ -18,6 +21,7 @@
 mod submitzones;
 mod submitahead;
 mod drivercache;
+pub(crate) mod packfile;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -117,9 +121,11 @@ mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+pub mod rr;
 mod rt;
 mod sampler;
 pub mod shader_cache;
+pub(crate) mod shader_cache_codec;
 pub mod shader_replace;
 pub mod sharpen;
 mod ui_half;

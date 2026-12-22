@@ -1,0 +1,25 @@
+AMER — Legal Notice & Attribution (GNU GPL v3.0, Section 7b)
+=============================================================
+
+Original Project & Launcher:
+  Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
+  Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+
+Upstream Foundation:
+  Built upon larpcity/larp (https://github.com/larpcity/larp),
+  licensed under the GNU General Public License v3.0 or later.
+  Full upstream and community contributor credits are listed in CREDITS.md.
+
+Mandatory Attribution Terms (GNU GPL v3.0, Sections 4, 5 & 7b):
+  Anyone who copies, forks, modifies, or redistributes AMER source code,
+  AMER Launcher (AmerLauncher.exe), AMER compiler/runtime modifications,
+  or compiled binaries derived from this repository MUST:
+  1. Preserve all copyright notices, license notices, and author attributions
+     for Moriz Brasco / AMER and upstream contributors (including this NOTICE
+     file, LICENSE, and CREDITS.md).
+  2. Clearly state any modifications made and the date of modification
+     (GPL v3.0 Section 5a).
+  3. Distribute any derivative work under the GNU General Public License
+     v3.0 or later with complete corresponding source code (GPL v3.0 Sections 5-6).
+  4. Not misrepresent modified or third-party forks as official AMER releases
+     by Moriz Brasco (GPL v3.0 Section 7c).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Rules for single programs, keyed by hash: what the general forms cannot give a program, and
 //! what in its console code justifies the exception. The title is never updated, so a program's
 //! code never changes and a rule here is for good. A rule belongs here when only that program
@@ -504,7 +507,13 @@ fn scoped_own_bits_digest() -> &'static [u8; 32] {
 
 fn scoped_sites_plan_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_SITES_PLAN)
+    DIGEST.get_or_init(|| {
+        let mut h = blake3::Hasher::new();
+        h.update(crate::SCOPED_SITES_DERIVE.as_bytes());
+        h.update(b"\0");
+        h.update(crate::SCOPED_SITES_LOCAL.as_bytes());
+        *h.finalize().as_bytes()
+    })
 }
 
 fn scoped_pairs_digest() -> &'static [u8; 32] {
@@ -702,6 +711,9 @@ fn rules_digest_with_scoped(
         if let Some(log) = tags.as_deref_mut() {
             log.push(7);
         }
+        if super::sites::nvapi_op98() && super::sites::has_vertex_consumers(h) {
+            f.u64(0x4e56_4f50_3938);
+        }
         push_tag!(11);
         f.bytes(scoped_rayquery);
         f.bytes(scoped_sites_plan);
@@ -853,8 +865,8 @@ mod tests {
         let scoped = crate::scoped_sources();
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
-        assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 5);
+        assert_eq!(scoped.len(), 9);
+        assert_eq!(aux.len(), 7);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");

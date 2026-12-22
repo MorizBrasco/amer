@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Hooks in the title's own code, placed before it runs: the table for
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
@@ -3336,14 +3339,38 @@ static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 static IS_MASTER_BUILD: AtomicBool = AtomicBool::new(false);
 static BVH_STRUCT_CLAMPED: AtomicBool = AtomicBool::new(false);
 
-fn rt_tune_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_PONGO_RT_TUNE").as_deref(),
-            Ok("0" | "off" | "false" | "no")
-        )
+fn rt_tune_env() -> Option<bool> {
+    static FLAG: OnceLock<Option<bool>> = OnceLock::new();
+    *FLAG.get_or_init(|| match std::env::var("LARP_PONGO_RT_TUNE").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO") => Some(false),
+        Some("1" | "on" | "ON" | "true" | "TRUE" | "yes" | "YES") => Some(true),
+        _ => None,
     })
+}
+
+fn rt_tune_on() -> bool {
+    rt_tune_env() != Some(false)
+}
+
+/// Decides whether `pongo_rt_tune` runtime clamps should run on the active GPU.
+/// - Explicit `LARP_PONGO_RT_TUNE=0|1` always wins.
+/// - Opt-in `LARP_TIER_A_TUNE=1` / `LARP_EXTREME_TUNE=1` always runs unless `LARP_PONGO_RT_TUNE=0`.
+/// - Default (`StockSafe` 300m BVH clamp): enabled ONLY on `<= 6 GiB` cards (`dedicated < 7 GiB`);
+///   `8 GiB+` and `12 GiB+` GPUs run 100% stock `1200m` BVH with zero 6 GB tuners.
+/// - Returns `None` if GPU VRAM is not yet initialized so the next hook call can decide cleanly.
+fn rt_tune_allowed_for_vram(flag: Option<bool>, dedicated_bytes: u64, tier: TuneTier) -> Option<bool> {
+    match flag {
+        Some(v) => Some(v),
+        None => {
+            if tier != TuneTier::StockSafe {
+                return Some(true);
+            }
+            if dedicated_bytes == 0 {
+                return None;
+            }
+            Some(dedicated_bytes < larp_gpu::cardmem::TINY_CARD_UNDER)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3448,15 +3475,30 @@ const NEW_REACTIVE_MASK_INIT: [u8; 6] = [0xFE, 0x05, 0x25, 0xF2, 0x4B, 0x02];
 /// Safe to call from `settings_applied` and idempotently from `settings_asked`
 /// until `bvh_mgr` initializes.
 fn apply_runtime_pongo_clamps(trigger: &str) {
-    if !IS_MASTER_BUILD.load(Ordering::Acquire) || !rt_tune_on() {
+    if !IS_MASTER_BUILD.load(Ordering::Acquire) {
         BVH_STRUCT_CLAMPED.store(true, Ordering::Release);
         return;
+    }
+    let tier = tune_tier();
+    let dedicated = larp_gpu::cardmem::dedicated_memory_bytes();
+    match rt_tune_allowed_for_vram(rt_tune_env(), dedicated, tier) {
+        None => return,
+        Some(false) => {
+            if !BVH_STRUCT_CLAMPED.swap(true, Ordering::AcqRel) {
+                tracing::info!(
+                    trigger,
+                    vram_mb = dedicated >> 20,
+                    "hook: pongo_rt_tune bypassed (100% stock 1200m BVH, zero 6 GB tuners on >= 8 GiB GPU or LARP_PONGO_RT_TUNE=0)"
+                );
+            }
+            return;
+        }
+        Some(true) => {}
     }
     let base = TITLE_BASE.load(Ordering::Acquire);
     if base == 0 {
         return;
     }
-    let tier = tune_tier();
     let extreme = tier == TuneTier::TierBExtreme;
     let legacy_tune = tier != TuneTier::StockSafe;
     let mut small_cull_ok = false;
@@ -3696,7 +3738,7 @@ pub fn pongo_rt_tune(blake3_hex: &str, base: usize) {
             sun_atlas,
             sun_atlas_ok = ok_sun,
             reactive_mask = ok_reactive,
-            "hook: pongo_rt_tune v4.4 Stock Series S visuals (all RT/IC/LOD params 100% Stock; 300m unreachable-BVH clamp only; LARP_TIER_A_TUNE=1 / LARP_EXTREME_TUNE=1 opt-in, LARP_PONGO_RT_TUNE=0 opt-out)"
+            "hook: pongo_rt_tune v4.4 armed (Stock visuals; 300m BVH clamp auto-gated strictly to <= 6 GiB GPUs, bypassed on >= 8 GiB)"
         );
         return;
     }
@@ -3844,11 +3886,106 @@ pub fn pongo_rt_tune(blake3_hex: &str, base: usize) {
     );
 }
 
+static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+
+static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+
+macro_rules! pop_density_hook {
+    ($name:ident, $orig:ident, $scale:ident) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "sub rsp, 0x20",
+                "call qword ptr [rip + {orig}]",
+                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
+                "add rsp, 0x20",
+                "popfq",
+                "ret",
+                orig = sym $orig,
+                scale = sym $scale,
+            )
+        }
+    };
+}
+
+pop_density_hook!(ped_desired_scale_hook, ORIG_PED_DESIRED_SCALE, HOOK_CROWD_CAP);
+pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);
+pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD);
+pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
+pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
+
+fn install_population_group(
+    specs: &[(&str, &larp_game::hooks::Function, usize, &AtomicUsize)],
+    mut place: impl FnMut(&str, &larp_game::hooks::Function, usize, &AtomicUsize) -> bool,
+) -> usize {
+    specs
+        .iter()
+        .take_while(|&&(name, f, hook, slot)| place(name, f, hook, slot))
+        .count()
+}
+
+/// Detours the title's population density getters in the image at `base` so
+/// the crowd and traffic density sliders adjust ambient spawns live (#2563).
+pub fn population(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
+        tracing::warn!("hook: none for this build (population): crowd/traffic sliders do nothing");
+        larp_hle::population::mark_hooked(false, false);
+        return;
+    };
+    let mut place = |name: &str, f: &larp_game::hooks::Function, hook: usize, slot: &AtomicUsize| -> bool {
+        // SAFETY: exact verified prologues in mapped image `base` before title execution starts.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, slot) } {
+            Ok(()) => {
+                tracing::debug!("hook: {name} at title+{:#x}", f.rva);
+                true
+            }
+            Err(e) => {
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
+                false
+            }
+        }
+    };
+    let crowd_specs = [
+        ("ped desired scale", &p.ped_desired_scale, ped_desired_scale_hook as *const () as usize, &ORIG_PED_DESIRED_SCALE),
+        ("ped density", &p.ped_density, ped_density_hook as *const () as usize, &ORIG_PED_DENSITY),
+        ("ped scenario density", &p.ped_scenario_density, ped_scenario_density_hook as *const () as usize, &ORIG_PED_SCENARIO_DENSITY),
+    ];
+    let traffic_specs = [
+        ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
+        ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
+    ];
+    let crowd_placed = install_population_group(&crowd_specs, &mut place);
+    let traffic_placed = install_population_group(&traffic_specs, &mut place);
+    let (crowd_ok, traffic_ok) = (crowd_placed == crowd_specs.len(), traffic_placed == traffic_specs.len());
+    if !crowd_ok {
+        tracing::warn!(
+            "hook: crowd population hooks incomplete ({crowd_placed} of {} placed); crowd_density stays at 1.0",
+            crowd_specs.len()
+        );
+    }
+    if !traffic_ok {
+        tracing::warn!(
+            "hook: traffic population hooks incomplete ({traffic_placed} of {} placed); traffic_density stays at 1.0",
+            traffic_specs.len()
+        );
+    }
+    larp_hle::population::mark_hooked(crowd_ok, traffic_ok);
+    larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ALIAS_PAGES, NEW_REACTIVE_MASK_INIT, OLD_REACTIVE_MASK_INIT, RVA_REACTIVE_MASK_INIT, TuneTier,
         map_upscaler_mode, parse_reactive_mask, parse_sun_atlas, parse_tune_tier,
+        rt_tune_allowed_for_vram,
     };
 
     #[test]
@@ -3915,5 +4052,16 @@ mod tests {
             assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
             assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
         }
+    }
+
+    #[test]
+    fn pongo_rt_tune_is_strictly_gated_to_6gb_cards_by_default() {
+        assert_eq!(rt_tune_allowed_for_vram(None, 0, TuneTier::StockSafe), None);
+        assert_eq!(rt_tune_allowed_for_vram(None, 6 << 30, TuneTier::StockSafe), Some(true));
+        assert_eq!(rt_tune_allowed_for_vram(None, 8 << 30, TuneTier::StockSafe), Some(false));
+        assert_eq!(rt_tune_allowed_for_vram(None, 12 << 30, TuneTier::StockSafe), Some(false));
+        assert_eq!(rt_tune_allowed_for_vram(Some(false), 6 << 30, TuneTier::StockSafe), Some(false));
+        assert_eq!(rt_tune_allowed_for_vram(Some(true), 8 << 30, TuneTier::StockSafe), Some(true));
+        assert_eq!(rt_tune_allowed_for_vram(None, 8 << 30, TuneTier::TierA), Some(true));
     }
 }

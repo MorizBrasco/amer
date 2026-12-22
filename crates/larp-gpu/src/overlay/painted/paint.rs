@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 // Ported from the author's own panels for VIctory and Darner (their `hud.rs`): the palette.
 //! What a painted panel is drawn from: the figures of the moment ([`Snapshot`]) and the palette.
 

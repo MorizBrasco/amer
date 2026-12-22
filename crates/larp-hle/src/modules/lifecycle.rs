@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The title's life cycle. A console title is never told it is closing:
 //! quitting it or launching a new game first suspends it (its suspend
 //! routines run, and it has a second to save) and then ends the process.
@@ -343,7 +346,8 @@ extern "system" fn window_proc(
         return 0;
     }
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
-        return 0;
+        // DefWindowProc asks the parent first and honors its cursor only on TRUE.
+        return isize::from(message == wm::WM_SETCURSOR);
     }
     let title = {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
@@ -471,6 +475,17 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    // Flush LLVM PGO profile counters before TerminateProcess bypasses atexit().
+    #[allow(unexpected_cfgs)]
+    #[cfg(larp_pgo_gen)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: provided by clang_rt.profile during `-C profile-generate` builds.
+        let rc = unsafe { __llvm_profile_write_file() };
+        tracing::info!(rc, "pgo: flushed LLVM profile data before process termination");
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

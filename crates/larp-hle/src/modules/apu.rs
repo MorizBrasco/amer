@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The console's audio decoder (`xapu.dll`): Opus packets in, float PCM out,
 //! and its sample-rate converter (Opus decoded then converted, or float PCM
 //! converted), driven by a pitch that ramps toward a target.

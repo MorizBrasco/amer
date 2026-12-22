@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The decoded-result store: the bytes a BCPack request with a file source
 //! decoded to, kept across runs so that the same request again is a read
 //! of the store and a copy, with no inflate and no BCPack decode.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The console's audio DSP (`chad.dll`): streams that convolve blocks of
 //! float samples with an impulse response (reverb), or run other block
 //! transforms, on a coprocessor.

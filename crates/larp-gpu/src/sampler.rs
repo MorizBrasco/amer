@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Samplers as the host describes them, from the console's sampler
 //! description (`CreateSamplerX`), which names the hardware's sampler
 //! fields. (Immediate samplers in shader code come decoded with the

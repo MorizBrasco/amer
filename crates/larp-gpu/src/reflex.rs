@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Reflex (NVIDIA's low latency mode): the driver holds the title's update
 //! thread at the start of a game tick until the card can take the frame that
 //! tick makes, so the frame's input is read as late as it can be and no

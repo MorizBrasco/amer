@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The settings menu over the game: toggled with F10, driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
@@ -496,6 +499,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.open = true;
             super::set_menu_open(true);
+            #[cfg(windows)]
+            mouse::on_settings_opened();
             s.menu.swallow = None;
             show(s);
         }
@@ -540,6 +545,8 @@ pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
+    #[cfg(windows)]
+    mouse::on_settings_closed();
     s.menu.edit = None;
     s.menu.rebind = None;
     s.menu.rebind_swallow = None;

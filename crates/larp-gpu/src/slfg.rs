@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! DLSS Frame Generation and Reflex through NVIDIA Streamline: the second
 //! frame generation backend, ported from Darner (`darner-gpu::streamline`,
 //! its Linux/NVIDIA fork "ultimate"), where it is the path that shows
@@ -70,14 +73,44 @@ macro_rules! once {
     }};
 }
 
+/// Whether `LARP_FRAME_GENERATOR` explicitly asks for a non-DLSS generator
+/// (`fsr`, `mvfg`, `ditto`, `xess`) that Streamline DLSS-G must never hijack.
+fn generator_excludes_streamline(raw: Option<&str>) -> bool {
+    let Some(t) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(
+        t.to_ascii_lowercase().as_str(),
+        "fsr" | "2" | "mvfg" | "3" | "ditto" | "dittosr" | "4" | "xess" | "5"
+    )
+}
+
+/// Whether `LARP_FG_BACKEND` explicitly asked for larp's own `ngx` path.
+fn asks_ngx(value: Option<&std::ffi::OsStr>) -> bool {
+    let backends = ["ngx", "streamline", "sl"];
+    matches!(larp_core::switch::word_in("LARP_FG_BACKEND", value, &backends), Some("ngx"))
+}
+
 /// Whether DLSS frame generation goes through Streamline: only with
 /// `LARP_FG_BACKEND=streamline` (or `sl`), or when `larp run` picked it for
-/// MFG Unlocker ([`prefer`]). Else larp's own NGX path, on Windows and
-/// under Wine alike.
+/// MFG Unlocker ([`prefer`]), and NEVER when a non-DLSS generator (`mvfg`,
+/// `fsr`, `ditto`, `xess`) or explicit `LARP_FG_BACKEND=ngx` was requested.
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = asks_streamline(std::env::var_os("LARP_FG_BACKEND").as_deref());
+        let gen_env = std::env::var("LARP_FRAME_GENERATOR").ok();
+        if generator_excludes_streamline(gen_env.as_deref()) {
+            tracing::info!(
+                generator = gen_env.as_deref().unwrap_or(""),
+                "frame generation: Streamline skipped because LARP_FRAME_GENERATOR uses larp's own backend"
+            );
+            return false;
+        }
+        let raw_backend = std::env::var_os("LARP_FG_BACKEND");
+        if asks_ngx(raw_backend.as_deref()) {
+            return false;
+        }
+        let on = asks_streamline(raw_backend.as_deref());
         if on {
             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
         }

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 use std::cell::RefCell;
 use std::fs;
 
@@ -564,4 +567,170 @@ fn only_pipeline_workers_wait_for_room_and_queue_cap_scales_with_commit() {
     assert_eq!(queue_cap(Some(64 * GIB)), QUEUE_CAP);
     assert_eq!(queue_cap(Some(GIB)), GIB / 8);
     assert_eq!(queue_cap(Some(0)), QUEUE_FLOOR);
+}
+
+#[test]
+fn shader_output_digest_is_deterministic_and_sensitive_to_every_semantic_field() {
+    use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, UserData};
+    use larp_shader::resource::RootIndexedView;
+    use larp_shader::{HwStage, RootType};
+
+    let base = || HostShader {
+        stage: HwStage::Cs,
+        dxil: vec![0x44, 0x58, 0x42, 0x43, 0x01, 0x02, 0x03, 0x04],
+        user_data: vec![UserData {
+            index: 0,
+            slot: 1,
+            root: RootType::Table,
+            dword: 2,
+        }],
+        samplers: vec![[1, 2, 3, 4]],
+        static_samplers: vec![StaticSampler {
+            filter: 0x15,
+            address: [1, 1, 1],
+            mip_lod_bias: 0.0,
+            max_anisotropy: 16,
+            comparison: 0,
+            border: 0,
+            min_lod: 0.0,
+            max_lod: 1000.0,
+        }],
+        root_cbvs: vec![0],
+        root_srvs: vec![1],
+        root_uavs: vec![2],
+        root_indexed_views: vec![RootIndexedView {
+            table_slot: 1,
+            constant_slot: 0,
+            constant_dword: 4,
+            byte_offset: 32,
+            shift: 2,
+        }],
+        half_views: vec![(1, 3)],
+        half_accesses: 2,
+        lds_meetings: [4, 1],
+        constant_reads: vec![(1, 0, 64, 0)],
+        slot_views: vec![(1, 5)],
+        direct_constants: vec![DirectConstant {
+            root_slot: 128,
+            table_param: 1,
+            entry: 0,
+            end: 64,
+        }],
+    };
+
+    let s = base();
+    let d0 = shader_output_digest(&s, &s.dxil);
+    assert_eq!(d0, shader_output_digest(&base(), &s.dxil), "identical output must produce identical digest");
+
+    // 1-byte DXIL mutation must produce a distinct digest.
+    let mut flipped_dxil = s.dxil.clone();
+    flipped_dxil[4] ^= 0x01;
+    assert_ne!(d0, shader_output_digest(&s, &flipped_dxil), "1-byte DXIL flip must change digest");
+
+    // Every semantic metadata field mutation must produce a distinct digest.
+    let mut seen = std::collections::HashSet::from([d0]);
+    let mutations: [(&str, fn(&mut HostShader)); 15] = [
+        ("stage", |x| x.stage = HwStage::Ps),
+        ("user_data", |x| x.user_data[0].dword += 1),
+        ("user_data_root", |x| x.user_data[0].root = RootType::Other(7)),
+        ("samplers", |x| x.samplers[0][3] ^= 1),
+        ("static_samplers_filter", |x| x.static_samplers[0].filter += 1),
+        ("static_samplers_lod", |x| x.static_samplers[0].mip_lod_bias = -0.5),
+        ("root_cbvs", |x| x.root_cbvs.push(3)),
+        ("root_srvs", |x| x.root_srvs.push(4)),
+        ("root_uavs", |x| x.root_uavs.push(5)),
+        ("root_indexed_views", |x| x.root_indexed_views[0].byte_offset += 4),
+        ("half_views", |x| x.half_views[0].1 += 1),
+        ("half_accesses", |x| x.half_accesses += 1),
+        ("lds_meetings", |x| x.lds_meetings[0] += 1),
+        ("constant_reads", |x| x.constant_reads[0].2 += 16),
+        ("slot_views", |x| x.slot_views[0].1 += 1),
+    ];
+    for (label, mutate) in mutations {
+        let mut m = base();
+        mutate(&mut m);
+        let d = shader_output_digest(&m, &m.dxil);
+        assert!(seen.insert(d), "mutating {label} collided with an existing output digest");
+    }
+    let mut m_direct = base();
+    m_direct.direct_constants[0].end += 16;
+    assert!(
+        seen.insert(shader_output_digest(&m_direct, &m_direct.dxil)),
+        "mutating direct_constants collided with an existing output digest"
+    );
+}
+
+#[test]
+fn blobs_name_and_vicblob1_header_remain_backward_compatible() {
+    // Unchanged DXIL + root + state yields identical PSO blob name; 1-byte DXIL change yields distinct name.
+    let root = b"root-sig-bytes";
+    let dxil_a = b"DXBC\x01\x02\x03\x04";
+    let dxil_b = b"DXBC\x01\x02\x03\x05";
+    let state = "blend=default targets=1";
+    let n1 = name("compute", root, &[dxil_a], "");
+    let n2 = name("compute", root, &[dxil_a], "");
+    let n3 = name("compute", root, &[dxil_b], "");
+    let n4 = name("graphics", root, &[dxil_a], state);
+    assert_eq!(n1, n2);
+    assert_eq!(n1.len(), 32);
+    assert_ne!(n1, n3);
+    assert_ne!(n1, n4);
+
+    // Existing VICBLOB1 header layout stays 32 bytes: 8B magic + 8B u64 len + 16B blake3 prefix.
+    let hdr = header(BLOB_A);
+    assert_eq!(hdr.len(), HEADER);
+    assert_eq!(&hdr[..8], b"VICBLOB1");
+    assert_eq!(u64::from_le_bytes(hdr[8..16].try_into().unwrap()), BLOB_A.len() as u64);
+    assert_eq!(&hdr[16..], &blake3::hash(BLOB_A).as_bytes()[..16]);
+}
+
+#[test]
+fn packfile_store_roundtrip_and_legacy_loose_fallback() {
+    let scratch = Scratch::new();
+    let legacy_name = "0a112233445566778899aabbccddeeff";
+    let packed_name = "1b112233445566778899aabbccddeeff";
+
+    // Create a store directory and pre-populate a legacy loose VICBLOB1 file.
+    let seed = Store::new_with_pack(&scratch.0, Scope::NativeWindows(Some(A)), CAP, true);
+    let dir = seed.entries.as_deref().unwrap().to_path_buf();
+    write(&dir, legacy_name, BLOB_A, false);
+    let legacy_path = path_of(&dir, legacy_name);
+    let legacy_raw_before = fs::read(&legacy_path).unwrap();
+
+    // 1. Pack-enabled store recognizes and serves legacy loose file without touching it.
+    assert!(seed.on_disk(legacy_name));
+    match read(&seed, legacy_name) {
+        Found::Blob(b) => assert_eq!(&*b, BLOB_A),
+        _ => panic!("expected legacy loose blob hit"),
+    }
+    assert_eq!(fs::read(&legacy_path).unwrap(), legacy_raw_before);
+
+    // 2. Writing a new entry stores it in the packfile (not as a loose file).
+    write_entry(&dir, seed.pack.as_deref(), packed_name, BLOB_B, false);
+    assert!(seed.on_disk(packed_name));
+    assert!(!path_of(&dir, packed_name).exists());
+
+    // 3. Reopening the store loads the packfile index and serves both entries.
+    let reopened = Store::new_with_pack(&scratch.0, Scope::NativeWindows(Some(A)), CAP, true);
+    assert!(reopened.on_disk(legacy_name));
+    assert!(reopened.on_disk(packed_name));
+    match read(&reopened, packed_name) {
+        Found::Blob(b) => assert_eq!(&*b, BLOB_B),
+        _ => panic!("expected packed blob hit after reopen"),
+    }
+
+    // 4. Corrupting the packed record returns Found::Damaged cleanly (never bad bytes).
+    let shard_path = reopened
+        .pack
+        .as_ref()
+        .unwrap()
+        .shard_path(crate::packfile::shard_for_key(packed_name));
+    let mut raw = fs::read(&shard_path).unwrap();
+    let last = raw.len() - 1;
+    raw[last] ^= 0x01;
+    fs::write(&shard_path, &raw).unwrap();
+    let after_flip = Store::new_with_pack(&scratch.0, Scope::NativeWindows(Some(A)), CAP, true);
+    assert!(matches!(read(&after_flip, packed_name), Found::Damaged));
+    // Legacy loose entry remains 100% intact.
+    assert_eq!(fs::read(&legacy_path).unwrap(), legacy_raw_before);
 }

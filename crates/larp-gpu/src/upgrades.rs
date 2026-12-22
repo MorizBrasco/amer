@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
+// Per GNU GPL v3.0 (Sections 4, 5 & 7b), copies and forks must preserve this notice.
 //! Per-upgrade ON/OFF switches for the local `amer-modern-upg1` build.
 //!
 //! The AMER launcher clears `LARP_*` from the environment, so the switches

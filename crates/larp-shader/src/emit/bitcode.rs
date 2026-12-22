@@ -1,5 +1,8 @@
-//! A DXIL module and its LLVM 3.7 bitcode, written with unabbreviated
-//! records only (the format DXIL fixes; codes from LLVM's `LLVMBitCodes.h`).
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
+//! A DXIL module and its LLVM 3.7 bitcode, written with compact
+//! `DEFINE_ABBREV` abbreviations (codes from LLVM's `LLVMBitCodes.h`).
 //!
 //! Values are symbolic while the module is built ([`V`]) and numbered when
 //! it is written: functions, then constants (all at module level), then the
@@ -10,6 +13,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
 mod pairs;
+pub(crate) mod verify;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -214,7 +218,7 @@ pub(crate) mod pred {
 }
 
 #[derive(Debug, Clone)]
-enum Op {
+pub(crate) enum Op {
     Bin(Bin, V, V),
     Cast(Cast, V),
     Cmp(u8, V, V),
@@ -911,6 +915,34 @@ impl Module {
         }
     }
 
+    /// The raw IEEE-754 bits of an f16 constant (unwrapping `bitcast` and `trunc` from
+    /// `i32`/`i16`); `None` for anything else.
+    pub fn half_k(&self, mut v: V) -> Option<u16> {
+        loop {
+            match v {
+                V::Const(i) => {
+                    return match self.consts[i as usize].1 {
+                        Const::Half(bits) => Some(bits),
+                        Const::Int(bits)
+                            if matches!(
+                                self.types[self.consts[i as usize].0.0 as usize],
+                                TypeDef::Int(16 | 32)
+                            ) =>
+                        {
+                            Some(bits as u16)
+                        }
+                        _ => None,
+                    };
+                }
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast | Cast::Trunc, inner) => v = inner,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+
     #[cfg(all(test, windows))]
     pub(super) fn typed_buffer_accesses(&self) -> impl Iterator<Item = (&str, [i64; 2], Option<i64>)> {
         self.insts.iter().filter_map(move |inst| {
@@ -1037,6 +1069,180 @@ impl Module {
             self.globals[n as usize].init = Some(i);
         }
         g
+    }
+
+    /// Resizes an array global (e.g. `@exch` in `addrspace(3)`) to `[new_len x elem]`
+    /// and updates its pointer type and every `Op::Gep` instruction indexing it.
+    pub(crate) fn resize_global_array(&mut self, global: V, new_len: u32) {
+        let V::Global(gid) = global else {
+            panic!("resize_global_array of non-global")
+        };
+        let (old_ty, space) = {
+            let g = &self.globals[gid as usize];
+            (g.ty, g.space)
+        };
+        let TypeDef::Array(old_len, elem) = self.types[old_ty.0 as usize] else {
+            panic!("resize_global_array of non-array global")
+        };
+        if old_len == new_len {
+            return;
+        }
+        let new_arr = self.array(new_len, elem);
+        let new_ptr = self.ptr_in(new_arr, space);
+        {
+            let g = &mut self.globals[gid as usize];
+            g.ty = new_arr;
+            g.ptr = new_ptr;
+        }
+        for inst in &mut self.insts {
+            if let Op::Gep(ty, ptr, _) = &mut inst.op
+                && *ptr == global
+            {
+                *ty = new_arr;
+            }
+        }
+    }
+
+    /// Provable power-of-2 byte alignment of an integer value `v`, capped at 16
+    /// (returns one of `1, 2, 4, 8, 16`).
+    pub(crate) fn known_align(&self, v: V, depth: u32) -> u32 {
+        self.known_align_inner(v, depth, &mut Vec::new()).min(16)
+    }
+
+    /// A naturally aligned span of up to sixteen dwords cannot cross
+    /// a 64 KiB directory page, even at the end of the address space.
+    pub(crate) fn single_page(&self, lo: V, words: u8) -> bool {
+        let bytes = 4 * u32::from(words);
+        if let Some((32, address)) = self.int_k(lo) {
+            return (address & 0xffff) + u64::from(bytes) <= 65536;
+        }
+        self.known_align_inner(lo, 12, &mut Vec::new()) >= bytes
+    }
+
+    fn known_align_inner(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> u32 {
+        if let Some((_, k)) = self.int_k(v) {
+            return if k == 0 {
+                64
+            } else {
+                1u32 << k.trailing_zeros().min(6)
+            };
+        }
+        if depth == 0 {
+            return 1;
+        }
+        let V::Inst(idx) = v else {
+            return 1;
+        };
+        let next = depth - 1;
+        match &self.insts[idx as usize].op {
+            Op::Bin(Bin::Shl, x, y) => match self.int_k(*y) {
+                Some((_, s)) => {
+                    let s = (s.min(6)) as u32;
+                    let base = self.known_align_inner(*x, next, visiting);
+                    (base << s).min(64)
+                }
+                None => self.known_align_inner(*x, next, visiting),
+            },
+            Op::Bin(Bin::And, x, y) => self
+                .known_align_inner(*x, next, visiting)
+                .max(self.known_align_inner(*y, next, visiting)),
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, x, y) => self
+                .known_align_inner(*x, next, visiting)
+                .min(self.known_align_inner(*y, next, visiting)),
+            Op::Bin(Bin::Mul, x, y) => {
+                let a = self.known_align_inner(*x, next, visiting);
+                let b = self.known_align_inner(*y, next, visiting);
+                a.saturating_mul(b).min(64)
+            }
+            Op::Select(_, x, y) => self
+                .known_align_inner(*x, next, visiting)
+                .min(self.known_align_inner(*y, next, visiting)),
+            Op::Phi(inc) => {
+                if inc.is_empty() || visiting.contains(&idx) {
+                    return 1;
+                }
+                visiting.push(idx);
+                let mut best = 64u32;
+                for &(val, _) in inc {
+                    best = best.min(self.known_align_inner(val, next, visiting));
+                    if best <= 1 {
+                        break;
+                    }
+                }
+                visiting.pop();
+                best
+            }
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && matches!(self.int_value(args[0]), Some(39 | 40)) =>
+            {
+                self.known_align_inner(args[1], next, visiting)
+                    .min(self.known_align_inner(args[2], next, visiting))
+            }
+            _ => 1,
+        }
+    }
+
+    /// Split the completed entry prologue only after all entry values have
+    /// been emitted. The original atomic's users now see the reconverged phi.
+    pub fn guard_wave_counter(&mut self, ptr: V, old: V, reserve: V) -> Result<(), &'static str> {
+        let V::Inst(id) = old else {
+            return Err("wave counter reservation is not an instruction");
+        };
+        let Some(entry) = self.blocks.first() else {
+            return Err("module has no entry block");
+        };
+        let Some(init) = entry.body.iter().position(|&i| {
+            matches!(self.insts[i as usize].op, Op::Store(p, _) if p == ptr)
+        }) else {
+            return Err("wave counter initialization missing from entry block");
+        };
+        let Some(rel_at) = entry.body[init + 1..].iter().position(|&i| i == id) else {
+            return Err("wave counter reservation missing after initialization");
+        };
+        let at = init + 1 + rel_at;
+        let body = &mut self.blocks[0].body;
+        let mut rest = body.split_off(init);
+        let tail = rest.split_off(at - init + 1);
+        rest.pop();
+        let store = rest.remove(0);
+        let clear = self.new_block();
+        let sync = self.new_block();
+        let take = self.new_block();
+        let join = self.new_block();
+        let zero = self.i32(0);
+        let ty = self.int(32);
+        let ft = self.func_ty(ty, vec![ty]);
+        self.ptr(ft);
+        let f = self.function("dx.op.flattenedThreadIdInGroup.i32", ft, Some(Attr::ReadNone), false);
+        let code = self.i32(96);
+        let thread = self.call(0, f, vec![code]);
+        let leader = self.cmp(0, pred::EQ, thread, zero);
+        self.blocks[join].term = self.blocks[0].term.take();
+        self.terminate(0, Term::CondBr(leader, clear, sync));
+        self.blocks[clear].body.push(store);
+        self.terminate(clear, Term::Br(sync));
+        self.blocks[sync].body = rest;
+        self.terminate(sync, Term::CondBr(reserve, take, join));
+        let op = self.insts[id as usize].op.clone();
+        let ticket = self.push(take, ty, op);
+        self.terminate(take, Term::Br(join));
+        for &next in successors(self.blocks[join].term).iter() {
+            for &i in &self.blocks[next].phis {
+                if let Op::Phi(edges) = &mut self.insts[i as usize].op {
+                    for (_, from) in edges {
+                        if *from == 0 {
+                            *from = join;
+                        }
+                    }
+                }
+            }
+        }
+        self.insts[id as usize].op = Op::Phi(vec![(zero, sync), (ticket, take)]);
+        self.blocks[join].phis.push(id);
+        self.blocks[join].body = tail;
+        Ok(())
     }
 
     pub fn new_block(&mut self) -> usize {
@@ -1745,18 +1951,50 @@ impl Module {
     }
 
     pub fn write(&self) -> Vec<u8> {
+        self.write_impl::<true>()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_unabbreviated(&self) -> Vec<u8> {
+        self.write_impl::<false>()
+    }
+
+    fn write_impl<const ABBREVS: bool>(&self) -> Vec<u8> {
+        use AbbrevOp::{Array, Char6, Fixed, Literal, Vbr};
+
         let est_words = self
             .insts
             .len()
-            .saturating_mul(4)
+            .saturating_mul(3)
             .saturating_add(self.consts.len().saturating_mul(2))
-            .saturating_add(self.mds.len().saturating_mul(4))
+            .saturating_add(self.mds.len().saturating_mul(3))
             .saturating_add(256);
         let mut w = Writer::with_capacity(est_words);
         // Reusable scratch buffer for variable-length records across all blocks.
         let mut r: Vec<u64> = Vec::with_capacity(16);
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);
+        let ab_func = if ABBREVS {
+            w.define_abbrev(&[
+                Literal(8),
+                Vbr(5),
+                Literal(0),
+                Fixed(1),
+                Literal(0),
+                Fixed(3),
+                Literal(0),
+                Literal(0),
+                Literal(0),
+                Literal(0),
+                Literal(0),
+                Literal(0),
+                Literal(0),
+                Literal(0),
+                Literal(0),
+            ])
+        } else {
+            0
+        };
         w.record(1, &[1]); // VERSION: relative value ids
 
         // Attribute groups 1-4 and one list per group.
@@ -1781,7 +2019,17 @@ impl Module {
         }
         w.exit();
 
-        w.enter(TYPE_BLOCK, 4);
+        w.enter(TYPE_BLOCK, if ABBREVS { 3 } else { 4 });
+        let (ab_ptr, ab_struct_name, ab_struct_named, ab_func_ty) = if ABBREVS {
+            (
+                w.define_abbrev(&[Literal(8), Vbr(5), Vbr(4)]),
+                w.define_abbrev(&[Literal(19), Array, Char6]),
+                w.define_abbrev(&[Literal(20), Literal(0), Array, Vbr(5)]),
+                w.define_abbrev(&[Literal(21), Literal(0), Vbr(5), Array, Vbr(5)]),
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
         w.record(1, &[self.types.len() as u64]);
         for t in &self.types {
             match t {
@@ -1790,25 +2038,58 @@ impl Module {
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Half => w.record(10, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
-                TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
-                TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
-                TypeDef::Struct(name, fields) => {
-                    r.clear();
-                    r.push(0);
-                    r.extend(fields.iter().map(|f| u64::from(f.0)));
-                    match name {
-                        Some(n) => {
-                            w.record_bytes(19, &[], n.as_bytes());
-                            w.record(20, &r);
-                        }
-                        None => w.record(18, &r),
+                TypeDef::Ptr(p, space) => {
+                    if ABBREVS {
+                        w.emit(ab_ptr, 3);
+                        w.vbr(u64::from(p.0), 5);
+                        w.vbr(u64::from(*space), 4);
+                    } else {
+                        w.record(8, &[u64::from(p.0), u64::from(*space)]);
                     }
                 }
+                TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
+                TypeDef::Struct(name, fields) => match name {
+                    Some(n) => {
+                        if ABBREVS && is_char6(n.as_bytes()) {
+                            w.emit(ab_struct_name, 3);
+                            w.emit_char6_array(n.as_bytes());
+                        } else {
+                            w.record_bytes(19, &[], n.as_bytes());
+                        }
+                        if ABBREVS {
+                            w.emit(ab_struct_named, 3);
+                            w.vbr(fields.len() as u64, 6);
+                            for f in fields {
+                                w.vbr(u64::from(f.0), 5);
+                            }
+                        } else {
+                            r.clear();
+                            r.push(0);
+                            r.extend(fields.iter().map(|f| u64::from(f.0)));
+                            w.record(20, &r);
+                        }
+                    }
+                    None => {
+                        r.clear();
+                        r.push(0);
+                        r.extend(fields.iter().map(|f| u64::from(f.0)));
+                        w.record(18, &r);
+                    }
+                },
                 TypeDef::Func(ret, params) => {
-                    r.clear();
-                    r.extend([0, u64::from(ret.0)]);
-                    r.extend(params.iter().map(|p| u64::from(p.0)));
-                    w.record(21, &r);
+                    if ABBREVS {
+                        w.emit(ab_func_ty, 3);
+                        w.vbr(u64::from(ret.0), 5);
+                        w.vbr(params.len() as u64, 6);
+                        for p in params {
+                            w.vbr(u64::from(p.0), 5);
+                        }
+                    } else {
+                        r.clear();
+                        r.extend([0, u64::from(ret.0)]);
+                        r.extend(params.iter().map(|p| u64::from(p.0)));
+                        w.record(21, &r);
+                    }
                 }
             }
         }
@@ -1849,47 +2130,98 @@ impl Module {
             // [type, cc, isproto, linkage, paramattr, align, section,
             // visibility, gc, unnamed_addr, prologue, dllstorage, comdat, prefix]
             let attr = f.attr.map_or(0, |a| a as u64);
-            w.record(
-                8,
-                &[
-                    u64::from(f.ty.0),
-                    0,
-                    u64::from(!f.body),
-                    0,
-                    attr,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-            );
+            if ABBREVS {
+                w.emit(ab_func, 3);
+                w.vbr(u64::from(f.ty.0), 5);
+                w.emit(u64::from(!f.body), 1);
+                w.emit(attr, 3);
+            } else {
+                w.record(
+                    8,
+                    &[
+                        u64::from(f.ty.0),
+                        0,
+                        u64::from(!f.body),
+                        0,
+                        attr,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                );
+            }
         }
 
         // Value ids: globals, functions, constants, instructions.
         let globals = self.globals.len() as u32;
         let funcs = globals + self.funcs.len() as u32;
         let const_id = |i: u32| u64::from(funcs + i);
-        w.enter(CONSTANTS_BLOCK, 4);
+        w.enter(CONSTANTS_BLOCK, if ABBREVS { 3 } else { 4 });
+        let (ab_settype, ab_int, ab_float, ab_agg) = if ABBREVS {
+            (
+                w.define_abbrev(&[Literal(1), Vbr(5)]),
+                w.define_abbrev(&[Literal(4), Vbr(8)]),
+                w.define_abbrev(&[Literal(6), Fixed(32)]),
+                w.define_abbrev(&[Literal(7), Array, Vbr(6)]),
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
         let mut current = None;
         for (ty, c) in &self.consts {
             if current != Some(*ty) {
-                w.record(1, &[u64::from(ty.0)]);
+                if ABBREVS {
+                    w.emit(ab_settype, 3);
+                    w.vbr(u64::from(ty.0), 5);
+                } else {
+                    w.record(1, &[u64::from(ty.0)]);
+                }
                 current = Some(*ty);
             }
             match c {
                 Const::Undef => w.record(3, &[]),
-                Const::Int(v) => w.record(4, &[signed(*v)]),
-                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
-                Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
+                Const::Int(v) => {
+                    if ABBREVS {
+                        w.emit(ab_int, 3);
+                        w.vbr(signed(*v), 8);
+                    } else {
+                        w.record(4, &[signed(*v)]);
+                    }
+                }
+                Const::Half(bits) => {
+                    if ABBREVS {
+                        w.emit(ab_float, 3);
+                        w.emit(u64::from(*bits), 32);
+                    } else {
+                        w.record(6, &[u64::from(*bits)]);
+                    }
+                }
+                Const::Float(bits) => {
+                    if ABBREVS {
+                        w.emit(ab_float, 3);
+                        w.emit(u64::from(*bits), 32);
+                    } else {
+                        w.record(6, &[u64::from(*bits)]);
+                    }
+                }
                 Const::Aggregate(ids) => {
-                    r.clear();
-                    r.extend(ids.iter().map(|&i| const_id(i)));
-                    w.record(7, &r);
+                    if ABBREVS {
+                        w.emit(ab_agg, 3);
+                        w.vbr(ids.len() as u64, 6);
+                        for &i in ids {
+                            w.vbr(const_id(i), 6);
+                        }
+                    } else {
+                        r.clear();
+                        r.extend(ids.iter().map(|&i| const_id(i)));
+                        w.record(7, &r);
+                    }
                 }
             }
         }
@@ -1986,14 +2318,52 @@ impl Module {
         };
 
         w.enter(METADATA_BLOCK, 3);
+        let (ab_md_str_c6, ab_md_str_f8, ab_md_val, ab_md_node) = if ABBREVS {
+            (
+                w.define_abbrev(&[Literal(1), Array, Char6]),
+                w.define_abbrev(&[Literal(1), Array, Fixed(8)]),
+                w.define_abbrev(&[Literal(2), Vbr(5), Vbr(6)]),
+                w.define_abbrev(&[Literal(3), Array, Vbr(6)]),
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
         for m in &self.mds {
             match m {
-                MdDef::Str(s) => w.record_bytes(1, &[], s.as_bytes()),
-                MdDef::Value(ty, v) => w.record(2, &[u64::from(ty.0), u64::from(abs(*v))]),
+                MdDef::Str(s) => {
+                    if ABBREVS {
+                        if is_char6(s.as_bytes()) {
+                            w.emit(ab_md_str_c6, 3);
+                            w.emit_char6_array(s.as_bytes());
+                        } else {
+                            w.emit(ab_md_str_f8, 3);
+                            w.emit_fixed8_array(s.as_bytes());
+                        }
+                    } else {
+                        w.record_bytes(1, &[], s.as_bytes());
+                    }
+                }
+                MdDef::Value(ty, v) => {
+                    if ABBREVS {
+                        w.emit(ab_md_val, 3);
+                        w.vbr(u64::from(ty.0), 5);
+                        w.vbr(u64::from(abs(*v)), 6);
+                    } else {
+                        w.record(2, &[u64::from(ty.0), u64::from(abs(*v))]);
+                    }
+                }
                 MdDef::Node(ops) => {
-                    r.clear();
-                    r.extend(ops.iter().map(|o| o.map_or(0, |m| u64::from(m.0) + 1)));
-                    w.record(3, &r);
+                    if ABBREVS {
+                        w.emit(ab_md_node, 3);
+                        w.vbr(ops.len() as u64, 6);
+                        for o in ops {
+                            w.vbr(o.map_or(0, |m| u64::from(m.0) + 1), 6);
+                        }
+                    } else {
+                        r.clear();
+                        r.extend(ops.iter().map(|o| o.map_or(0, |m| u64::from(m.0) + 1)));
+                        w.record(3, &r);
+                    }
                 }
             }
         }
@@ -2006,6 +2376,11 @@ impl Module {
         w.exit();
         // The metadata kinds an LLVM 3.7 module declares, as DXC writes them.
         w.enter(METADATA_BLOCK, 3);
+        let ab_md_kind = if ABBREVS {
+            w.define_abbrev(&[Literal(6), Vbr(4), Array, Char6])
+        } else {
+            0
+        };
         for (id, kind) in [
             "dbg",
             "tbaa",
@@ -2025,18 +2400,83 @@ impl Module {
         .into_iter()
         .enumerate()
         {
-            w.record_bytes(6, &[id as u64], kind.as_bytes());
+            if ABBREVS {
+                w.emit(ab_md_kind, 3);
+                w.vbr(id as u64, 4);
+                w.emit_char6_array(kind.as_bytes());
+            } else {
+                w.record_bytes(6, &[id as u64], kind.as_bytes());
+            }
         }
         w.exit();
 
-        w.enter(VALUE_SYMTAB_BLOCK, 4);
+        w.enter(VALUE_SYMTAB_BLOCK, if ABBREVS { 3 } else { 4 });
+        let (ab_vst_c6, ab_vst_f8) = if ABBREVS {
+            (
+                w.define_abbrev(&[Literal(1), Vbr(6), Array, Char6]),
+                w.define_abbrev(&[Literal(1), Vbr(6), Array, Fixed(8)]),
+            )
+        } else {
+            (0, 0)
+        };
         let names = self.globals.iter().map(|g| &g.name);
         for (i, name) in names.chain(self.funcs.iter().map(|f| &f.name)).enumerate() {
-            w.record_bytes(1, &[i as u64], name.as_bytes());
+            if ABBREVS {
+                if is_char6(name.as_bytes()) {
+                    w.emit(ab_vst_c6, 3);
+                    w.vbr(i as u64, 6);
+                    w.emit_char6_array(name.as_bytes());
+                } else {
+                    w.emit(ab_vst_f8, 3);
+                    w.vbr(i as u64, 6);
+                    w.emit_fixed8_array(name.as_bytes());
+                }
+            } else {
+                w.record_bytes(1, &[i as u64], name.as_bytes());
+            }
         }
         w.exit();
 
         w.enter(FUNCTION_BLOCK, 4);
+        let (
+            ab_bin,
+            ab_cast,
+            ab_extract,
+            ab_cmp,
+            ab_select,
+            ab_call,
+            ab_phi,
+            ab_br,
+            ab_condbr,
+            ab_gep,
+            ab_load,
+            ab_store,
+        ) = if ABBREVS {
+            (
+                w.define_abbrev(&[Literal(2), Vbr(5), Vbr(5), Fixed(4)]),
+                w.define_abbrev(&[Literal(3), Vbr(5), Vbr(4), Fixed(4)]),
+                w.define_abbrev(&[Literal(26), Vbr(5), Fixed(3)]),
+                w.define_abbrev(&[Literal(28), Vbr(5), Vbr(5), Fixed(6)]),
+                w.define_abbrev(&[Literal(29), Vbr(5), Vbr(5), Vbr(5)]),
+                w.define_abbrev(&[
+                    Literal(34),
+                    Literal(0),
+                    Literal(1 << 15),
+                    Vbr(5),
+                    Vbr(6),
+                    Array,
+                    Vbr(5),
+                ]),
+                w.define_abbrev(&[Literal(16), Vbr(5), Array, Vbr(6)]),
+                w.define_abbrev(&[Literal(11), Vbr(5)]),
+                w.define_abbrev(&[Literal(11), Vbr(5), Vbr(5), Vbr(5)]),
+                w.define_abbrev(&[Literal(43), Literal(0), Vbr(5), Vbr(5), Array, Vbr(5)]),
+                w.define_abbrev(&[Literal(20), Vbr(5), Vbr(4), Literal(3), Literal(0)]),
+                w.define_abbrev(&[Literal(44), Vbr(5), Vbr(5), Literal(3), Literal(0)]),
+            )
+        } else {
+            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        };
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
         for b in layout.iter().map(|&b| &self.blocks[b]) {
@@ -2048,36 +2488,126 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
-                    Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
-                    Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
-                    Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
-                    Op::Extract(a, idx) => w.record(26, &[rel(*a), u64::from(*idx)]),
+                    Op::Bin(op, a, b) => {
+                        if ABBREVS {
+                            w.emit(ab_bin, 4);
+                            w.vbr(rel(*a), 5);
+                            w.vbr(rel(*b), 5);
+                            w.emit(*op as u64, 4);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
+                    Op::Cast(op, v) => {
+                        if ABBREVS {
+                            w.emit(ab_cast, 4);
+                            w.vbr(rel(*v), 5);
+                            w.vbr(u64::from(inst.ty.0), 4);
+                            w.emit(*op as u64, 4);
+                        } else {
+                            w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]);
+                        }
+                    }
+                    Op::Cmp(p, a, b) => {
+                        if ABBREVS {
+                            w.emit(ab_cmp, 4);
+                            w.vbr(rel(*a), 5);
+                            w.vbr(rel(*b), 5);
+                            w.emit(u64::from(*p), 6);
+                        } else {
+                            w.record(28, &[rel(*a), rel(*b), u64::from(*p)]);
+                        }
+                    }
+                    Op::Select(c, t, f) => {
+                        if ABBREVS {
+                            w.emit(ab_select, 4);
+                            w.vbr(rel(*t), 5);
+                            w.vbr(rel(*f), 5);
+                            w.vbr(rel(*c), 5);
+                        } else {
+                            w.record(29, &[rel(*t), rel(*f), rel(*c)]);
+                        }
+                    }
+                    Op::Extract(a, idx) => {
+                        if ABBREVS && *idx < 8 {
+                            w.emit(ab_extract, 4);
+                            w.vbr(rel(*a), 5);
+                            w.emit(u64::from(*idx), 3);
+                        } else {
+                            w.record(26, &[rel(*a), u64::from(*idx)]);
+                        }
+                    }
                     Op::Call(f, args) => {
-                        r.clear();
-                        r.extend([0, 1 << 15, u64::from(self.funcs[*f as usize].ty.0)]);
-                        r.push(rel(V::Func(*f)));
-                        r.extend(args.iter().map(|&a| rel(a)));
-                        w.record(34, &r);
+                        if ABBREVS {
+                            w.emit(ab_call, 4);
+                            w.vbr(u64::from(self.funcs[*f as usize].ty.0), 5);
+                            w.vbr(rel(V::Func(*f)), 6);
+                            w.vbr(args.len() as u64, 6);
+                            for &a in args {
+                                w.vbr(rel(a), 5);
+                            }
+                        } else {
+                            r.clear();
+                            r.extend([0, 1 << 15, u64::from(self.funcs[*f as usize].ty.0)]);
+                            r.push(rel(V::Func(*f)));
+                            r.extend(args.iter().map(|&a| rel(a)));
+                            w.record(34, &r);
+                        }
                     }
                     Op::Phi(incoming) => {
-                        r.clear();
-                        r.push(u64::from(inst.ty.0));
-                        for &(v, b) in incoming {
-                            r.push(signed(i64::from(inst_id) - i64::from(abs(v))));
-                            r.push(from(b));
+                        if ABBREVS {
+                            w.emit(ab_phi, 4);
+                            w.vbr(u64::from(inst.ty.0), 5);
+                            w.vbr((incoming.len() * 2) as u64, 6);
+                            for &(v, b) in incoming {
+                                w.vbr(signed(i64::from(inst_id) - i64::from(abs(v))), 6);
+                                w.vbr(from(b), 6);
+                            }
+                        } else {
+                            r.clear();
+                            r.push(u64::from(inst.ty.0));
+                            for &(v, b) in incoming {
+                                r.push(signed(i64::from(inst_id) - i64::from(abs(v))));
+                                r.push(from(b));
+                            }
+                            w.record(16, &r);
                         }
-                        w.record(16, &r);
                     }
                     Op::Gep(ty, p, idx) => {
-                        r.clear();
-                        r.extend([0, u64::from(ty.0), rel(*p)]);
-                        r.extend(idx.iter().map(|&i| rel(i)));
-                        w.record(43, &r);
+                        if ABBREVS {
+                            w.emit(ab_gep, 4);
+                            w.vbr(u64::from(ty.0), 5);
+                            w.vbr(rel(*p), 5);
+                            w.vbr(idx.len() as u64, 6);
+                            for &ix in idx {
+                                w.vbr(rel(ix), 5);
+                            }
+                        } else {
+                            r.clear();
+                            r.extend([0, u64::from(ty.0), rel(*p)]);
+                            r.extend(idx.iter().map(|&i| rel(i)));
+                            w.record(43, &r);
+                        }
                     }
                     // Alignment 4 (log2 + 1), not volatile.
-                    Op::Load(p) => w.record(20, &[rel(*p), u64::from(inst.ty.0), 3, 0]),
-                    Op::Store(p, v) => w.record(44, &[rel(*p), rel(*v), 3, 0]),
+                    Op::Load(p) => {
+                        if ABBREVS {
+                            w.emit(ab_load, 4);
+                            w.vbr(rel(*p), 5);
+                            w.vbr(u64::from(inst.ty.0), 4);
+                        } else {
+                            w.record(20, &[rel(*p), u64::from(inst.ty.0), 3, 0]);
+                        }
+                    }
+                    Op::Store(p, v) => {
+                        if ABBREVS {
+                            w.emit(ab_store, 4);
+                            w.vbr(rel(*p), 5);
+                            w.vbr(rel(*v), 5);
+                        } else {
+                            w.record(44, &[rel(*p), rel(*v), 3, 0]);
+                        }
+                    }
                     // Sequentially consistent, across threads.
                     Op::AtomicRmw(op, p, v) => {
                         w.record(38, &[rel(*p), rel(*v), *op as u64, 0, 6, 1])
@@ -2092,11 +2622,25 @@ impl Module {
             }
             match b.term.expect("unterminated block") {
                 Term::Ret => w.record(10, &[]),
-                Term::Br(t) => w.record(11, &[target(t)]),
+                Term::Br(t) => {
+                    if ABBREVS {
+                        w.emit(ab_br, 4);
+                        w.vbr(target(t), 5);
+                    } else {
+                        w.record(11, &[target(t)]);
+                    }
+                }
                 Term::CondBr(c, t, f) => {
                     let a = abs(c);
                     assert!(a < inst_id);
-                    w.record(11, &[target(t), target(f), u64::from(inst_id - a)]);
+                    if ABBREVS {
+                        w.emit(ab_condbr, 4);
+                        w.vbr(target(t), 5);
+                        w.vbr(target(f), 5);
+                        w.vbr(u64::from(inst_id - a), 5);
+                    } else {
+                        w.record(11, &[target(t), target(f), u64::from(inst_id - a)]);
+                    }
                 }
             }
         }
@@ -2188,14 +2732,41 @@ fn signed(v: i64) -> u64 {
     }
 }
 
+/// Operand encoding descriptor for an LLVM 3.7 `DEFINE_ABBREV` record.
+#[derive(Clone, Copy)]
+enum AbbrevOp {
+    Literal(u64),
+    Fixed(u32),
+    Vbr(u32),
+    Array,
+    Char6,
+}
+
+#[inline]
+fn char6_encode(b: u8) -> Option<u64> {
+    match b {
+        b'a'..=b'z' => Some(u64::from(b - b'a')),
+        b'A'..=b'Z' => Some(u64::from(b - b'A' + 26)),
+        b'0'..=b'9' => Some(u64::from(b - b'0' + 52)),
+        b'.' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_char6(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| char6_encode(b).is_some())
+}
+
 /// The bitstream: little-endian 32-bit words filled from bit 0.
 #[derive(Default)]
 struct Writer {
     words: Vec<u32>,
     cur: u64,
     bits: u32,
-    /// Per open block: abbreviation width, index of its length word.
-    stack: Vec<(u32, usize)>,
+    /// Per open block: abbreviation width, index of its length word, next abbrev ID.
+    stack: Vec<(u32, usize, u64)>,
 }
 
 impl Writer {
@@ -2259,14 +2830,69 @@ impl Writer {
         self.vbr(u64::from(width), 4);
         self.align();
         self.words.push(0);
-        self.stack.push((width, self.words.len()));
+        self.stack.push((width, self.words.len(), 4));
     }
 
     fn exit(&mut self) {
         self.emit(0, self.width()); // END_BLOCK
         self.align();
-        let (_, start) = self.stack.pop().expect("open block");
+        let (_, start, _) = self.stack.pop().expect("open block");
         self.words[start - 1] = (self.words.len() - start) as u32;
+    }
+
+    /// Emits an LLVM 3.7 `DEFINE_ABBREV` record in the current block and returns
+    /// its sequentially assigned abbreviation ID (`>= 4`).
+    fn define_abbrev(&mut self, ops: &[AbbrevOp]) -> u64 {
+        let (width, _, next_id) = self.stack.last_mut().expect("open block");
+        let id = *next_id;
+        let w = *width;
+        debug_assert!(id < (1u64 << w), "abbrev id {id} exceeds block width {w}");
+        *next_id += 1;
+        self.emit(2, w); // DEFINE_ABBREV
+        self.vbr(ops.len() as u64, 5);
+        for &op in ops {
+            match op {
+                AbbrevOp::Literal(v) => {
+                    self.emit(1, 1);
+                    self.vbr(v, 8);
+                }
+                AbbrevOp::Fixed(bits) => {
+                    self.emit(0, 1);
+                    self.emit(1, 3);
+                    self.vbr(u64::from(bits), 5);
+                }
+                AbbrevOp::Vbr(bits) => {
+                    self.emit(0, 1);
+                    self.emit(2, 3);
+                    self.vbr(u64::from(bits), 5);
+                }
+                AbbrevOp::Array => {
+                    self.emit(0, 1);
+                    self.emit(3, 3);
+                }
+                AbbrevOp::Char6 => {
+                    self.emit(0, 1);
+                    self.emit(4, 3);
+                }
+            }
+        }
+        id
+    }
+
+    #[inline]
+    fn emit_char6_array(&mut self, bytes: &[u8]) {
+        self.vbr(bytes.len() as u64, 6);
+        for &b in bytes {
+            self.emit(char6_encode(b).expect("char6 byte"), 6);
+        }
+    }
+
+    #[inline]
+    fn emit_fixed8_array(&mut self, bytes: &[u8]) {
+        self.vbr(bytes.len() as u64, 6);
+        for &b in bytes {
+            self.emit(u64::from(b), 8);
+        }
     }
 
     /// An unabbreviated record.
@@ -2300,6 +2926,168 @@ impl Writer {
             out.extend_from_slice(&w.to_le_bytes());
         }
         out
+    }
+}
+
+/// Decodes an LLVM 3.7 bitcode stream (or DXBC container containing one),
+/// invoking `record(enclosing_block_id, record_code, operands)` for every
+/// unabbreviated and `DEFINE_ABBREV`-abbreviated record.
+#[cfg(test)]
+pub(crate) fn for_each_record(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
+    #[derive(Clone, Copy)]
+    enum DecOp {
+        Literal(u64),
+        Fixed(usize),
+        Vbr(usize),
+        Array,
+        Char6,
+        Blob,
+    }
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    impl Bits<'_> {
+        fn read(&mut self, n: usize) -> u64 {
+            let mut v = 0u64;
+            for i in 0..n {
+                let byte = self.data[self.pos / 8];
+                let bit = (byte >> (self.pos % 8)) & 1;
+                v |= u64::from(bit) << i;
+                self.pos += 1;
+            }
+            v
+        }
+        fn vbr(&mut self, width: usize) -> u64 {
+            let mask = (1u64 << (width - 1)) - 1;
+            let mut v = 0u64;
+            let mut shift = 0;
+            loop {
+                let chunk = self.read(width);
+                v |= (chunk & mask) << shift;
+                if chunk >> (width - 1) == 0 {
+                    return v;
+                }
+                shift += width - 1;
+            }
+        }
+        fn align32(&mut self) {
+            let rem = self.pos % 32;
+            if rem != 0 {
+                self.pos += 32 - rem;
+            }
+        }
+        fn decode_char6(&mut self) -> u64 {
+            match self.read(6) as u8 {
+                c @ 0..=25 => u64::from(b'a' + c),
+                c @ 26..=51 => u64::from(b'A' + (c - 26)),
+                c @ 52..=61 => u64::from(b'0' + (c - 52)),
+                62 => u64::from(b'.'),
+                63 => u64::from(b'_'),
+                _ => unreachable!(),
+            }
+        }
+        fn decode_scalar(&mut self, op: DecOp) -> u64 {
+            match op {
+                DecOp::Literal(v) => v,
+                DecOp::Fixed(w) => self.read(w),
+                DecOp::Vbr(w) => self.vbr(w),
+                DecOp::Char6 => self.decode_char6(),
+                DecOp::Array | DecOp::Blob => panic!("unexpected composite op in scalar position"),
+            }
+        }
+    }
+
+    let start = dxil
+        .windows(4)
+        .position(|w| w == b"BC\xc0\xde")
+        .expect("BC magic in DXIL");
+    let bc = &dxil[start + 4..];
+    let mut b = Bits { data: bc, pos: 0 };
+    let mut stack: Vec<(u64, usize, Vec<Vec<DecOp>>)> = Vec::new();
+    let mut vals: Vec<u64> = Vec::new();
+    while b.pos + 2 <= bc.len() * 8 {
+        let width = stack.last().map_or(2, |s| s.1);
+        let abbrev = b.read(width);
+        match abbrev {
+            0 => {
+                b.align32();
+                if stack.pop().is_none() {
+                    break;
+                }
+            }
+            1 => {
+                let id = b.vbr(8);
+                let new_width = b.vbr(4) as usize;
+                b.align32();
+                let _len_words = b.read(32);
+                stack.push((id, new_width, Vec::new()));
+            }
+            2 => {
+                let n = b.vbr(5) as usize;
+                let mut ops = Vec::with_capacity(n);
+                for _ in 0..n {
+                    if b.read(1) == 1 {
+                        ops.push(DecOp::Literal(b.vbr(8)));
+                    } else {
+                        let op = match b.read(3) {
+                            1 => DecOp::Fixed(b.vbr(5) as usize),
+                            2 => DecOp::Vbr(b.vbr(5) as usize),
+                            3 => DecOp::Array,
+                            4 => DecOp::Char6,
+                            5 => DecOp::Blob,
+                            other => panic!("unknown DEFINE_ABBREV encoding {other}"),
+                        };
+                        ops.push(op);
+                    }
+                }
+                stack.last_mut().expect("DEFINE_ABBREV outside block").2.push(ops);
+            }
+            3 => {
+                let code = b.vbr(6);
+                let n = b.vbr(6) as usize;
+                vals.clear();
+                for _ in 0..n {
+                    vals.push(b.vbr(6));
+                }
+                record(stack.last().map(|s| s.0), code, &vals);
+            }
+            id => {
+                let (block_id, abbrev_ops) = {
+                    let top = stack.last().expect("abbreviated record outside block");
+                    let idx = (id - 4) as usize;
+                    (top.0, top.2[idx].clone())
+                };
+                vals.clear();
+                let mut i = 0;
+                while i < abbrev_ops.len() {
+                    match abbrev_ops[i] {
+                        DecOp::Array => {
+                            let elem_op = abbrev_ops[i + 1];
+                            let len = b.vbr(6) as usize;
+                            for _ in 0..len {
+                                vals.push(b.decode_scalar(elem_op));
+                            }
+                            i += 2;
+                        }
+                        DecOp::Blob => {
+                            let len = b.vbr(6) as usize;
+                            b.align32();
+                            for _ in 0..len {
+                                vals.push(b.read(8));
+                            }
+                            b.align32();
+                            i += 1;
+                        }
+                        scalar => {
+                            vals.push(b.decode_scalar(scalar));
+                            i += 1;
+                        }
+                    }
+                }
+                record(Some(block_id), vals[0], &vals[1..]);
+            }
+        }
     }
 }
 
@@ -2380,5 +3168,337 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    fn collect_records(bitcode: &[u8]) -> Vec<(Option<u64>, u64, Vec<u64>)> {
+        let mut out = Vec::new();
+        for_each_record(bitcode, |blk, code, ops| out.push((blk, code, ops.to_vec())));
+        out
+    }
+
+    #[test]
+    fn define_abbrev_decodes_identically_and_shrinks_bitcode() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f16t = m.half();
+        let f32t = m.float();
+        let arr_ty = m.array(16, i32t);
+        let lds = m.global("tgsm", arr_ty, 3);
+        let ret4 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let main_fty = m.func_ty(void, vec![]);
+        m.ptr(main_fty);
+        let _main = m.function("main", main_fty, None, true);
+        let op_fty = m.func_ty(ret4, vec![i32t, i32t, i32t]);
+        m.ptr(op_fty);
+        let op_fn = m.function("dx.op.cbufferLoadLegacy.f32", op_fty, Some(Attr::ReadOnly), false);
+        let unary_fty = m.func_ty(f32t, vec![i32t, f32t]);
+        m.ptr(unary_fty);
+        let unary_fn = m.function("dx.op.unary.f32", unary_fty, Some(Attr::ReadNone), false);
+
+        let entry = m.new_block();
+        let loop_bb = m.new_block();
+        let exit = m.new_block();
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c_neg = m.int_const(i32t, -17);
+        let c_lim = m.i32(16);
+        let _c_half = m.f16(0x3C00);
+        let _c_undef = m.undef(f32t);
+        let f1 = m.f32(1.0f32.to_bits());
+        let f2 = m.f32(2.0f32.to_bits());
+        let f3 = m.f32(3.0f32.to_bits());
+        let f4 = m.f32(4.0f32.to_bits());
+        let c_agg = m.aggregate(ret4, &[f1, f2, f3, f4, c0]);
+        let _const_global = m.constant_global("const_tbl", c_agg);
+        let _c_i8 = m.i8(7);
+        let _c_bool = m.bool(true);
+        let _ = (i1t, i8t, f16t);
+
+        let md_c6 = m.md_str("dx.shaderModel");
+        let md_f8 = m.md_str("non-char6: value/with spaces!");
+        let md_v = m.md_value(c0);
+        let md_n = m.md_node(vec![Some(md_c6), Some(md_f8), Some(md_v), None]);
+        m.named_md("dx.test", vec![md_n]);
+
+        m.terminate(entry, Term::Br(loop_bb));
+        let idx = m.phi(loop_bb, i32t);
+        let acc_phi = m.phi(loop_bb, f32t);
+        let mut acc = acc_phi;
+        let ptr = m.element(loop_bb, lds, idx);
+        let loaded = m.load(loop_bb, ptr);
+        let loaded_f = m.cast(loop_bb, Cast::Bitcast, loaded, f32t);
+        let op59 = m.i32(59);
+        let op6 = m.i32(6);
+        for k in 0..24u32 {
+            let k_c = m.i32(k);
+            let res = m.call(loop_bb, op_fn, vec![op59, k_c, idx]);
+            let x = m.extract(loop_bb, res, k & 3);
+            let u = m.call(loop_bb, unary_fn, vec![op6, x]);
+            let sum = m.bin(loop_bb, Bin::Add, acc, u);
+            let prod = m.bin(loop_bb, Bin::Mul, sum, loaded_f);
+            let fk = m.f32((k as f32).to_bits());
+            let cmp = m.cmp(loop_bb, pred::OGT, prod, fk);
+            acc = m.select(loop_bb, cmp, prod, sum);
+        }
+        let acc_i = m.cast(loop_bb, Cast::Bitcast, acc, i32t);
+        let acc_x = m.bin(loop_bb, Bin::Xor, acc_i, c_neg);
+        m.store(loop_bb, ptr, acc_x);
+        let _old = m.atomic(loop_bb, Rmw::Add, ptr, c1);
+        let _prev = m.cmpxchg(loop_bb, ptr, c0, c1);
+        let next_idx = m.bin(loop_bb, Bin::Add, idx, c1);
+        let cond = m.cmp(loop_bb, pred::IULT, next_idx, c_lim);
+        m.terminate(loop_bb, Term::CondBr(cond, loop_bb, exit));
+        m.set_phi(idx, vec![(c0, entry), (next_idx, loop_bb)]);
+        let f0 = m.f32(0.0f32.to_bits());
+        m.set_phi(acc_phi, vec![(f0, entry), (acc, loop_bb)]);
+        m.terminate(exit, Term::Ret);
+
+        m.verify().expect("synthetic module must pass Gate 0 verifier");
+        let raw = m.write_unabbreviated();
+        let compact = m.write();
+        assert_eq!(
+            collect_records(&compact),
+            collect_records(&raw),
+            "abbreviated bitcode must decode to the exact same LLVM 3.7 records"
+        );
+        let saved_pct = (1.0 - (compact.len() as f64 / raw.len() as f64)) * 100.0;
+        eprintln!(
+            "Gate 2.4 DEFINE_ABBREV synthetic ALU+loop bitcode: {} -> {} bytes ({saved_pct:.1}% reduction)",
+            raw.len(),
+            compact.len()
+        );
+        assert!(
+            saved_pct >= 30.0,
+            "expected >= 30% bitcode reduction, got {saved_pct:.1}% ({} -> {} bytes)",
+            raw.len(),
+            compact.len()
+        );
+    }
+
+    #[test]
+    fn define_abbrev_validates_with_dxil_dll_across_stages_and_measures_reduction() {
+        use crate::emit::validator::Validator;
+        use crate::native::{ComputeIo, HwStage, MeshIo, NativeProgram, StageIo};
+        use crate::{dxbc, io, ir, resource, structure};
+
+        let empty_c = dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+
+        let mut validator = Validator::load(Validator::default_path().as_deref())
+            .expect("dxil.dll must load via LARP_DXIL");
+
+        // 1. PS: 24 v_add_f32 / v_mul_f32 ops + exp mrt0 done + s_endpgm
+        let mut ps_words: Vec<u32> = Vec::new();
+        for _ in 0..12 {
+            ps_words.push((0x03 << 25) | (1 << 9) | 256);
+            ps_words.push((0x08 << 25) | (2 << 9) | 256);
+        }
+        ps_words.extend([0xF800_080F, 0x0000_0000, 0xBF81_0000]);
+        let ps_native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                db_shader_control: 0,
+                input_addr: 0,
+                cb_shader_mask: 0xF,
+                patches: Vec::new(),
+            },
+            code: ps_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+
+        // 2. VS: 24 ALU ops + exp pos0 done + s_endpgm
+        let mut vs_words: Vec<u32> = Vec::new();
+        for _ in 0..12 {
+            vs_words.push((0x03 << 25) | (1 << 9) | 256);
+            vs_words.push((0x08 << 25) | (2 << 9) | 256);
+        }
+        vs_words.extend([0xF800_08CF, 0x0000_0000, 0xBF81_0000]);
+        let vs_native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Vs {
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+            },
+            code: vs_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+
+        // 3. CS: 24 ALU ops + s_endpgm
+        let mut cs_words: Vec<u32> = Vec::new();
+        for _ in 0..12 {
+            cs_words.push((0x03 << 25) | (1 << 9) | 256);
+            cs_words.push((0x08 << 25) | (2 << 9) | 256);
+        }
+        cs_words.push(0xBF81_0000);
+        let cs_native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [64, 1, 1],
+            }),
+            code: cs_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+
+        // 4. MS: exp pos0 + exp prim done + s_endpgm
+        let ms_words: [u32; 5] = [
+            0xF800_00CF,
+            0x0000_0000,
+            0xF800_0941,
+            0x0000_0000,
+            0xBF81_0000,
+        ];
+        let ms_native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads: 64,
+                max_vertices: 64,
+                max_primitives: 64,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: ms_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+
+        let stages: [(&str, NativeProgram); 4] = [
+            ("PS", ps_native),
+            ("VS", vs_native),
+            ("CS", cs_native),
+            ("MS", ms_native),
+        ];
+
+        for (label, native) in stages {
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+            let stage_io = io::raise(&p, &native).expect("io");
+            let mut sh = crate::emit::emit(&empty_c, &native, &p, &st, &stage_io, &res)
+                .unwrap_or_else(|e| panic!("{label} emit failed: {e}"));
+            validator
+                .validate(&mut sh.dxil)
+                .unwrap_or_else(|e| panic!("{label} failed dxil.dll validation: {e}"));
+        }
+
+        // 5. Realistic DXIL RayQuery CS module: verify Gate 0 + exact record identity + size reduction.
+        let mut rq = Module::default();
+        let void = rq.void();
+        let i1t = rq.int(1);
+        let i32t = rq.int(32);
+        let i64t = rq.int(64);
+        let main_fty = rq.func_ty(void, vec![]);
+        rq.ptr(main_fty);
+        let main_fn = rq.function("main", main_fty, None, true);
+        let alloc_fty = rq.func_ty(i32t, vec![i32t, i32t]);
+        rq.ptr(alloc_fty);
+        let alloc_fn = rq.function("dx.op.allocateRayQuery", alloc_fty, Some(Attr::NoUnwind), false);
+        let proceed_fty = rq.func_ty(i1t, vec![i32t, i32t]);
+        rq.ptr(proceed_fty);
+        let proceed_fn = rq.function("dx.op.rayQuery_Proceed", proceed_fty, Some(Attr::NoUnwind), false);
+        let status_fty = rq.func_ty(i32t, vec![i32t, i32t]);
+        rq.ptr(status_fty);
+        let status_fn = rq.function("dx.op.rayQuery_StateScalar.i32", status_fty, Some(Attr::ReadOnly), false);
+        let tid_fty = rq.func_ty(i32t, vec![i32t, i32t]);
+        rq.ptr(tid_fty);
+        let tid_fn = rq.function("dx.op.threadId.i32", tid_fty, Some(Attr::ReadNone), false);
+
+        let entry = rq.new_block();
+        let loop_bb = rq.new_block();
+        let done_bb = rq.new_block();
+        let c0 = rq.i32(0);
+        let op178 = rq.i32(178);
+        let op93 = rq.i32(93);
+        let op184 = rq.i32(184);
+        let op180 = rq.i32(180);
+        let q = rq.call(entry, alloc_fn, vec![op178, c0]);
+        let tid = rq.call(entry, tid_fn, vec![op93, c0]);
+        rq.terminate(entry, Term::Br(loop_bb));
+        let acc_phi = rq.phi(loop_bb, i32t);
+        let mut acc = acc_phi;
+        for k in 0..16u32 {
+            let st = rq.call(loop_bb, status_fn, vec![op184, q]);
+            let mixed = rq.bin(loop_bb, Bin::Add, st, tid);
+            let kc = rq.i32(k);
+            let shifted = rq.bin(loop_bb, Bin::Xor, mixed, kc);
+            acc = rq.bin(loop_bb, Bin::Add, acc, shifted);
+        }
+        let more = rq.call(loop_bb, proceed_fn, vec![op180, q]);
+        rq.terminate(loop_bb, Term::CondBr(more, loop_bb, done_bb));
+        rq.set_phi(acc_phi, vec![(c0, entry), (acc, loop_bb)]);
+        rq.terminate(done_bb, Term::Ret);
+
+        let c1 = rq.i32(1);
+        let c4 = rq.i32(4);
+        let c6 = rq.i32(6);
+        let c64 = rq.i32(64);
+        let flags_c = rq.int_const(i64t, 1i64 << 20);
+        let md_v1 = rq.md_value(c1);
+        let md_v6 = rq.md_value(c6);
+        let md_ver = rq.md_node(vec![Some(md_v1), Some(md_v6)]);
+        rq.named_md("dx.version", vec![md_ver]);
+        let md_cs = rq.md_str("cs");
+        let md_sm = rq.md_node(vec![Some(md_cs), Some(md_v6), Some(md_v6)]);
+        rq.named_md("dx.shaderModel", vec![md_sm]);
+        let md_main_name = rq.md_str("main");
+        let md_main_val = rq.md_value(main_fn);
+        let md_tag_flags = rq.md_value(c0);
+        let md_flags_val = rq.md_value(flags_c);
+        let md_tag_threads = rq.md_value(c4);
+        let md_t64 = rq.md_value(c64);
+        let md_t1 = rq.md_value(c1);
+        let md_threads = rq.md_node(vec![Some(md_t64), Some(md_t1), Some(md_t1)]);
+        let md_props = rq.md_node(vec![
+            Some(md_tag_flags),
+            Some(md_flags_val),
+            Some(md_tag_threads),
+            Some(md_threads),
+        ]);
+        let md_ep = rq.md_node(vec![
+            Some(md_main_val),
+            Some(md_main_name),
+            None,
+            None,
+            Some(md_props),
+        ]);
+        rq.named_md("dx.entryPoints", vec![md_ep]);
+
+        rq.verify().expect("RayQuery module must pass Gate 0 verifier");
+        let rq_raw = rq.write_unabbreviated();
+        let rq_compact = rq.write();
+        assert_eq!(collect_records(&rq_compact), collect_records(&rq_raw));
+
+        let saved_pct = (1.0 - (rq_compact.len() as f64 / rq_raw.len() as f64)) * 100.0;
+        eprintln!(
+            "Gate 2.4 DEFINE_ABBREV RayQuery CS bitcode: {} -> {} bytes ({saved_pct:.1}% reduction)",
+            rq_raw.len(),
+            rq_compact.len()
+        );
+        assert!(
+            saved_pct >= 25.0,
+            "expected >= 25% RayQuery CS bitcode reduction, got {saved_pct:.1}%"
+        );
     }
 }

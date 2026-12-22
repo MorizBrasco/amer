@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The small performance panel: one line in the style of the others, the frame rate (and with frame
 //! generation the rate shown), then unless hidden the frame time and the 1 % low.
 

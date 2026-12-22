@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Native mod DLL/ASI loader and MFG Unlocker loader for `larp`.
 //!
 //! - `LARP_MFG_UNLOCKER=1` (or `true`/`on`) or `LARP_MFG_UNLOCKER_DLL=<path>`: enables the
@@ -282,6 +285,42 @@ fn warn_ampere_external_unlocker_dlss() {
 /// from a copy in `%TEMP%`, so that Insert can reload them.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
 
+/// System / graphics / upscaler proxy DLL names that must NOT be auto-loaded
+/// from `mods\` because they hijack D3D12, DXGI, NGX, Streamline, or Win32
+/// subsystems and cause crashes or device-lost errors.
+const BLOCKED_PROXY_DLLS: &[&str] = &[
+    "d3d12.dll",
+    "d3d12core.dll",
+    "dxgi.dll",
+    "d3d11.dll",
+    "d3d9.dll",
+    "nvapi64.dll",
+    "nvngx_dlss.dll",
+    "nvngx_dlssg.dll",
+    "nvngx_dlssd.dll",
+    "sl.interposer.dll",
+    "sl.common.dll",
+    "sl.dlss_g.dll",
+    "dinput8.dll",
+    "xinput1_3.dll",
+    "xinput1_4.dll",
+    "version.dll",
+    "winmm.dll",
+    "dbghelp.dll",
+    "bcrypt.dll",
+];
+
+fn is_blocked_proxy_name(lower_name: &str) -> bool {
+    BLOCKED_PROXY_DLLS.contains(&lower_name)
+}
+
+fn parse_disabled_mods(raw: &str) -> HashSet<String> {
+    raw.split(|c| c == ',' || c == ';')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// What happened to one mod file in [`load_folders`].
 #[derive(Debug, PartialEq, Eq)]
 enum ModEvent {
@@ -289,6 +328,10 @@ enum ModEvent {
     Loaded(PathBuf),
     /// larp's `LoadLibraryW` failed with this Windows error.
     Failed(PathBuf, u32),
+    /// Skipped because the file name matches a protected system/graphics proxy DLL.
+    BlockedProxy(PathBuf),
+    /// Skipped because the file name is listed in `LARP_MODS_DISABLED`.
+    Disabled(PathBuf),
     /// An `.asi` beside a plugin host ([`ASI_HOSTS`]) that larp loaded: the
     /// host loads it. Loaded by larp as well, it would run twice (once from the
     /// mods folder, once from the host's copy), or fail with error 126 when it
@@ -313,6 +356,16 @@ fn file_stem(path: &Path) -> String {
 /// larp after it, as without a host.
 fn load_folders(
     folders: Vec<Vec<PathBuf>>,
+    load: impl FnMut(&Path) -> Result<(), u32>,
+    event: impl FnMut(ModEvent),
+) {
+    load_folders_with_policy(folders, &HashSet::new(), false, load, event);
+}
+
+fn load_folders_with_policy(
+    folders: Vec<Vec<PathBuf>>,
+    disabled: &HashSet<String>,
+    allow_proxy: bool,
     mut load: impl FnMut(&Path) -> Result<(), u32>,
     mut event: impl FnMut(ModEvent),
 ) {
@@ -334,13 +387,25 @@ fn load_folders(
         files.sort();
         let host = files
             .iter()
-            .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n)))
+            .find(|p| {
+                lower(p).is_some_and(|n| {
+                    ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n) && !disabled.contains(&n)
+                })
+            })
             .cloned();
         let mut waiting: Vec<PathBuf> = Vec::new();
         let mut host_loaded = false;
         for path in files {
             let Some(name) = lower(&path) else { continue };
-            if !seen.insert(name) {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if disabled.contains(&name) {
+                event(ModEvent::Disabled(path));
+                continue;
+            }
+            if !allow_proxy && is_blocked_proxy_name(&name) {
+                event(ModEvent::BlockedProxy(path));
                 continue;
             }
             if host.is_some() && has_ext(&path, "asi") {
@@ -393,7 +458,12 @@ pub fn load_mods() {
         })
         .collect();
 
-    load_folders(folders, load_library, |event| match event {
+    let disabled = std::env::var("LARP_MODS_DISABLED")
+        .map(|v| parse_disabled_mods(&v))
+        .unwrap_or_default();
+    let allow_proxy = std::env::var("LARP_ALLOW_PROXY_MODS").is_ok_and(|v| v.trim() == "1");
+
+    load_folders_with_policy(folders, &disabled, allow_proxy, load_library, |event| match event {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
@@ -403,6 +473,19 @@ pub fn load_mods() {
             let name = file_stem(&dll);
             tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
             eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
+        }
+        ModEvent::BlockedProxy(dll) => {
+            let file = dll.file_name().unwrap_or_default().to_string_lossy();
+            tracing::warn!(
+                mod_file = %file,
+                path = %dll.display(),
+                "mod blocked by proxy DLL protection (set LARP_ALLOW_PROXY_MODS=1 to override)"
+            );
+            eprintln!("Mod {file} BLOCKED: system/graphics proxy DLLs in mods\\ are unsafe (set LARP_ALLOW_PROXY_MODS=1 to override).");
+        }
+        ModEvent::Disabled(dll) => {
+            let file = dll.file_name().unwrap_or_default().to_string_lossy();
+            tracing::info!(mod_file = %file, path = %dll.display(), "mod skipped (listed in LARP_MODS_DISABLED)");
         }
         ModEvent::LeftToHost { asi, host } => {
             let name = file_stem(&asi);
@@ -781,5 +864,36 @@ mod fg_choice_tests {
         {
             assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
         }
+    }
+
+    #[test]
+    fn proxy_dlls_are_blocked_and_disabled_mods_are_skipped() {
+        let dir = Path::new(r"C:\Larp\mods");
+        let files = vec![
+            dir.join("d3d12.dll"),
+            dir.join("dxgi.dll"),
+            dir.join("dinput8.dll"),
+            dir.join("SafeMod.dll"),
+            dir.join("MutedMod.asi"),
+        ];
+        let disabled = parse_disabled_mods("mutedmod.asi; other.dll");
+        let mut asked = Vec::new();
+        let mut events = Vec::new();
+        load_folders_with_policy(
+            vec![files],
+            &disabled,
+            false,
+            |p| {
+                asked.push(p.to_path_buf());
+                Ok(())
+            },
+            |e| events.push(e),
+        );
+        assert_eq!(asked, vec![dir.join("SafeMod.dll")]);
+        assert!(events.contains(&ModEvent::BlockedProxy(dir.join("d3d12.dll"))));
+        assert!(events.contains(&ModEvent::BlockedProxy(dir.join("dxgi.dll"))));
+        assert!(events.contains(&ModEvent::BlockedProxy(dir.join("dinput8.dll"))));
+        assert!(events.contains(&ModEvent::Disabled(dir.join("MutedMod.asi"))));
+        assert!(events.contains(&ModEvent::Loaded(dir.join("SafeMod.dll"))));
     }
 }

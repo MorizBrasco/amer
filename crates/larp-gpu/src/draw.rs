@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Draws on the host GPU (decision 0007, step 3). A list keeps the state
 //! the title sets for its draws (pipeline, descriptor heaps, root
 //! arguments, vertex and index buffers, targets); each draw then brings the
@@ -471,6 +474,8 @@ pub(crate) struct State {
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_uav_slots: crate::host::FastMap<(usize, u64, u64), RootSlot>,
+    /// Cached single-descriptor null UAV slot for NVAPI op98 extension bindings: `(heap_key, slot)`.
+    nvapi_extn_slot: Option<(usize, u32)>,
     /// Graphics, compute: by root parameter, the view table the title bound
     /// there last, what describes it, and the list of a transient one
     /// ([`SlotTable`]).
@@ -948,6 +953,7 @@ impl State {
         }
         self.held.clear();
         self.root_uav_slots.clear();
+        self.nvapi_extn_slot = None;
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
         self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
@@ -1741,8 +1747,8 @@ fn table_constants(
 #[cfg(feature = "diagnostics")]
 fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
     crate::pipeline::host_pipeline(pipeline as This)
-        .and_then(|p| p.stages.iter().find(|s| std::ptr::eq(s.translated(), t)))
-        .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
+        .and_then(|p| p.stages.iter().find(|s| std::ptr::eq(s.translated(), t)).map(|s| s.shader.hash.to_string()))
+        .unwrap_or_else(|| "?".to_owned())
 }
 
 /// Cache-line-padded counter shards so concurrent subrender recording threads
@@ -1758,6 +1764,50 @@ struct DrawCounterShard {
 static DRAW_COUNTERS: [DrawCounterShard; DRAW_COUNTER_SHARDS] = [const {
     DrawCounterShard { drawn: AtomicU64::new(0), dispatched: AtomicU64::new(0) }
 }; DRAW_COUNTER_SHARDS];
+
+/// Monotonic per-frame gate for [`State::heap_buffers`] (upstream #5664): `0`
+/// means no pass has been claimed yet and `frame + 1` stamps `frame`, so
+/// out-of-order recorder arrivals (`11, 10, 11`) cannot regress the gate and
+/// re-admit a frame. `saturating_add(1)` gives both `u64::MAX - 1` and
+/// `u64::MAX` the stamp `u64::MAX`, which is admitted once.
+///
+/// The winning recorder claims `frame` atomically before acquiring
+/// `WHOLE_PASS`, so same-frame sibling recording threads return immediately
+/// instead of stalling on `WHOLE_PASS`. `WHOLE_PASS` still serializes
+/// overlapping passes from different frames, and `completed` lets a delayed
+/// earlier frame skip if a newer frame already finished while it waited.
+struct HeapPass<'a> {
+    completed: &'a AtomicU64,
+    stamp: u64,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> HeapPass<'a> {
+    fn begin(
+        claimed: &AtomicU64,
+        completed: &'a AtomicU64,
+        lock: &'a std::sync::Mutex<()>,
+        frame: u64,
+    ) -> Option<Self> {
+        let stamp = frame.saturating_add(1);
+        if claimed.load(Ordering::Acquire) >= stamp {
+            return None;
+        }
+        if claimed.fetch_max(stamp, Ordering::AcqRel) >= stamp {
+            return None;
+        }
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        (completed.load(Ordering::Relaxed) < stamp).then_some(Self {
+            completed,
+            stamp,
+            _lock: guard,
+        })
+    }
+
+    fn finish(self) {
+        self.completed.fetch_max(self.stamp, Ordering::Release);
+    }
+}
 
 static NEXT_DRAW_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -2855,6 +2905,7 @@ impl State {
             live,
             seen,
             root_uav_slots,
+            nvapi_extn_slot,
             table_slots,
             persistent_fast,
             persistent,
@@ -2928,6 +2979,7 @@ impl State {
         live.end();
         seen.clear();
         root_uav_slots.reuse();
+        *nvapi_extn_slot = None;
         // (Kept with bounded vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
         for slot in persistent_fast.iter_mut() {
@@ -3092,7 +3144,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
+        let out = matches!(self.quad_class(&p), Quad::Pixels(0, _))
             && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         #[cfg(feature = "diagnostics")]
         if out {
@@ -3107,12 +3159,12 @@ impl State {
     /// sample mask leaves out pixels of the quad, with their bits for its
     /// pixel stage; `p` itself otherwise, and while the variant is being made
     /// or when it cannot be (drawn whole, as without the mask).
-    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+    fn quad_pipeline(&mut self, p: std::sync::Arc<HostPipeline>) -> std::sync::Arc<HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
             self.quad_used();
         }
-        let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
+        let Quad::Pixels(pixels, _partial) = self.quad_class(&p) else {
             return p;
         };
         #[cfg(feature = "diagnostics")]
@@ -3290,8 +3342,10 @@ impl State {
         // host textures and descriptor records bound (and `twin_out` has not
         // clobbered OM state), skip redundant CreateRTV/CreateDSV +
         // OMSetRenderTargets calls.
+        let collect_rr = crate::rr::gbuffer::active();
         let list_id = list.id();
-        if self.host_targets_list == list_id
+        if !collect_rr
+            && self.host_targets_list == list_id
             && !list.pass_state_pending()
             && self.host_rtv_state.len() == self.target_views.len()
         {
@@ -3322,8 +3376,12 @@ impl State {
         self.host_rtv_state.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        let mut gb_slots = if collect_rr { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
+                if collect_rr {
+                    gb_slots.push((0, 0));
+                }
                 self.host_rtv_state.push((0, *record));
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
@@ -3339,6 +3397,10 @@ impl State {
                 }
                 continue;
             };
+            if collect_rr {
+                let fmt = record.desc().map_or(0, |d| d.Format.0 as u32);
+                gb_slots.push((record.resource as usize, fmt));
+            }
             self.host_rtv_state.push((texture.as_raw() as usize, *record));
             if self.targets.is_empty() {
                 self.half_target = crate::ui_half::is_halved(texture);
@@ -3351,6 +3413,7 @@ impl State {
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         self.host_dsv_state = None;
+        let mut gb_depth_fmt = 0u32;
         let dsv = self.depth_view.and_then(|record| {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 self.host_dsv_state = Some((0, record));
@@ -3361,11 +3424,16 @@ impl State {
             if self.targets.is_empty() {
                 self.half_target = crate::ui_half::is_halved(texture);
             }
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            let dd = record.depth_desc();
+            gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
+            self.depth_state = depth_state(texture, dd.as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            Some(host.dsv(texture, dd.as_ref()))
         });
+        if collect_rr {
+            crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt);
+        }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         self.host_targets_list = list_id;
         // SAFETY: an open list; the views were just made.
@@ -3378,6 +3446,80 @@ impl State {
             )
         };
         self.scratch.rtvs = rtvs;
+    }
+
+    fn probe_view_words(
+        &self,
+        compute: bool,
+        slot: u8,
+        table_offset_dwords: u32,
+        byte_offset: u64,
+        count: usize,
+    ) -> Vec<u32> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return Vec::new();
+        };
+        let Some(view) = crate::descriptor::view(table + u64::from(table_offset_dwords) * 4) else {
+            return Vec::new();
+        };
+        let want = (count * 4) as u64;
+        let addr = match view {
+            View::Constant(addr, size) => {
+                if byte_offset + want > u64::from(size) {
+                    return Vec::new();
+                }
+                addr
+            }
+            View::Placed(_, resource, desc) => {
+                const BUFFER: u32 = 1;
+                let size = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+                if resource[0] != BUFFER || byte_offset + want > size {
+                    return Vec::new();
+                }
+                u64::from(desc[10]) | (u64::from(desc[11]) << 32)
+            }
+            _ => match crate::descriptor::host::buffer_range(&view) {
+                Some((addr, size)) if byte_offset + want <= size => addr,
+                _ => return Vec::new(),
+            },
+        };
+        let mut bytes = vec![0u8; count * 4];
+        if !addr.checked_add(byte_offset).is_some_and(|at| crate::host::read_into(at as *const u8, &mut bytes)) {
+            return Vec::new();
+        }
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn resolve_table_resource(&self, compute: bool, slot: u8, offset_dwords: u32) -> Option<usize> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset_dwords) * 4)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        match view {
+            View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
+            _ => None,
+        }
+    }
+
+    fn observe_rr_dispatch(&self, p: &HostPipeline) {
+        if !crate::rr::ready() {
+            return;
+        }
+        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+            let words = self.probe_view_words(true, 1, 152, 0, 120);
+            if !words.is_empty() {
+                crate::rr::note_view(&words);
+            }
+        }
+        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+            && let Some(resource) = self.resolve_table_resource(true, 1, 56)
+        {
+            crate::rr::note_hit_distance(resource);
+        }
     }
 
     /// The bound targets for a zone's name (`crate::cardzones`): the size
@@ -3715,7 +3857,7 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
-        if !self.bind(list, p, false) {
+        if !self.bind(list, &p, false) {
             return false;
         }
         if !self.input_buffers(list, p.slots, indexed) {
@@ -4241,6 +4383,31 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+            if let Some(param) = stage.nvapi_extn_param {
+                let heap = match self.heaps[0] {
+                    0 => None,
+                    h => Some(crate::descriptor::heap(h as This)),
+                };
+                let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+                    once!("draw: dropped, an NVAPI op98 shader without a bound view heap");
+                    return false;
+                };
+                let heap_key = std::ptr::from_ref(heap) as usize;
+                let index = match self.nvapi_extn_slot {
+                    Some((k, idx)) if k == heap_key => idx,
+                    _ => {
+                        let Some(idx) = host.dynamic(1) else {
+                            return false;
+                        };
+                        self.dynamic.push((heap_key, idx, 1));
+                        crate::nvapi::null_extn_view(host, idx);
+                        self.nvapi_extn_slot = Some((heap_key, idx));
+                        idx
+                    }
+                };
+                // SAFETY: the slot is held with `self.dynamic` on the bound view heap.
+                unsafe { self.sent.set(list, compute, param, Arg::Table, host.gpu_handle(index).ptr) };
+            }
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
@@ -4583,11 +4750,13 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static CLAIMED: AtomicU64 = AtomicU64::new(0);
+        static COMPLETED: AtomicU64 = AtomicU64::new(0);
+        static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
+        let Some(pass) = HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame) else {
             return Some(gpu);
-        }
+        };
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4840,6 +5009,7 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
+        pass.finish();
         Some(gpu)
     }
 
@@ -5030,12 +5200,13 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        if !self.bind(list, &p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        self.observe_rr_dispatch(&p);
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let [x, y, z] = if threads { groups_of(&p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -5047,7 +5218,8 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        match group_base(p) {
+        crate::barriers::flush(list);
+        match group_base(&p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
@@ -5085,7 +5257,7 @@ impl State {
         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         let (targets, depth): (&[usize], _) =
             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
-        crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
+        crate::passrec::before(list, &p, what, || self.record_views(&p, compute), targets, depth)
     }
 
     /// The views the tables of `p`'s stages name, as the title's records
@@ -5879,6 +6051,7 @@ impl State {
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            crate::barriers::flush(list);
             // SAFETY: an open list (`ID3D12GraphicsCommandList7` inherits `DispatchMesh`
             // from `ID3D12GraphicsCommandList6`, no per-draw COM QueryInterface needed).
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
@@ -7551,7 +7724,7 @@ impl State {
         if p.compute || p.mesh {
             return;
         }
-        crate::hudless::before_target_draw(list, target as This, p, triangle);
+        crate::hudless::before_target_draw(list, target as This, &p, triangle);
     }
 
     pub(crate) fn draw(
@@ -7611,6 +7784,7 @@ impl State {
                 viewports(list, &[viewport]);
             }
             let half = hud.is_none() && frontend.is_none() && self.half_ui(list);
+            crate::barriers::flush(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -7939,6 +8113,7 @@ impl State {
                 viewports(list, &[viewport]);
             }
             let half = hud.is_none() && self.half_ui(list);
+            crate::barriers::flush(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 if expand_rects {
@@ -8075,7 +8250,7 @@ impl State {
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
         let based = if kind == DISPATCH && max == 1 && count.is_none() {
-            group_base(p)
+            group_base(&p)
         } else {
             None
         };
@@ -8123,7 +8298,7 @@ impl State {
                 return false;
             };
             #[cfg(feature = "diagnostics")]
-            note_based(exempt, parts.is_some().then_some(p));
+            note_based(exempt, parts.is_some().then_some(p.as_ref()));
             // Diagnostics: whether a record executed as made by its count's
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
@@ -8152,12 +8327,15 @@ impl State {
         let ran = match exec_kind {
             DRAW | INDEXED => self.prepare(list, exec_kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => self.bind(list, &p, true),
             _ => false,
         };
         if !ran {
             why("prepare failed");
             return false;
+        }
+        if exec_kind == DISPATCH {
+            self.observe_rr_dispatch(&p);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -8188,6 +8366,7 @@ impl State {
         });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
+        crate::barriers::flush(list);
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
                 for part in 0..crate::indirect::SPLIT {
@@ -9246,5 +9425,95 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod heap_pass_tests {
+    use super::HeapPass;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    #[test]
+    fn heap_pass_eight_thread_burst_admits_exactly_one_without_blocking_siblings() {
+        const THREADS: usize = 8;
+        let claimed = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicU64::new(0));
+        let lock = Arc::new(Mutex::new(()));
+        let start = Arc::new(Barrier::new(THREADS));
+        let winners = Arc::new(AtomicUsize::new(0));
+        let skipped = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let claimed = Arc::clone(&claimed);
+            let completed = Arc::clone(&completed);
+            let lock = Arc::clone(&lock);
+            let start = Arc::clone(&start);
+            let winners = Arc::clone(&winners);
+            let skipped = Arc::clone(&skipped);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                if let Some(pass) = HeapPass::begin(&claimed, &completed, &lock, 42) {
+                    winners.fetch_add(1, Ordering::Relaxed);
+                    while skipped.load(Ordering::Acquire) < THREADS - 1 {
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(claimed.load(Ordering::Acquire), 43);
+                    assert_eq!(completed.load(Ordering::Acquire), 0);
+                    pass.finish();
+                } else {
+                    skipped.fetch_add(1, Ordering::Release);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(winners.load(Ordering::Relaxed), 1);
+        assert_eq!(skipped.load(Ordering::Relaxed), THREADS - 1);
+        assert_eq!(claimed.load(Ordering::Acquire), 43);
+        assert_eq!(completed.load(Ordering::Acquire), 43);
+    }
+
+    #[test]
+    fn heap_pass_out_of_order_and_stale_frames() {
+        let claimed = AtomicU64::new(0);
+        let completed = AtomicU64::new(0);
+        let lock = Mutex::new(());
+        let run = |f: u64| {
+            let Some(p) = HeapPass::begin(&claimed, &completed, &lock, f) else {
+                return false;
+            };
+            p.finish();
+            true
+        };
+        let admitted: Vec<bool> = [0u64, 0, 11, 10, 11, 12].into_iter().map(run).collect();
+        assert_eq!(admitted, vec![true, false, true, false, false, true]);
+        assert!(run(u64::MAX - 2));
+        assert!(run(u64::MAX - 1));
+        assert!(!run(u64::MAX));
+        assert!(!run(0));
+
+        // Delayed earlier frame skips if a newer frame finishes while waiting.
+        let c = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicU64::new(0));
+        let lk = Arc::new(Mutex::new(()));
+        let p1 = HeapPass::begin(&c, &done, &lk, 5).unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let (c2, done2, lk2, e2) = (Arc::clone(&c), Arc::clone(&done), Arc::clone(&lk), Arc::clone(&entered));
+        let h = std::thread::spawn(move || {
+            let p2 = HeapPass::begin(&c2, &done2, &lk2, 6).unwrap();
+            e2.store(true, Ordering::Release);
+            p2.finish();
+        });
+        while c.load(Ordering::Acquire) < 7 {
+            std::thread::yield_now();
+        }
+        assert!(!entered.load(Ordering::Acquire));
+        p1.finish();
+        h.join().unwrap();
+        assert!(entered.load(Ordering::Acquire));
+        assert_eq!(done.load(Ordering::Acquire), 7);
     }
 }

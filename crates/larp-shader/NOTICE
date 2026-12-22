@@ -1,0 +1,9 @@
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+AMER shader translator optimizations, IR verifier, alias analysis, and
+modifications Copyright (C) 2026 Moriz Brasco (https://github.com/MorizBrasco/amer).
+
+Per GNU GPL v3.0 Sections 4, 5 & 7b, all copies, forks, and derivative works
+using this crate must preserve this copyright and attribution notice.
+(Kept in crate NOTICE to preserve byte-exact shader cache source digests.)

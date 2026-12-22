@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The warm manifest: for each title pipeline made in an earlier run of the
 //! same build, the name of its blob on disk (`super::blobs::name`), so that a
 //! start after the first passes over a pipeline made only for its blob
@@ -40,8 +43,10 @@ use std::sync::{Mutex, OnceLock};
 const FILE: &str = "warm-manifest-v1.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
-/// name follows from changes it.
-const VERSION: &[u8] = b"warm-manifest-v1";
+/// name follows from changes it. `v2` replaces whole-executable hashing with
+/// semantic pipeline-source hashing plus per-pipeline scoped `rules_for` keys
+/// so scoped translator edits (e.g., RayQuery) only invalidate affected entries.
+const VERSION: &[u8] = b"warm-manifest-v2";
 const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
@@ -260,7 +265,7 @@ pub(crate) fn load() {
     };
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
+    let path = dir.join(manifest_file_name(&crate::shader_replace::identity()));
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
@@ -296,6 +301,27 @@ pub(crate) fn load() {
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
 pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
+}
+
+/// Derives the 32-hex manifest lookup key for a pipeline from its structural
+/// `base_key` (`Pending::key`) and each stage shader's scoped `rules_for`
+/// digest (`Shader::rules_digest`).
+///
+/// Unchanged scoped subsystems keep identical keys across rebuilds, while any
+/// edit to a scoped subsystem (e.g., `rayquery.rs`, `intersect.rs`, `alike.rs`)
+/// mutates only the keys of pipelines whose shaders use that subsystem.
+pub(crate) fn pipeline_key<'a>(
+    base_key: &str,
+    shader_rules: impl IntoIterator<Item = &'a [u8; 32]>,
+) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"AMER_MAN_KEY_V2");
+    hash.update(&(base_key.len() as u64).to_le_bytes());
+    hash.update(base_key.as_bytes());
+    for digest in shader_rules {
+        hash.update(digest);
+    }
+    hash.finalize().to_hex()[..32].to_owned()
 }
 
 /// The blob's name the manifest has for the title pipeline with `key`.
@@ -423,10 +449,21 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
     bytes
 }
 
+/// Per-shader-replace manifest filename so running two different
+/// `shader-replace` sets (e.g. 144 stock vs 86 clean) never overwrites
+/// the other set's warm manifest and triggers in-play PSO stalls.
+fn manifest_file_name(replacements: &[u8; 32]) -> String {
+    format!(
+        "warm-manifest-v1-{:02x}{:02x}{:02x}{:02x}.bin",
+        replacements[0], replacements[1], replacements[2], replacements[3]
+    )
+}
+
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let base = path.file_name().and_then(OsStr::to_str).unwrap_or(FILE);
+    let tmp = path.with_file_name(format!("{base}.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -470,11 +507,13 @@ fn to_hex(bytes: &[u8; 16]) -> String {
 struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
-    /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
-    exe: [u8; 32],
-    /// The translation's settings ([`translation_settings`]); its sources
-    /// are in [`Parts::exe`].
+    /// Digest of the core translator and pipeline-description sources
+    /// ([`pipeline_sources_digest`]); excludes scoped translator subsystems
+    /// (keyed per pipeline via [`pipeline_key`]), auxiliary/verifier files,
+    /// and non-pipeline runtime code.
+    sources: [u8; 32],
+    /// The translation's settings ([`translation_settings`]); its core sources
+    /// are in [`Parts::sources`].
     translation: [u8; 32],
     diagnostics: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
@@ -501,7 +540,7 @@ impl Parts {
         };
         part(VERSION);
         part(&self.dir);
-        part(&self.exe);
+        part(&self.sources);
         part(&self.translation);
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
@@ -522,19 +561,12 @@ impl Parts {
     }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
+/// This run's identity.
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
-    };
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe,
+        sources: *pipeline_sources_digest(),
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
         replacements: crate::shader_replace::identity(),
@@ -603,11 +635,32 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
+/// Digest of the core translator and host pipeline-description sources that
+/// determine a pipeline's blob name (`blobs::name`). Scoped translator
+/// subsystems (`larp_shader::scoped_sources`: e.g., `rayquery.rs`,
+/// `intersect.rs`, `alike.rs`) are intentionally excluded here and keyed per
+/// pipeline via [`pipeline_key`], and non-pipeline runtime/UI/verifier sources
+/// are excluded so rebuilding them never invalidates the warm manifest.
+fn pipeline_sources_digest() -> &'static [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        let extra: [&str; 8] = [
+            include_str!("../../../larp-shader/src/emit/rect.rs"),
+            include_str!("../shader_cache.rs"),
+            include_str!("../shader_replace.rs"),
+            include_str!("../pipeline.rs"),
+            include_str!("host.rs"),
+            include_str!("blobs.rs"),
+            include_str!("samplers.rs"),
+            include_str!("../resource.rs"),
+        ];
+        for source in larp_shader::sources().iter().copied().chain(extra) {
+            hash.update(&(source.len() as u64).to_le_bytes());
+            hash.update(source.as_bytes());
+        }
+        *hash.finalize().as_bytes()
+    })
 }
 
 /// The loaded module `name`: its path, size and modification time, or that
@@ -672,7 +725,7 @@ mod tests {
     fn parts() -> Parts {
         Parts {
             dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
-            exe: [1; 32],
+            sources: [1; 32],
             translation: [2; 32],
             diagnostics: false,
             replacements: [3; 32],
@@ -698,7 +751,7 @@ mod tests {
         type Flip = fn(&mut Parts);
         let flips: [(&str, Flip); 15] = [
             ("dir", |p| p.dir.push(b'2')),
-            ("exe", |p| p.exe[31] ^= 1),
+            ("sources", |p| p.sources[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("diagnostics", |p| p.diagnostics = true),
             ("replacements", |p| p.replacements[5] ^= 1),
@@ -935,5 +988,64 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn pipeline_key_isolates_scoped_shader_rules_and_keeps_unaffected_entries_warm() {
+        let base_a = "0123456789abcdef0123456789abcdef";
+        let base_b = "fedcba9876543210fedcba9876543210";
+        let plain_rules = [0u8; 32];
+        let mut rq_rules_v1 = [0u8; 32];
+        rq_rules_v1[0] = 0x11;
+        let mut rq_rules_v2 = rq_rules_v1;
+        rq_rules_v2[31] ^= 0x01;
+
+        let plain_k1 = pipeline_key(base_a, [&plain_rules, &plain_rules]);
+        let plain_k2 = pipeline_key(base_a, [&plain_rules, &plain_rules]);
+        let rq_k1 = pipeline_key(base_b, [&rq_rules_v1]);
+        let rq_k2 = pipeline_key(base_b, [&rq_rules_v2]);
+
+        assert_eq!(plain_k1.len(), 32);
+        assert!(hex16(&plain_k1).is_some(), "manifest key must be valid 32-char lowercase hex");
+        assert_eq!(plain_k1, plain_k2, "identical base + rules must keep identical manifest key");
+        assert_ne!(rq_k1, rq_k2, "1-byte scoped rules change must produce a distinct manifest key");
+        assert_ne!(plain_k1, rq_k1);
+
+        // Unaffected pipeline still resolves in a manifest containing both entries while
+        // the mutated RayQuery pipeline cleanly misses.
+        let mut entries = Entries::new();
+        assert!(note_into(&mut entries, &plain_k1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(note_into(&mut entries, &rq_k1, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        assert_eq!(
+            entries.get(&hex16(&plain_k2).unwrap()).map(to_hex).as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(entries.get(&hex16(&rq_k2).unwrap()), None);
+    }
+
+    #[test]
+    fn legacy_v1_manifest_bytes_are_rejected_cleanly_as_stale() {
+        // Simulate a pre-Pilar-0.3 `warm-manifest-v1.bin` encoded with `VICMAN01`
+        // and an older v1 identity: `decode` under the current v2 identity must
+        // return `None` (cleanly treated as stale) without panicking or corrupting.
+        let v1_identity = [0x5Au8; IDENTITY];
+        let v2_identity = parts().identity();
+        assert_ne!(v1_identity, v2_identity);
+        let legacy_bytes = encode(&v1_identity, vec![(name(1), name(2)), (name(3), name(4))]);
+        assert_eq!(&legacy_bytes[..MAGIC.len()], MAGIC);
+        assert_eq!(decode(&legacy_bytes, &v2_identity), None);
+        assert_eq!(decode(&legacy_bytes, &v1_identity).map(|m| m.len()), Some(2));
+    }
+
+    #[test]
+    fn manifest_file_name_isolates_distinct_shader_replace_sets() {
+        let rep_144 = [0x12u8; 32];
+        let rep_86 = [0xab, 0xcd, 0xef, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let f_144 = manifest_file_name(&rep_144);
+        let f_86 = manifest_file_name(&rep_86);
+        assert_eq!(f_144, "warm-manifest-v1-12121212.bin");
+        assert_eq!(f_86, "warm-manifest-v1-abcdef01.bin");
+        assert_ne!(f_144, f_86);
+        assert_ne!(f_144, FILE);
     }
 }

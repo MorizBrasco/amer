@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
+// Per GNU GPL v3.0 (Sections 4, 5 & 7b), copies and forks must preserve this notice.
 // ============================================================================
 // LarpUniversalLauncher.cs — AMER Lightweight Universal Launcher (by Moriz Brasco)
-// Native C# WinForms (.NET 4.8, 0 WebView2/Electron, ~145 KB single .exe)
+// Native C# WinForms (.NET 4.8, 0 WebView2/Electron, single portable .exe)
 // Clean gamer-first UX: Play, Settings (Auto-Save), Logs
 // ============================================================================
 using System;
@@ -24,9 +27,12 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("AMER Launcher")]
+[assembly: AssemblyDescription("AMER Universal Launcher — GNU GPL v3.0 or later")]
+[assembly: AssemblyCompany("Moriz Brasco / AMER")]
 [assembly: AssemblyProduct("AMER")]
-[assembly: AssemblyVersion("5.2.8.1")]
-[assembly: AssemblyFileVersion("5.2.8.1")]
+[assembly: AssemblyCopyright("Copyright (C) 2026 Moriz Brasco — GNU GPL-3.0-or-later")]
+[assembly: AssemblyVersion("6.0.0.0")]
+[assembly: AssemblyFileVersion("6.0.0.0")]
 
 namespace AmerLauncher
 {
@@ -404,9 +410,12 @@ namespace AmerLauncher
         };
 
         // Main Graphics tab: clean everyday player settings
+        private static readonly string[] DENSITY = new[] { "default", "0%", "10%", "25%", "40%", "50%", "65%", "75%", "85%", "100%", "125%", "150%" };
         public static readonly SettingDef[] MainGraphicsDefs = new SettingDef[]
         {
             new SettingDef("texture_detail", "Texture Detail", "Lower steps reduce texture VRAM usage.", "Graphics", new[] { "default", "full", "1 level down", "2 levels down" }),
+            new SettingDef("crowd_density", "Crowd Density", "Ambient pedestrian & scenario spawn density (0%-150%; helps 4-6 GB GPUs keep smooth VRAM & FPS).", "Graphics", DENSITY),
+            new SettingDef("traffic_density", "Traffic Density", "Road & parked vehicle spawn density (0%-150%; helps 4-6 GB GPUs keep smooth VRAM & FPS).", "Graphics", DENSITY),
             new SettingDef("directional_shadow_quality", "Sun Shadows", "Primary sunlight shadow quality.", "Graphics", QUALITY),
             new SettingDef("shadow_soft_shadows", "Soft Shadows", "Shadow edge softness.", "Graphics", QUALITY),
             new SettingDef("local_shadow_quality", "Local Shadows", "Shadows from street and interior lights.", "Graphics", QUALITY),
@@ -417,7 +426,17 @@ namespace AmerLauncher
             new SettingDef("particle_quality", "Particles", "Smoke, sparks, and weather particles.", "Graphics", QUALITY),
             new SettingDef("object_detail_distance", "Object Detail Distance", "Draw distance for world detail.", "Graphics", DIST),
             new SettingDef("grass_lod", "Grass Distance", "Draw distance for grass foliage.", "Graphics", DIST),
+            new SettingDef("depth_of_field", "Depth of Field (DoF)", "Camera background blur (live toggle, zero PSO rebuild).", "Graphics", SWITCH),
             new SettingDef("motion_blur", "Motion Blur", "Camera and movement motion blur.", "Graphics", SWITCH),
+            new SettingDef("film_grain", "Film Grain", "Camera film grain noise overlay (live toggle).", "Graphics", SWITCH),
+            new SettingDef("chromatic_aberration", "Chromatic Aberration", "RGB lens color fringing at screen edges (live toggle).", "Graphics", SWITCH),
+            new SettingDef("vignette", "Vignette", "Darkened screen edges and screen gradients (live toggle).", "Graphics", SWITCH),
+            new SettingDef("lens_flares", "Lens Flares", "Bright camera lens flares and glare halos (live toggle).", "Graphics", SWITCH),
+            new SettingDef("color_filter", "Game Filter", "Built-in cinematic color filter (< 0.2 ms, HUD untouched, no ReShade).", "Graphics", new[] { "default", "Off", "Vice", "Noir", "Sunset", "Bleach", "Clean", "Neon", "Gold" }),
+            new SettingDef("color_filter_strength", "Filter Strength", "Blend strength of the active Game Filter.", "Graphics", new[] { "default", "25%", "50%", "75%", "100%" }),
+            new SettingDef("filter_vibrance", "Vibrance", "Skin-safe luminance-preserving color vibrance (-20% to +40%).", "Graphics", new[] { "default", "-20%", "-10%", "0%", "+10%", "+20%", "+30%", "+40%" }),
+            new SettingDef("filter_contrast", "Contrast", "Filmic contrast with shadow/highlight protection.", "Graphics", new[] { "default", "-15%", "-10%", "-5%", "0%", "+5%", "+10%", "+15%", "+20%", "+25%" }),
+            new SettingDef("filter_sharpen", "Sharpen", "Lightweight CAS-lite edge sharpening on scene plane only.", "Graphics", new[] { "default", "off", "0.1", "0.2", "0.3", "0.4", "0.5" }),
             new SettingDef("exposure", "Exposure (EV)", "Brightness adjustment in stops.", "Graphics", new[] { "default", "-2.0", "-1.5", "-1.0", "-0.75", "-0.5", "-0.25", "0.0", "+0.25", "+0.5", "+0.75", "+1.0", "+1.5", "+2.0" }),
             new SettingDef("gamma", "Gamma", "Display gamma (default 15).", "Graphics", new[] { "default", "0","1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16","17","18","19","20","21","22","23","24","25","26","27","28","29","30" }),
             new SettingDef("first_person", "First-Person View", "Enable first-person mode (or F7 in-game).", "Graphics", SWITCH),
@@ -545,6 +564,9 @@ namespace AmerLauncher
         public bool StrictTiledAlias = false;
         public bool DualSense = false;
         public bool Trainer = false;
+        public bool DlssRr = false;
+        public string DlssRrPreset = "F";
+        public string DisabledMods = "";
 
         public static string NormalizeVramMode(string v)
         {
@@ -573,11 +595,15 @@ namespace AmerLauncher
             {
                 c.Upscaler = "fsr"; c.DlssPreset = "Default"; c.Reflex = "off"; c.FrameGenerator = "fsr";
             }
+            c.Console = (gpu.IsLowVram || gpu.Is8GbVram) ? "series-s" : "series-x";
             c.FpsCap = gpu.IsLowVram ? "30" : "60";
-            c.UpscalerScale = gpu.IsLowVram ? "0.50" : (gpu.Is8GbVram ? "0.58" : "0.667");
+            // 8 GB and 12 GB+ GPUs keep full Quality (0.667) with zero 6 GB tuners.
+            c.UpscalerScale = gpu.IsLowVram ? "0.50" : "0.667";
             c.RayTracing = !gpu.IsGtx16 && !gpu.IsLegacyNoMesh;
-            c.VramMode = "Auto";
+            c.VramMode = (gpu.IsLowVram || gpu.Is8GbVram) ? "Auto" : "Off";
             c.Optimize6GbVram = gpu.IsLowVram;
+            c.DlssRr = false;
+            c.DlssRrPreset = "F";
             return c;
         }
 
@@ -633,6 +659,9 @@ namespace AmerLauncher
                         case "strict_tiled_alias": c.StrictTiledAlias = b; break;
                         case "dualsense": c.DualSense = b; break;
                         case "trainer": c.Trainer = b; break;
+                        case "dlss_rr": c.DlssRr = b; break;
+                        case "dlss_rr_preset": c.DlssRrPreset = (v == "D" || v == "E" || v == "F") ? v : "F"; break;
+                        case "disabled_mods": c.DisabledMods = v; break;
                     }
                 }
                 if (!hasVramMode)
@@ -679,6 +708,9 @@ namespace AmerLauncher
             sb.AppendLine("strict_tiled_alias = " + (StrictTiledAlias ? "1" : "0"));
             sb.AppendLine("dualsense = " + (DualSense ? "1" : "0"));
             sb.AppendLine("trainer = " + (Trainer ? "1" : "0"));
+            sb.AppendLine("dlss_rr = " + (DlssRr ? "1" : "0"));
+            sb.AppendLine("dlss_rr_preset = " + DlssRrPreset);
+            sb.AppendLine("disabled_mods = " + DisabledMods);
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
         }
 
@@ -744,7 +776,10 @@ namespace AmerLauncher
                 "language", "resolution", "frame_rate", "upscaler", "upscaler_mode", "upscaler_sharpening",
                 "hud_placement", "hud_scale", "exposure", "frame_generation", "frame_generator", "reflex",
                 "texture_detail", "nvapi_cvv", "first_person", "scaling_mode", "taa", "motion_blur",
-                "motion_blur_limit", "motion_blur_scale", "gamma", "sync_interval"
+                "motion_blur_limit", "motion_blur_scale", "gamma", "sync_interval",
+                "crowd_density", "traffic_density", "depth_of_field", "vignette", "film_grain",
+                "chromatic_aberration", "lens_flares", "color_filter", "color_filter_strength",
+                "filter_vibrance", "filter_contrast", "filter_sharpen", "ray_reconstruction", "rr_preset"
             };
 
             Dictionary<string, string> merged = Load(iniPath);
@@ -1178,9 +1213,10 @@ namespace AmerLauncher
             Cursor = Cursors.Hand;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         }
-        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Cursor = Enabled ? Cursors.Hand : Cursors.Default; if (!Enabled) _hover = false; Invalidate(); base.OnEnabledChanged(e); }
+        protected override void OnMouseEnter(EventArgs e) { if (!Enabled) return; _hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { _hover = false; Invalidate(); base.OnMouseLeave(e); }
-        protected override void OnClick(EventArgs e) { Checked = !Checked; base.OnClick(e); }
+        protected override void OnClick(EventArgs e) { if (!Enabled) return; Checked = !Checked; base.OnClick(e); }
         protected override void OnPaint(PaintEventArgs e)
         {
             if (Pal == null) return;
@@ -1189,14 +1225,150 @@ namespace AmerLauncher
             g.Clear(Parent != null ? Parent.BackColor : Pal.BgElevated);
             RectangleF track = new RectangleF(1, 1, Width - 3, Height - 3);
             float rad = track.Height / 2f;
-            Color bg = _checked ? (_hover ? Pal.AccentHover : Pal.Accent) : (_hover ? Pal.SurfaceHover : Pal.Surface);
-            Color bd = _checked ? bg : (_hover ? Pal.BorderStrong : Pal.Border);
+            Color bg, bd, thumbCol;
+            if (!Enabled)
+            {
+                bg = Pal.Surface;
+                bd = Pal.Border;
+                thumbCol = Color.FromArgb(110, Pal.FgMuted);
+            }
+            else
+            {
+                bg = _checked ? (_hover ? Pal.AccentHover : Pal.Accent) : (_hover ? Pal.SurfaceHover : Pal.Surface);
+                bd = _checked ? bg : (_hover ? Pal.BorderStrong : Pal.Border);
+                thumbCol = _checked ? Pal.AccentFg : Pal.FgMuted;
+            }
             using (SolidBrush b = new SolidBrush(bg)) Gfx.FillRound(g, b, track, rad);
             using (Pen p = new Pen(bd, 1f)) Gfx.DrawRound(g, p, track, rad);
             float pad = 3.5f, thumbD = track.Height - pad * 2f;
             float tx = _checked ? (track.Right - thumbD - pad) : (track.Left + pad);
-            using (SolidBrush tb = new SolidBrush(_checked ? Pal.AccentFg : Pal.FgMuted))
+            using (SolidBrush tb = new SolidBrush(thumbCol))
                 g.FillEllipse(tb, tx, track.Top + pad, thumbD, thumbD);
+        }
+    }
+
+    class ModernSlider : Control
+    {
+        private int _min = 0, _max = 10, _val = 8;
+        private bool _hover, _dragging;
+        public Palette Pal { get; set; }
+        public event EventHandler ValueChanged;
+
+        public int Minimum
+        {
+            get { return _min; }
+            set { _min = value; if (_max < _min) _max = _min; if (_val < _min) _val = _min; Invalidate(); }
+        }
+        public int Maximum
+        {
+            get { return _max; }
+            set { _max = Math.Max(_min, value); if (_val > _max) _val = _max; Invalidate(); }
+        }
+        public int Value
+        {
+            get { return _val; }
+            set
+            {
+                int clamped = Math.Max(_min, Math.Min(_max, value));
+                if (_val != clamped)
+                {
+                    _val = clamped;
+                    Invalidate();
+                    if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+                }
+            }
+        }
+        public void SetValueSilent(int value)
+        {
+            int clamped = Math.Max(_min, Math.Min(_max, value));
+            if (_val != clamped) { _val = clamped; Invalidate(); }
+        }
+        public ModernSlider(float dpi, int logicalW = 120)
+        {
+            Size = new Size((int)Math.Round(logicalW * dpi), (int)Math.Round(26 * dpi));
+            Cursor = Cursors.Hand;
+            TabStop = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        }
+        private int ValueFromX(int x)
+        {
+            float pad = Math.Max(8f, Height * 0.32f);
+            float span = Math.Max(1f, Width - pad * 2f);
+            float t = (x - pad) / span;
+            if (t < 0f) t = 0f; else if (t > 1f) t = 1f;
+            return _min + (int)Math.Round(t * (_max - _min));
+        }
+        protected override void OnEnabledChanged(EventArgs e) { Cursor = Enabled ? Cursors.Hand : Cursors.Default; if (!Enabled) { _hover = false; _dragging = false; } Invalidate(); base.OnEnabledChanged(e); }
+        protected override void OnMouseEnter(EventArgs e) { if (!Enabled) return; _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (!Enabled || e.Button != MouseButtons.Left) return;
+            Focus();
+            _dragging = true;
+            Capture = true;
+            Value = ValueFromX(e.X);
+            Invalidate();
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_dragging && Enabled) Value = ValueFromX(e.X);
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_dragging) { _dragging = false; Capture = false; Invalidate(); }
+        }
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            if (!Enabled) return;
+            if (e.Delta > 0) Value = _val + 1;
+            else if (e.Delta < 0) Value = _val - 1;
+        }
+        protected override bool IsInputKey(Keys keyData)
+        {
+            if (keyData == Keys.Left || keyData == Keys.Right || keyData == Keys.Home || keyData == Keys.End) return true;
+            return base.IsInputKey(keyData);
+        }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (!Enabled) return;
+            if (e.KeyCode == Keys.Left) { Value = _val - 1; e.Handled = true; }
+            else if (e.KeyCode == Keys.Right) { Value = _val + 1; e.Handled = true; }
+            else if (e.KeyCode == Keys.Home) { Value = _min; e.Handled = true; }
+            else if (e.KeyCode == Keys.End) { Value = _max; e.Handled = true; }
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Pal == null) return;
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Pal.BgElevated);
+            float pad = Math.Max(8f, Height * 0.32f);
+            float trackH = Math.Max(4f, Height * 0.22f);
+            float cy = Height / 2f;
+            float span = Math.Max(1f, Width - pad * 2f);
+            float frac = (_max > _min) ? (float)(_val - _min) / (_max - _min) : 0f;
+            float thumbX = pad + frac * span;
+            RectangleF trackRect = new RectangleF(pad, cy - trackH / 2f, span, trackH);
+            using (SolidBrush bg = new SolidBrush(Pal.Surface)) Gfx.FillRound(g, bg, trackRect, trackH / 2f);
+            using (Pen bd = new Pen(Pal.Border, 1f)) Gfx.DrawRound(g, bd, trackRect, trackH / 2f);
+            float fillW = Math.Max(0f, thumbX - pad);
+            if (fillW > 1f)
+            {
+                RectangleF fillRect = new RectangleF(pad, cy - trackH / 2f, fillW, trackH);
+                Color ac = !Enabled ? Pal.FgMuted : ((_hover || _dragging) ? Pal.AccentHover : Pal.Accent);
+                using (SolidBrush ab = new SolidBrush(ac)) Gfx.FillRound(g, ab, fillRect, trackH / 2f);
+            }
+            float thumbD = (_hover || _dragging) ? Math.Max(13f, Height * 0.56f) : Math.Max(11.5f, Height * 0.48f);
+            RectangleF thumbRect = new RectangleF(thumbX - thumbD / 2f, cy - thumbD / 2f, thumbD, thumbD);
+            Color ring = !Enabled ? Pal.Border : ((_hover || _dragging) ? Pal.AccentHover : Pal.Accent);
+            using (SolidBrush tb = new SolidBrush(Enabled ? Pal.AccentFg : Pal.FgMuted)) g.FillEllipse(tb, thumbRect);
+            using (Pen rp = new Pen(ring, 2f)) g.DrawEllipse(rp, thumbRect);
         }
     }
 
@@ -1293,12 +1465,13 @@ namespace AmerLauncher
             Cursor = Cursors.Hand;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         }
-        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Cursor = Enabled ? Cursors.Hand : Cursors.Default; if (!Enabled) _hover = false; Invalidate(); base.OnEnabledChanged(e); }
+        protected override void OnMouseEnter(EventArgs e) { if (!Enabled) return; _hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { _hover = false; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnClick(EventArgs e)
         {
             base.OnClick(e);
-            if (Pal == null) return;
+            if (!Enabled || Pal == null) return;
             ContextMenuStrip cms = new ContextMenuStrip { Renderer = new ThemedMenuRenderer(Pal), ShowImageMargin = false, Font = new Font("Segoe UI", 8.8f), MaximumSize = new Size(Math.Max(Width, 210), 340) };
             foreach (string opt in Items)
             {
@@ -1346,14 +1519,15 @@ namespace AmerLauncher
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             g.Clear(Parent != null ? Parent.BackColor : Pal.BgElevated);
             RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-            using (SolidBrush b = new SolidBrush(_hover ? Pal.SurfaceHover : Pal.Surface)) Gfx.FillRound(g, b, r, 6);
-            using (Pen p = new Pen(_hover ? Pal.BorderStrong : Pal.Border, 1f)) Gfx.DrawRound(g, p, r, 6);
+            bool activeHover = Enabled && _hover;
+            using (SolidBrush b = new SolidBrush(activeHover ? Pal.SurfaceHover : Pal.Surface)) Gfx.FillRound(g, b, r, 6);
+            using (Pen p = new Pen(activeHover ? Pal.BorderStrong : Pal.Border, 1f)) Gfx.DrawRound(g, p, r, 6);
             using (Font f = new Font("Segoe UI", 8.8f))
-            using (SolidBrush tb = new SolidBrush(Pal.Fg))
-                g.DrawString(_value, f, tb, new RectangleF(10, 0, Width - 30, Height), new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter });
-            float cx = Width - 14f, cy = Height / 2f;
-            using (Pen cp = new Pen(_hover ? Pal.Accent : Pal.FgMuted, 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-            { g.DrawLine(cp, cx - 4f, cy - 2f, cx, cy + 2.5f); g.DrawLine(cp, cx, cy + 2.5f, cx + 4f, cy - 2f); }
+            using (SolidBrush tb = new SolidBrush(Enabled ? Pal.Fg : Pal.FgMuted))
+                g.DrawString(_value, f, tb, new RectangleF(10, 0, Width - 26, Height), new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter });
+            float cx = Width - 12f, cy = Height / 2f;
+            using (Pen cp = new Pen(activeHover ? Pal.Accent : Pal.FgMuted, 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            { g.DrawLine(cp, cx - 3.5f, cy - 2f, cx, cy + 2.2f); g.DrawLine(cp, cx, cy + 2.2f, cx + 3.5f, cy - 2f); }
         }
     }
 
@@ -1448,7 +1622,7 @@ namespace AmerLauncher
     // ========================================================================
     class LauncherForm : Form
     {
-        private const string AppVersion = "5.2.8.1";
+        private const string AppVersion = "6.0.0";
         private readonly string _larpRoot, _configPath;
         private readonly NativeApi.GpuInfo _gpu;
         private readonly Size _nativeRes;
@@ -1508,12 +1682,17 @@ namespace AmerLauncher
         private ProgressBar _progPreload;
 
         // Quick Settings on Play (synced live with Settings)
-        private ModernDropdown _qRes, _qScale;
-        private SegmentedControl _qFps, _qConsole, _qUpscaler, _qFg, _qTex;
+        private static readonly string[] DensitySteps = new[] { "0%", "10%", "25%", "40%", "50%", "65%", "75%", "85%", "100%", "125%", "150%" };
+        private ModernDropdown _qRes, _qScale, _qRrPreset, _qTex, _qFilter, _qFilterStrength;
+        private SegmentedControl _qFps, _qConsole, _qUpscaler, _qFg;
         private ModernDropdown _qFgBackend;
-        private ToggleSwitch _qOpt6Gb, _qOpt8Gb, _qRt;
+        private ToggleSwitch _qOpt6Gb, _qOpt8Gb, _qRt, _qRr;
+        private ModernSlider _qSlCrowd, _qSlTraffic;
+        private Label _qLblCrowdVal, _qLblTrafficVal, _lblPresetTileDesc;
+        private AccentButton _qBtnPresetStock, _qBtnPresetPs5Pro, _qBtnPresetHighEnd;
+        private AccentButton _btnPreStock, _btnPrePs5Pro, _btnPreHighEnd;
         private ModernDropdown _qGpuMode, _ddGpuMode;
-        private Label _lblGpuTileDesc, _lblResRtDesc, _lblRtStatus;
+        private Label _lblGpuTileDesc, _lblResRtDesc;
         private Label _lbl6GbStatus;
 
         // PC Setup Page
@@ -1522,14 +1701,17 @@ namespace AmerLauncher
         private Label _lblMfgVal;
         private AccentButton _btnDlMfg;
 
-        // Settings Sub-tabs (4 clean tabs: Display & Upscaling, Graphics, Controls, Engine INI)
-        private AccentButton _subBtnGfx, _subBtnUp, _subBtnCtrl, _subBtnAdv;
-        private Panel _subGfx, _subUp, _subCtrl, _subAdv;
+        // Settings Sub-tabs (5 clean tabs: Display & Upscaling, Graphics, Controls, Engine INI, Mods)
+        private AccentButton _subBtnGfx, _subBtnUp, _subBtnCtrl, _subBtnAdv, _subBtnMods;
+        private Panel _subGfx, _subUp, _subCtrl, _subAdv, _subMods;
+        private FlowLayoutPanel _modsListHost;
+        private Label _lblProxyScan;
         private Label _lblAutoSaved;
 
         // Display & Upscaling Controls
         private SegmentedControl _segUpscaler, _segReflex;
-        private ModernDropdown _ddScale, _ddDlssPreset, _ddFgGen, _ddFgBackend, _ddSharpening;
+        private ModernDropdown _ddScale, _ddDlssPreset, _ddFgGen, _ddFgBackend, _ddSharpening, _ddRrPreset;
+        private ToggleSwitch _tgDlssRr;
         private AccentButton _btnDlDlss, _btnDlFsr, _btnDlXess;
         private Label _lblUpscalerRuntimeState;
         private SettingRowPanel _upFgBackendRow;
@@ -1567,15 +1749,21 @@ namespace AmerLauncher
             _logicalCores = Environment.ProcessorCount;
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) { _dpi = Math.Max(1.0f, g.DpiX / 96.0f); }
 
+            bool isFirstRun = !File.Exists(_configPath);
             _cfg = LauncherConfig.Load(_configPath, _gpu, _nativeRes);
+            if (isFirstRun && EffectiveVramMode() == "6 GB")
+            {
+                Apply6GbGraphicsPresetToIni(true);
+                SaveConfigSilent();
+            }
             _pal = _cfg.Theme == "light" ? Palette.Light() : Palette.Dark();
             _gameDir = LoadGameDir();
             TryAutoImportAppDataSaves();
 
             AutoScaleMode = AutoScaleMode.None;
             Text = "AMER";
-            Size = Z(940, 610);
-            MinimumSize = Z(860, 560);
+            Size = Z(960, 720);
+            MinimumSize = Z(910, 680);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Segoe UI", 9.1f);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
@@ -1598,13 +1786,34 @@ namespace AmerLauncher
             NativeApi.SetTitleBarTheme(Handle, _pal.IsDark);
         }
 
+        private static bool HasAnyStandardExe(string dir)
+        {
+            return File.Exists(Path.Combine(dir, @"bin\AmerAsli.exe")) || File.Exists(Path.Combine(dir, @"bin\larp.exe"));
+        }
+
+        private static string ResolveStandardExe(string larpRoot)
+        {
+            string amerAsli = Path.Combine(larpRoot, @"bin\AmerAsli.exe");
+            if (File.Exists(amerAsli)) return amerAsli;
+            return Path.Combine(larpRoot, @"bin\larp.exe");
+        }
+
+        private static string ResolveStandardShaderReplaceDir(string larpRoot, string exePath)
+        {
+            if (!string.IsNullOrEmpty(exePath) && string.Equals(Path.GetFileName(exePath), "AmerAsli.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                string hybridDir = Path.Combine(larpRoot, @"bin\shader-replace-hybrid");
+                if (Directory.Exists(hybridDir)) return hybridDir;
+            }
+            return Path.Combine(larpRoot, @"bin\shader-replace");
+        }
+
         private static string ResolveLarpRoot()
         {
             string exeDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
-            if (File.Exists(Path.Combine(exeDir, @"bin\larp.exe"))) return exeDir;
+            if (HasAnyStandardExe(exeDir)) return exeDir;
             string parent = Directory.GetParent(exeDir) != null ? Directory.GetParent(exeDir).FullName : exeDir;
-            if (File.Exists(Path.Combine(parent, @"bin\larp.exe"))) return parent;
-            if (File.Exists(@"D:\Larp\bin\larp.exe")) return @"D:\Larp";
+            if (HasAnyStandardExe(parent)) return parent;
             return exeDir;
         }
 
@@ -1719,15 +1928,15 @@ namespace AmerLauncher
 
         private CardPanel MakeBentoTile(string title, string desc, Control ctrl, out Label descLbl)
         {
-            CardPanel tile = new CardPanel { Dock = DockStyle.Fill, Margin = new Padding(S(6)), Padding = new Padding(S(16), S(12), S(16), S(12)), Pal = _pal };
-            Label lblTitle = new Label { Text = title, UseMnemonic = false, Dock = DockStyle.Top, Height = S(21), Font = new Font("Segoe UI", 9.6f, FontStyle.Bold), AutoEllipsis = true };
+            CardPanel tile = new CardPanel { Dock = DockStyle.Fill, Margin = new Padding(S(5)), Padding = new Padding(S(14), S(9), S(14), S(9)), Pal = _pal };
+            Label lblTitle = new Label { Text = title, UseMnemonic = false, Dock = DockStyle.Top, Height = S(20), Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), AutoEllipsis = true };
             _titleLabels.Add(lblTitle);
-            descLbl = new Label { Text = desc, UseMnemonic = false, Dock = DockStyle.Top, Height = S(18), Font = new Font("Segoe UI", 8.0f), AutoEllipsis = true };
+            descLbl = new Label { Text = desc, UseMnemonic = false, Dock = DockStyle.Top, Height = S(17), Font = new Font("Segoe UI", 8.0f), AutoEllipsis = true };
             _mutedLabels.Add(descLbl);
             Panel ctrlHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent };
-            ctrl.Location = P(0, 10);
+            ctrl.Location = P(0, 4);
             ctrlHost.Controls.Add(ctrl);
-            ctrlHost.Resize += (s, e) => { ctrl.Top = Math.Max(S(4), (ctrlHost.ClientSize.Height - ctrl.Height) / 2); };
+            ctrlHost.Resize += (s, e) => { ctrl.Top = Math.Max(0, (ctrlHost.ClientSize.Height - ctrl.Height) / 2); };
             tile.Controls.Add(ctrlHost);
             tile.Controls.Add(descLbl);
             tile.Controls.Add(lblTitle);
@@ -1777,32 +1986,37 @@ namespace AmerLauncher
                 _lblHeroStatus.Width = Math.Max(S(200), _btnMissingFix.Left - S(32));
             };
 
-            // 2. 2x3 Tuning Grid (Zero-scroll, Hardware Tuning Deck aesthetic)
+            // 2. 2x4 Tuning Grid (Zero-scroll, Hardware Tuning Deck aesthetic)
             _bentoGrid = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 2,
-                RowCount = 3,
+                RowCount = 4,
                 Padding = new Padding(0),
                 Margin = new Padding(0)
             };
             _bentoGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
             _bentoGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
-            _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 33.333f));
-            _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 33.333f));
-            _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 33.334f));
+            _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 25f));
+            _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 25f));
+            _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 25f));
+            _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 25f));
 
             List<string> resItems = new List<string> { string.Format("{0}x{1}", _nativeRes.Width, _nativeRes.Height), "1920x1080", "2560x1440", "3440x1440", "3840x2160", "1664x936", "1280x720" }
                 .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            _qRes = new ModernDropdown(resItems, _dpi, 186, true);
+            _qRes = new ModernDropdown(resItems, _dpi, 146, true);
             _qRt = new ToggleSwitch(_dpi);
+            _qRr = new ToggleSwitch(_dpi);
+            _qRrPreset = new ModernDropdown(new[] { "F", "E", "D" }, _dpi, 62);
             _qFps = new SegmentedControl(new[] { "30", "40", "60", "Uncap" }, _dpi);
             _qConsole = new SegmentedControl(new[] { "Series S", "Series X" }, _dpi);
             _qConsole.Width = S(172);
             _qUpscaler = new SegmentedControl(new[] { "dlss", "fsr", "xess", "dittosr", "off" }, _dpi);
             _qScale = new ModernDropdown(new[] { "0.50", "0.5333", "0.58", "0.667", "0.77", "1.00" }, _dpi, 116, true);
             _qFg = new SegmentedControl(new[] { "off", "2x", "3x", "4x", "5x", "6x" }, _dpi);
-            _qTex = new SegmentedControl(new[] { "full", "1 level down", "2 levels down" }, _dpi);
+            _qTex = new ModernDropdown(new[] { "full", "1 level down", "2 levels down" }, _dpi, 134);
+            _qFilter = new ModernDropdown(new[] { "Off", "Vice", "Noir", "Sunset", "Bleach", "Clean", "Neon", "Gold" }, _dpi, 114);
+            _qFilterStrength = new ModernDropdown(new[] { "100%", "75%", "50%", "25%" }, _dpi, 84);
             _qOpt6Gb = new ToggleSwitch(_dpi);
             _qOpt8Gb = new ToggleSwitch(_dpi);
             _qFgBackend = new ModernDropdown(new[] { "Auto", "dlss", "dlss-mfg", "mvfg", "fsr", "xess", "ditto" }, _dpi, 112);
@@ -1824,20 +2038,55 @@ namespace AmerLauncher
 
             Panel resRtBox = new Panel { Size = Z(396, 32), BackColor = Color.Transparent };
             _qRes.Location = P(0, 1);
-            Label lblRtCompact = new Label { Text = "RT", UseMnemonic = false, AutoSize = false, Size = Z(28, 30), Location = P(190, 1), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 9.6f, FontStyle.Bold) };
+            Label lblRtCompact = new Label { Text = "RT", UseMnemonic = false, AutoSize = false, Size = Z(24, 30), Location = P(150, 1), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 9.0f, FontStyle.Bold) };
             _titleLabels.Add(lblRtCompact);
-            _qRt.Left = S(222);
+            _qRt.Left = S(178);
             _qRt.Top = S(4);
-            _lblRtStatus = new Label { Text = GetRtShortStatus(), UseMnemonic = false, AutoSize = false, Size = Z(124, 32), Location = P(272, 0), TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Segoe UI", 8.8f, FontStyle.Bold), AutoEllipsis = true };
-            _titleLabels.Add(_lblRtStatus);
-            resRtBox.Controls.AddRange(new Control[] { _qRes, lblRtCompact, _qRt, _lblRtStatus });
+            Label lblRrCompact = new Label { Text = "RR", UseMnemonic = false, AutoSize = false, Size = Z(24, 30), Location = P(230, 1), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 9.0f, FontStyle.Bold) };
+            _titleLabels.Add(lblRrCompact);
+            _qRr.Left = S(258);
+            _qRr.Top = S(4);
+            _qRrPreset.Location = P(312, 1);
+            _toolTip.SetToolTip(_qRt, "Hardware DXR 1.1 Ray Tracing (ON = full lighting, OFF = ambient stand-in).");
+            _toolTip.SetToolTip(_qRr, "DLSS Ray Reconstruction (Opt-in, default OFF). Requires RTX GPU + bin\\dlss\\nvngx_dlssd.dll.");
+            _toolTip.SetToolTip(_qRrPreset, "DLSS Ray Reconstruction render preset (F default, E, or D).");
+            resRtBox.Controls.AddRange(new Control[] { _qRes, lblRtCompact, _qRt, lblRrCompact, _qRr, _qRrPreset });
 
-            Label d2, d3, d5;
-            _bentoGrid.Controls.Add(MakeBentoTile("Resolution & Ray Tracing", GetRtSummaryDesc(), resRtBox, out _lblResRtDesc), 0, 0);
+            Panel presetBox = new Panel { Size = Z(396, 32), BackColor = Color.Transparent };
+            _qBtnPresetStock = new AccentButton("Stock Default") { Location = P(0, 1), Size = Z(112, 30) };
+            _qBtnPresetPs5Pro = new AccentButton("PS5 Pro (12G+)") { Location = P(120, 1), Size = Z(130, 30) };
+            _qBtnPresetHighEnd = new AccentButton("High-End (16G+)") { Location = P(258, 1), Size = Z(138, 30) };
+            _qBtnPresetStock.Click += (s, e) => ApplyGraphicsPreset("stock");
+            _qBtnPresetPs5Pro.Click += (s, e) => ApplyGraphicsPreset("ps5pro");
+            _qBtnPresetHighEnd.Click += (s, e) => ApplyGraphicsPreset("highend");
+            _toolTip.SetToolTip(_qBtnPresetStock, "Reset graphics settings to exact stock defaults.");
+            _toolTip.SetToolTip(_qBtnPresetPs5Pro, "Series X + High RT/shadows/volumetrics + Quality 0.667 + 0% 6 GB tuners (12 GB+ VRAM).");
+            _toolTip.SetToolTip(_qBtnPresetHighEnd, "Series X + Ultra RT/shadows/LOD 1.5x + 125% crowd/traffic + 0.77 scale (16 GB+ VRAM).");
+            presetBox.Controls.AddRange(new Control[] { _qBtnPresetStock, _qBtnPresetPs5Pro, _qBtnPresetHighEnd });
+
+            Panel popBox = new Panel { Size = Z(396, 32), BackColor = Color.Transparent };
+            Label lblCrowdQuick = new Label { Text = "Crowd", UseMnemonic = false, AutoSize = false, Size = Z(44, 24), Location = P(0, 4), TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Segoe UI", 8.6f, FontStyle.Bold) };
+            _titleLabels.Add(lblCrowdQuick);
+            _qSlCrowd = new ModernSlider(_dpi, 102) { Location = P(46, 3), Minimum = 0, Maximum = DensitySteps.Length - 1 };
+            _qSlCrowd.SetValueSilent(8);
+            _qLblCrowdVal = new Label { Text = "100%", UseMnemonic = false, AutoSize = false, Size = Z(40, 24), Location = P(150, 4), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI Semibold", 8.4f) };
+            _titleLabels.Add(_qLblCrowdVal);
+            Label lblTrafficQuick = new Label { Text = "Traffic", UseMnemonic = false, AutoSize = false, Size = Z(44, 24), Location = P(202, 4), TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Segoe UI", 8.6f, FontStyle.Bold) };
+            _titleLabels.Add(lblTrafficQuick);
+            _qSlTraffic = new ModernSlider(_dpi, 102) { Location = P(248, 3), Minimum = 0, Maximum = DensitySteps.Length - 1 };
+            _qSlTraffic.SetValueSilent(8);
+            _qLblTrafficVal = new Label { Text = "100%", UseMnemonic = false, AutoSize = false, Size = Z(42, 24), Location = P(352, 4), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI Semibold", 8.4f) };
+            _titleLabels.Add(_qLblTrafficVal);
+            _toolTip.SetToolTip(_qSlCrowd, "Ambient pedestrian & scenario density (0%-150%, synced live with settings.ini & F10).");
+            _toolTip.SetToolTip(_qSlTraffic, "Road & parked vehicle density (0%-150%, synced live with settings.ini & F10).");
+            popBox.Controls.AddRange(new Control[] { lblCrowdQuick, _qSlCrowd, _qLblCrowdVal, lblTrafficQuick, _qSlTraffic, _qLblTrafficVal });
+
+            Label d2, d3, d5, dPop;
+            _bentoGrid.Controls.Add(MakeBentoTile("Resolution, RT & DLSS RR", GetRtSummaryDesc(), resRtBox, out _lblResRtDesc), 0, 0);
             _bentoGrid.Controls.Add(MakeBentoTile("Frame Rate Cap & Console", "Target FPS ceiling & Xbox profile (Series S / X)", fpsConsoleBox, out d2), 1, 0);
             _bentoGrid.Controls.Add(MakeBentoTile("Upscaler & Render Scale", "0.50 Performance \u00B7 0.58 Balanced \u00B7 0.667 Quality", upBox, out d3), 0, 1);
             _bentoGrid.Controls.Add(MakeBentoTile("Frame Generation", GetFgSummaryDesc(), fgBox, out _lblFgTileDesc), 1, 1);
-            _bentoGrid.Controls.Add(MakeBentoTile("Texture Detail", "In-game texture mip level (full recommended)", _qTex, out d5), 0, 2);
+            _bentoGrid.Controls.Add(MakeBentoTile("Graphics Preset", "One-click visual tier (Stock, PS5 Pro 12G+, High-End 16G+)", presetBox, out _lblPresetTileDesc), 0, 2);
 
             _qGpuMode = new ModernDropdown(new[] { "Auto", "Standard (RTX / RX 6000+)", "No-RT (GTX 16xx)", "Legacy (GTX 10xx)" }, _dpi, 146) { Pal = _pal, Top = S(1) };
             _qGpuMode.SelectedChanged += (s, e) => { if (!_loadingUi) ApplyGpuModeChange(_qGpuMode.SelectedValue, true); };
@@ -1858,7 +2107,20 @@ namespace AmerLauncher
             gpuOptBox.Controls.Add(lbl8GbCompact);
             gpuOptBox.Controls.Add(_qOpt8Gb);
             gpuOptBox.Controls.Add(_lbl6GbStatus);
+            Panel texFilterBox = new Panel { Size = Z(396, 32), BackColor = Color.Transparent };
+            _qTex.Location = P(0, 1);
+            Label lblFilterQuick = new Label { Text = "Filter", UseMnemonic = false, AutoSize = false, Size = Z(40, 30), Location = P(140, 1), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 8.8f, FontStyle.Bold) };
+            _titleLabels.Add(lblFilterQuick);
+            _qFilter.Location = P(184, 1);
+            _qFilterStrength.Location = P(304, 1);
+            _toolTip.SetToolTip(_qTex, "In-game texture mip level (full recommended).");
+            _toolTip.SetToolTip(_qFilter, "Built-in cinematic Game Filter (< 0.2 ms, HUD untouched, synced with F10).");
+            _toolTip.SetToolTip(_qFilterStrength, "Blend intensity of the active Game Filter (25%-100%).");
+            texFilterBox.Controls.AddRange(new Control[] { _qTex, lblFilterQuick, _qFilter, _qFilterStrength });
+
             _bentoGrid.Controls.Add(MakeBentoTile("GPU Mode & VRAM (6 / 8 GB)", GetGpuModeSummaryDesc(), gpuOptBox, out _lblGpuTileDesc), 1, 2);
+            _bentoGrid.Controls.Add(MakeBentoTile("Texture Detail & Game Filter", "Texture mip level \u00B7 Built-in cinematic filter (< 0.2 ms, HUD-safe)", texFilterBox, out d5), 0, 3);
+            _bentoGrid.Controls.Add(MakeBentoTile("Crowd & Traffic Density", "Live NPC & vehicle spawn scale (0%-150%, saves VRAM/CPU)", popBox, out dPop), 1, 3);
 
             _qRes.SelectedChanged += (s, e) => { if (!_loadingUi) { _cfg.Resolution = _qRes.SelectedValue; SaveConfigSilent(); } };
             _qFps.SelectedChanged += (s, e) => { if (!_loadingUi) { _cfg.FpsCap = _qFps.SelectedValue; SaveConfigSilent(); } };
@@ -1870,10 +2132,22 @@ namespace AmerLauncher
                 if (_segConsole != null) _segConsole.SelectedValue = _cfg.Console;
                 _loadingUi = false;
                 RefreshGpuTileDesc();
+                RefreshPresetButtons();
                 SaveConfigSilent();
                 RefreshReadiness();
             };
-            _qUpscaler.SelectedChanged += (s, e) => { if (!_loadingUi) { _cfg.Upscaler = _qUpscaler.SelectedValue; _segUpscaler.SelectedValue = _cfg.Upscaler; SaveConfigSilent(); RefreshReadiness(); } };
+            _qUpscaler.SelectedChanged += (s, e) =>
+            {
+                if (_loadingUi) return;
+                _cfg.Upscaler = _qUpscaler.SelectedValue;
+                _loadingUi = true;
+                _segUpscaler.SelectedValue = _cfg.Upscaler;
+                SyncRrControls();
+                _loadingUi = false;
+                RefreshGpuTileDesc();
+                SaveConfigSilent();
+                RefreshReadiness();
+            };
             _qScale.SelectedChanged += (s, e) => { if (!_loadingUi) { _cfg.UpscalerScale = _qScale.SelectedValue; _ddScale.SelectedValue = _cfg.UpscalerScale; RefreshGpuTileDesc(); SaveConfigSilent(); } };
             _qFg.SelectedChanged += (s, e) =>
             {
@@ -1912,9 +2186,30 @@ namespace AmerLauncher
                 GameSettingsIni.SetSingleKey(GameSettingsIni.GetPath(_larpRoot), "texture_detail", _qTex.SelectedValue);
                 LoadIniRows();
             };
+            _qFilter.SelectedChanged += (s, e) =>
+            {
+                if (_loadingUi) return;
+                string v = _qFilter.SelectedValue;
+                string iniVal = (string.IsNullOrEmpty(v) || v.Equals("Off", StringComparison.OrdinalIgnoreCase)) ? "default" : v;
+                _qFilterStrength.Enabled = (iniVal != "default");
+                GameSettingsIni.SetSingleKey(GameSettingsIni.GetPath(_larpRoot), "color_filter", iniVal);
+                LoadIniRows();
+            };
+            _qFilterStrength.SelectedChanged += (s, e) =>
+            {
+                if (_loadingUi) return;
+                string v = _qFilterStrength.SelectedValue;
+                string iniVal = (string.IsNullOrEmpty(v) || v == "100%") ? "default" : v;
+                GameSettingsIni.SetSingleKey(GameSettingsIni.GetPath(_larpRoot), "color_filter_strength", iniVal);
+                LoadIniRows();
+            };
             _qOpt6Gb.CheckedChanged += (s, e) => { if (!_loadingUi) ApplyVramToggle("6 GB", _qOpt6Gb.Checked); };
             _qOpt8Gb.CheckedChanged += (s, e) => { if (!_loadingUi) ApplyVramToggle("8 GB", _qOpt8Gb.Checked); };
             _qRt.CheckedChanged += (s, e) => { if (!_loadingUi) ApplyRayTracingToggle(_qRt.Checked); };
+            _qRr.CheckedChanged += (s, e) => { if (!_loadingUi) ApplyDlssRrToggle(_qRr.Checked); };
+            _qRrPreset.SelectedChanged += (s, e) => { if (!_loadingUi) ApplyDlssRrPreset(_qRrPreset.SelectedValue); };
+            _qSlCrowd.ValueChanged += (s, e) => { if (!_loadingUi) ApplyQuickDensity("crowd_density", _qSlCrowd.Value); };
+            _qSlTraffic.ValueChanged += (s, e) => { if (!_loadingUi) ApplyQuickDensity("traffic_density", _qSlTraffic.Value); };
 
             _pagePlay.Controls.Add(_bentoGrid);
             _pagePlay.Controls.Add(MakeSpacer(S(10)));
@@ -2046,28 +2341,31 @@ namespace AmerLauncher
             _pageSettings = new Panel { Dock = DockStyle.Fill, Visible = false };
 
             Panel subBar = new Panel { Dock = DockStyle.Top, Height = S(42) };
-            _subBtnUp = new AccentButton("Display & Upscaling") { Location = P(0, 4), Size = Z(148, 32) };
-            _subBtnGfx = new AccentButton("Graphics") { Location = P(156, 4), Size = Z(98, 32) };
-            _subBtnCtrl = new AccentButton("Controls") { Location = P(262, 4), Size = Z(96, 32) };
-            _subBtnAdv = new AccentButton("Engine INI") { Location = P(366, 4), Size = Z(104, 32) };
+            _subBtnUp = new AccentButton("Display & Upscaling") { Location = P(0, 4), Size = Z(144, 32) };
+            _subBtnGfx = new AccentButton("Graphics") { Location = P(150, 4), Size = Z(90, 32) };
+            _subBtnCtrl = new AccentButton("Controls") { Location = P(246, 4), Size = Z(88, 32) };
+            _subBtnAdv = new AccentButton("Engine INI") { Location = P(340, 4), Size = Z(96, 32) };
+            _subBtnMods = new AccentButton("Mods") { Location = P(442, 4), Size = Z(80, 32) };
 
             _lblAutoSaved = new Label { Text = "\u25CF  Auto-saved", Tag = "status_ok", Location = P(560, 11), Size = Z(110, 20), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 8.2f) };
-            subBar.Resize += (s, e) => { _lblAutoSaved.Left = Math.Max(S(480), subBar.ClientSize.Width - _lblAutoSaved.Width); };
+            subBar.Resize += (s, e) => { _lblAutoSaved.Left = Math.Max(S(530), subBar.ClientSize.Width - _lblAutoSaved.Width); };
 
             _subBtnUp.Click += (s, e) => SwitchSettingsSub("up");
             _subBtnGfx.Click += (s, e) => { LoadIniRows(); SwitchSettingsSub("gfx"); };
             _subBtnCtrl.Click += (s, e) => SwitchSettingsSub("ctrl");
             _subBtnAdv.Click += (s, e) => { EnsureAdvancedBuilt(); LoadIniRows(); SwitchSettingsSub("adv"); };
+            _subBtnMods.Click += (s, e) => { RefreshModsList(); SwitchSettingsSub("mods"); };
 
-            subBar.Controls.AddRange(new Control[] { _subBtnUp, _subBtnGfx, _subBtnCtrl, _subBtnAdv, _lblAutoSaved });
+            subBar.Controls.AddRange(new Control[] { _subBtnUp, _subBtnGfx, _subBtnCtrl, _subBtnAdv, _subBtnMods, _lblAutoSaved });
 
             Panel host = new Panel { Dock = DockStyle.Fill, Padding = new Padding(0, S(8), 0, 0) };
             BuildSubUpscaling();
             BuildSubGraphics();
             BuildSubControls();
             BuildSubAdvanced();
+            BuildSubMods();
 
-            host.Controls.AddRange(new Control[] { _subUp, _subGfx, _subCtrl, _subAdv });
+            host.Controls.AddRange(new Control[] { _subUp, _subGfx, _subCtrl, _subAdv, _subMods });
             _pageSettings.Controls.Add(host);
             _pageSettings.Controls.Add(subBar);
         }
@@ -2075,6 +2373,18 @@ namespace AmerLauncher
         private void BuildSubGraphics()
         {
             _subGfx = new Panel { Dock = DockStyle.Fill, Visible = false };
+
+            // Top Preset Bar: Stock Default, PS5 Pro (12 GB+ Series X), High-End PC (16 GB+ Series X)
+            Panel presetBar = new Panel { Dock = DockStyle.Top, Height = S(44) };
+            Label lblPre = new Label { Text = "Graphics Preset:", Location = P(2, 11), Size = Z(108, 22), Font = new Font("Segoe UI Semibold", 8.8f) };
+            _btnPreStock = new AccentButton("Stock Default") { Location = P(114, 5), Size = Z(114, 30) };
+            _btnPrePs5Pro = new AccentButton("PS5 Pro (12 GB+)") { Location = P(236, 5), Size = Z(134, 30) };
+            _btnPreHighEnd = new AccentButton("High-End PC (16 GB+)") { Location = P(378, 5), Size = Z(156, 30) };
+            _btnPreStock.Click += (s, e) => ApplyGraphicsPreset("stock");
+            _btnPrePs5Pro.Click += (s, e) => ApplyGraphicsPreset("ps5pro");
+            _btnPreHighEnd.Click += (s, e) => ApplyGraphicsPreset("highend");
+            presetBar.Controls.AddRange(new Control[] { lblPre, _btnPreStock, _btnPrePs5Pro, _btnPreHighEnd });
+
             CardPanel card = MakeCard(false, S(440));
             card.Dock = DockStyle.Fill;
             card.Padding = new Padding(S(4));
@@ -2086,6 +2396,141 @@ namespace AmerLauncher
                 _gfxListHost.Controls.Add(row);
             }
             _subGfx.Controls.Add(card);
+            _subGfx.Controls.Add(presetBar);
+        }
+
+        private void ApplyGraphicsPreset(string preset)
+        {
+            if ((preset == "ps5pro" || preset == "highend") && (_gpu.IsLowVram || _gpu.Is8GbVram))
+            {
+                string need = preset == "ps5pro" ? "12 GB+" : "16 GB+";
+                DialogResult dr = MessageBox.Show(
+                    string.Format("This preset targets Series X with {0} VRAM (detected: {1} {2:F1} GB).\nApply anyway?", need, _gpu.Name, _gpu.VramGB),
+                    "AMER — Graphics Preset", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                if (dr != DialogResult.Yes) return;
+            }
+            var updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (preset == "stock")
+            {
+                foreach (SettingDef d in SettingsCatalog.MainGraphicsDefs)
+                    updates[d.Key] = "default";
+                GameSettingsIni.Save(GameSettingsIni.GetPath(_larpRoot), updates);
+                LoadIniRows();
+                RefreshPresetButtons();
+                return;
+            }
+            bool ultra = (preset == "highend");
+            string q = ultra ? "ultra" : "high";
+            updates["texture_detail"] = "full";
+            updates["directional_shadow_quality"] = q;
+            updates["shadow_soft_shadows"] = q;
+            updates["local_shadow_quality"] = q;
+            updates["global_illumination_quality"] = q;
+            updates["reflection_quality"] = q;
+            updates["volumetrics_quality"] = q;
+            updates["water_quality"] = q;
+            updates["particle_quality"] = q;
+            updates["object_detail_distance"] = ultra ? "1.5" : "1.0";
+            updates["grass_lod"] = ultra ? "1.5" : "1.0";
+            updates["crowd_density"] = ultra ? "125%" : "100%";
+            updates["traffic_density"] = ultra ? "125%" : "100%";
+            GameSettingsIni.Save(GameSettingsIni.GetPath(_larpRoot), updates);
+
+            _loadingUi = true;
+            try
+            {
+                _cfg.Console = "series-x";
+                _cfg.VramMode = "Off";
+                _cfg.Optimize6GbVram = false;
+                _cfg.UpscalerScale = ultra ? "0.77" : "0.667";
+                _cfg.StreamBudget = "Auto";
+                PopulateControls();
+            }
+            finally { _loadingUi = false; }
+            SaveConfigSilent();
+            LoadIniRows();
+            RefreshPresetButtons();
+            RefreshReadiness();
+        }
+
+        private string DetectActiveGraphicsPreset(Dictionary<string, string> map)
+        {
+            string ds = map.ContainsKey("directional_shadow_quality") ? map["directional_shadow_quality"] : "";
+            string gi = map.ContainsKey("global_illumination_quality") ? map["global_illumination_quality"] : "";
+            string refQ = map.ContainsKey("reflection_quality") ? map["reflection_quality"] : "";
+            string vol = map.ContainsKey("volumetrics_quality") ? map["volumetrics_quality"] : "";
+            string obj = map.ContainsKey("object_detail_distance") ? map["object_detail_distance"] : "";
+            bool isSeriesX = string.Equals(_cfg.Console, "series-x", StringComparison.OrdinalIgnoreCase);
+
+            if (isSeriesX && string.Equals(ds, "ultra", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(gi, "ultra", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(refQ, "ultra", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(obj, "1.5", StringComparison.OrdinalIgnoreCase))
+                return "highend";
+            if (isSeriesX && string.Equals(ds, "high", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(gi, "high", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(refQ, "high", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(vol, "high", StringComparison.OrdinalIgnoreCase))
+                return "ps5pro";
+
+            bool anyCoreOverride = false;
+            foreach (string k in new[] { "directional_shadow_quality", "shadow_soft_shadows", "local_shadow_quality", "global_illumination_quality", "reflection_quality", "volumetrics_quality", "water_quality", "particle_quality", "object_detail_distance", "grass_lod" })
+            {
+                string v;
+                if (map.TryGetValue(k, out v) && !string.IsNullOrEmpty(v) && !string.Equals(v, "default", StringComparison.OrdinalIgnoreCase))
+                {
+                    anyCoreOverride = true;
+                    break;
+                }
+            }
+            return anyCoreOverride ? "custom" : "stock";
+        }
+
+        private void RefreshPresetButtons(Dictionary<string, string> mapOpt = null)
+        {
+            Dictionary<string, string> map = mapOpt ?? GameSettingsIni.Load(GameSettingsIni.GetPath(_larpRoot));
+            string active = DetectActiveGraphicsPreset(map);
+            if (_qBtnPresetStock != null) { _qBtnPresetStock.Primary = (active == "stock"); _qBtnPresetStock.Invalidate(); }
+            if (_qBtnPresetPs5Pro != null) { _qBtnPresetPs5Pro.Primary = (active == "ps5pro"); _qBtnPresetPs5Pro.Invalidate(); }
+            if (_qBtnPresetHighEnd != null) { _qBtnPresetHighEnd.Primary = (active == "highend"); _qBtnPresetHighEnd.Invalidate(); }
+            if (_btnPreStock != null) { _btnPreStock.Primary = (active == "stock"); _btnPreStock.Invalidate(); }
+            if (_btnPrePs5Pro != null) { _btnPrePs5Pro.Primary = (active == "ps5pro"); _btnPrePs5Pro.Invalidate(); }
+            if (_btnPreHighEnd != null) { _btnPreHighEnd.Primary = (active == "highend"); _btnPreHighEnd.Invalidate(); }
+            if (_lblPresetTileDesc != null)
+            {
+                if (active == "highend") _lblPresetTileDesc.Text = "Active: High-End PC (Series X · Ultra · 125% pop · 0% 6 GB tuners)";
+                else if (active == "ps5pro") _lblPresetTileDesc.Text = "Active: PS5 Pro (Series X · High · Quality 0.667 · 0% 6 GB tuners)";
+                else if (active == "stock") _lblPresetTileDesc.Text = "Active: Stock Default (title defaults, zero visual downgrade)";
+                else _lblPresetTileDesc.Text = "Active: Custom INI overrides (one-click preset available)";
+            }
+        }
+
+        private static int DensityIndexFromIni(string v)
+        {
+            if (string.IsNullOrEmpty(v) || v.Equals("default", StringComparison.OrdinalIgnoreCase)) return 8;
+            int found = Array.FindIndex(DensitySteps, x => string.Equals(x, v.Trim(), StringComparison.OrdinalIgnoreCase));
+            return found >= 0 ? found : 8;
+        }
+
+        private void ApplyQuickDensity(string key, int idx)
+        {
+            int clamped = Math.Max(0, Math.Min(DensitySteps.Length - 1, idx));
+            string picked = DensitySteps[clamped];
+            string iniVal = (picked == "100%") ? "default" : picked;
+            if (key == "crowd_density" && _qLblCrowdVal != null) _qLblCrowdVal.Text = picked;
+            if (key == "traffic_density" && _qLblTrafficVal != null) _qLblTrafficVal.Text = picked;
+            GameSettingsIni.SetSingleKey(GameSettingsIni.GetPath(_larpRoot), key, iniVal);
+            _loadingUi = true;
+            try
+            {
+                foreach (SettingRowPanel row in _iniRows)
+                {
+                    if (string.Equals(row.SettingKey, key, StringComparison.OrdinalIgnoreCase))
+                        row.SetValue(iniVal);
+                }
+            }
+            finally { _loadingUi = false; }
+            RefreshPresetButtons();
         }
 
         private void BuildSubUpscaling()
@@ -2100,6 +2545,8 @@ namespace AmerLauncher
             _segUpscaler = new SegmentedControl(new[] { "dlss", "fsr", "xess", "dittosr", "off" }, _dpi);
             _ddScale = new ModernDropdown(new[] { "0.333", "0.50", "0.5333", "0.58", "0.667", "0.77", "1.00" }, _dpi, 155, true);
             _ddDlssPreset = new ModernDropdown(new[] { "M", "K", "L", "J", "E", "Default" }, _dpi, 140);
+            _tgDlssRr = new ToggleSwitch(_dpi);
+            _ddRrPreset = new ModernDropdown(new[] { "F", "E", "D" }, _dpi, 110);
             _ddFgGen = new ModernDropdown(new[] { "off", "2x", "3x", "4x", "5x", "6x" }, _dpi, 140);
             _ddFgBackend = new ModernDropdown(new[] { "Auto", "dlss", "dlss-mfg", "mvfg", "fsr", "xess", "ditto" }, _dpi, 155);
             _segReflex = new SegmentedControl(new[] { "Auto", "off", "on", "boost" }, _dpi);
@@ -2124,17 +2571,24 @@ namespace AmerLauncher
             AddRow(flp, "Ray Tracing", "ON: full DXR 1.1 ray tracing. OFF: No-RT mode (higher FPS, lighter lighting/reflection fidelity).", _tgRt);
             AddRow(flp, "Upscaler", "NVIDIA DLSS, AMD FSR, Intel XeSS, DittoSR, or Off.", _segUpscaler);
             AddRow(flp, "Render Scale", "0.50 Performance, 0.58 Balanced, 0.667 Quality, 1.00 Native.", _ddScale);
-            AddRow(flp, "DLSS Preset", "DLSS model preset (M for RTX 40/50, E recommended on RTX 20/30).", _ddDlssPreset);
+            AddRow(flp, "DLSS Preset", _gpu.IsNvidia ? "DLSS model preset (M for RTX 40/50, E recommended on RTX 20/30)." : "NVIDIA RTX only (auto-guarded on AMD/Intel GPUs).", _ddDlssPreset);
+            bool rrCapable = _gpu.IsNvidia && !_gpu.IsGtx16 && !_gpu.IsLegacyNoMesh && HasDlssRrDll();
+            _tgDlssRr.Enabled = rrCapable;
+            _ddRrPreset.Enabled = rrCapable;
+            _ddDlssPreset.Enabled = _gpu.IsNvidia && !_gpu.IsGtx16 && !_gpu.IsLegacyNoMesh;
+            _segReflex.Enabled = _gpu.IsNvidia;
+            AddRow(flp, "DLSS Ray Reconstruction (Opt-in)", rrCapable ? "Default OFF. Uses nvngx_dlssd.dll (NGX feature 13) with automatic fallback to DLSS SR." : (_gpu.IsNvidia ? "Requires bin\\dlss\\nvngx_dlssd.dll (auto-falls back to DLSS SR)." : "NVIDIA RTX only (auto-guarded on AMD/Intel GPUs)."), _tgDlssRr);
+            AddRow(flp, "DLSS RR Preset", "DLSS Ray Reconstruction render preset (D, E, or F; default F).", _ddRrPreset);
             AddRow(flp, "Frame Generation", "2x = standard FG, 3x-6x = Multi-Frame Gen (MVFG, DLSS MFG, or XeSS MFG Unlocker).", _ddFgGen);
-            _upFgBackendRow = new SettingRowPanel("", "", "Frame Generator", "Auto: 2x=DLSS (RTX 40/50), 3x-6x=MVFG (any GPU), FSR elsewhere. dlss, dlss-mfg & xess (2x-6x) are unlocked for manual selection.", _dpi) { Width = S(680), Pal = _pal };
+            _upFgBackendRow = new SettingRowPanel("", "", "Frame Generator", "Auto: 2x=DLSS (RTX 40/50) or FSR (AMD/older), 3x-6x=MVFG (any GPU). Manual selection available.", _dpi) { Width = S(680), Pal = _pal };
             _upFgBackendRow.AttachControl(_ddFgBackend);
             flp.Controls.Add(_upFgBackendRow);
-            AddRow(flp, "NVIDIA Reflex", "Auto = ON with Frame Gen, OFF in Native (avoids frametime jitter).", _segReflex);
+            AddRow(flp, "NVIDIA Reflex", _gpu.IsNvidia ? "Auto = ON with Frame Gen, OFF in Native (avoids frametime jitter)." : "NVIDIA only (auto-disabled on AMD/Intel GPUs).", _segReflex);
             AddRow(flp, "Sharpening", "Post-upscale sharpening strength.", _ddSharpening);
 
-            AddRow(flp, "6 GB VRAM Optimization", "ON: Series S + Stream Budget Auto + scale <=0.50 + half-res UI + Tier-A (turns 8 GB OFF).", _tgOpt6Gb);
-            AddRow(flp, "8 GB VRAM Optimization", "ON: Series S + 6400 MB budget cap + zero kept-mips + scale <=0.58 (turns 6 GB OFF).", _tgOpt8Gb);
-            AddRow(flp, "Console Profile", "Emulated console target (Series S recommended on <= 6 GB VRAM).", _segConsole);
+            AddRow(flp, "6 GB VRAM Optimization", "ON: Series S + Stream Budget Auto + scale <=0.50 + half-res UI, zero visual downgrade (turns 8 GB OFF).", _tgOpt6Gb);
+            AddRow(flp, "8 GB VRAM Optimization", "ON: Zero 6 GB tuners (full 4K UI, 1200m BVH, Quality 0.667) + native 8 GB headroom & mip cache (turns 6 GB OFF).", _tgOpt8Gb);
+            AddRow(flp, "Console Profile", "Emulated console target (Series X default on >= 12 GB VRAM; Series S on 6-8 GB).", _segConsole);
             AddRow(flp, "Display Mode", "Borderless, fullscreen, or windowed.", _segDisplayMode);
             AddRow(flp, "Anisotropic Filtering", "Texture sharpness at oblique angles (0 = default).", _segForceAf);
             AddRow(flp, "HDR Output", "Enable HDR10 on HDR displays.", _tgHdr);
@@ -2178,8 +2632,10 @@ namespace AmerLauncher
                 _qScale.SelectedValue = _cfg.UpscalerScale;
                 _qFg.SelectedValue = _cfg.FrameGen;
                 if (_qConsole != null) _qConsole.SelectedValue = string.Equals(_cfg.Console, "series-x", StringComparison.OrdinalIgnoreCase) ? "Series X" : "Series S";
+                SyncRrControls();
                 _loadingUi = false;
                 RefreshGpuTileDesc();
+                RefreshPresetButtons();
 
                 SaveConfigSilent();
                 RefreshReadiness();
@@ -2189,6 +2645,8 @@ namespace AmerLauncher
             _segUpscaler.SelectedChanged += sync;
             _ddScale.SelectedChanged += sync;
             _ddDlssPreset.SelectedChanged += sync;
+            _tgDlssRr.CheckedChanged += (s, e) => { if (!_loadingUi) ApplyDlssRrToggle(_tgDlssRr.Checked); };
+            _ddRrPreset.SelectedChanged += (s, e) => { if (!_loadingUi) ApplyDlssRrPreset(_ddRrPreset.SelectedValue); };
             _ddFgGen.SelectedChanged += sync;
             _ddFgBackend.SelectedChanged += sync;
             _segReflex.SelectedChanged += sync;
@@ -2276,6 +2734,131 @@ namespace AmerLauncher
             _subAdv.Controls.Add(bar);
         }
 
+        private static readonly HashSet<string> BlockedProxyDllNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "d3d12.dll", "d3d12core.dll", "dxgi.dll", "d3d11.dll", "d3d9.dll",
+            "nvapi64.dll", "nvngx_dlss.dll", "nvngx_dlssg.dll", "nvngx_dlssd.dll",
+            "sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll",
+            "dinput8.dll", "xinput1_3.dll", "xinput1_4.dll", "version.dll", "winmm.dll", "dbghelp.dll", "bcrypt.dll"
+        };
+
+        private void BuildSubMods()
+        {
+            _subMods = new Panel { Dock = DockStyle.Fill, Visible = false };
+            Panel bar = new Panel { Dock = DockStyle.Top, Height = S(44) };
+            AccentButton bRefresh = new AccentButton("Refresh Mods") { Location = P(0, 5), Size = Z(116, 30) };
+            AccentButton bOpen = new AccentButton("Open mods\\ Folder") { Location = P(124, 5), Size = Z(140, 30) };
+            _lblProxyScan = new Label { Location = P(274, 11), Size = Z(400, 22), Font = new Font("Segoe UI", 8.6f), Tag = "status_ok", Text = "Proxy DLL Guard: Clean" };
+            bRefresh.Click += (s, e) => RefreshModsList();
+            bOpen.Click += (s, e) => { string d = Path.Combine(_larpRoot, "mods"); try { Directory.CreateDirectory(d); } catch { } OpenFolder(d); };
+            bar.Controls.AddRange(new Control[] { bRefresh, bOpen, _lblProxyScan });
+
+            CardPanel card = MakeCard(false, S(420));
+            card.Dock = DockStyle.Fill;
+            card.Padding = new Padding(S(4));
+            _modsListHost = MakeRowsHost(card);
+
+            _subMods.Controls.Add(card);
+            _subMods.Controls.Add(bar);
+        }
+
+        private HashSet<string> GetDisabledModsSet()
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(_cfg.DisabledMods))
+            {
+                foreach (string s in _cfg.DisabledMods.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string t = s.Trim();
+                    if (t.Length > 0) set.Add(t);
+                }
+            }
+            return set;
+        }
+
+        private void SaveDisabledModsSet(HashSet<string> set)
+        {
+            _cfg.DisabledMods = string.Join(";", set.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
+            SaveConfigSilent();
+        }
+
+        private void RefreshModsList()
+        {
+            if (_modsListHost == null) return;
+            _modsListHost.SuspendLayout();
+            _modsListHost.Controls.Clear();
+            string modsDir = Path.Combine(_larpRoot, "mods");
+            try { Directory.CreateDirectory(modsDir); } catch { }
+
+            var disabled = GetDisabledModsSet();
+            int proxyCount = 0;
+            List<string> files = new List<string>();
+            try
+            {
+                files = Directory.GetFiles(modsDir)
+                    .Where(p => p.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || p.EndsWith(".asi", StringComparison.OrdinalIgnoreCase))
+                    .OrderBy(p => Path.GetFileName(p), StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+            catch { }
+
+            if (files.Count == 0)
+            {
+                Label empty = new Label
+                {
+                    Text = "No .dll or .asi mods found in mods\\. Drop safe mods (e.g. ViceHook.dll + *.asi) into mods\\ and click Refresh.",
+                    Size = Z(640, 44),
+                    Padding = new Padding(S(10), S(12), S(10), 0),
+                    Font = new Font("Segoe UI", 9f),
+                    Tag = "muted"
+                };
+                _modsListHost.Controls.Add(empty);
+            }
+            else
+            {
+                foreach (string fullPath in files)
+                {
+                    string file = Path.GetFileName(fullPath);
+                    bool isProxy = BlockedProxyDllNames.Contains(file);
+                    if (isProxy) proxyCount++;
+                    string desc = isProxy
+                        ? "BLOCKED BY PROXY PROTECTION: System/graphics proxy DLLs in mods\\ are blocked automatically to prevent crashes."
+                        : (file.EndsWith(".asi", StringComparison.OrdinalIgnoreCase) ? "ASI plugin in mods\\ (non-destructive toggle via LARP_MODS_DISABLED)." : "Native DLL mod in mods\\ (non-destructive toggle via LARP_MODS_DISABLED).");
+                    ToggleSwitch tg = new ToggleSwitch(_dpi)
+                    {
+                        Checked = !isProxy && !disabled.Contains(file),
+                        Enabled = !isProxy
+                    };
+                    string capFile = file;
+                    tg.CheckedChanged += (s, e) =>
+                    {
+                        if (_loadingUi) return;
+                        var cur = GetDisabledModsSet();
+                        if (tg.Checked) cur.Remove(capFile); else cur.Add(capFile);
+                        SaveDisabledModsSet(cur);
+                    };
+                    AddRow(_modsListHost, file + (isProxy ? "  [BLOCKED PROXY]" : ""), desc, tg);
+                }
+            }
+
+            if (proxyCount > 0)
+            {
+                _lblProxyScan.Text = string.Format("Proxy DLL Guard: {0} unsafe proxy DLL(s) blocked in mods\\", proxyCount);
+                _lblProxyScan.Tag = "status_warn";
+                _lblProxyScan.ForeColor = _pal.Warn;
+            }
+            else
+            {
+                _lblProxyScan.Text = string.Format("Proxy DLL Guard: Clean ({0} mod(s) scanned)", files.Count);
+                _lblProxyScan.Tag = "status_ok";
+                _lblProxyScan.ForeColor = _pal.Ok;
+            }
+
+            _modsListHost.ResumeLayout(true);
+            ResizeFlowChildren(_modsListHost);
+            ApplyThemeRecursive(_modsListHost);
+        }
+
         private void EnsureAdvancedBuilt()
         {
             if (_advancedBuilt) return;
@@ -2305,9 +2888,76 @@ namespace AmerLauncher
                 GameSettingsIni.SetSingleKey(GameSettingsIni.GetPath(_larpRoot), def.Key, val);
                 if (def.Key.Equals("texture_detail", StringComparison.OrdinalIgnoreCase))
                     _qTex.SelectedValue = val == "default" ? "full" : val;
+                else if (def.Key.Equals("color_filter", StringComparison.OrdinalIgnoreCase) && _qFilter != null)
+                {
+                    string norm = NormalizeFilterName(val);
+                    _qFilter.SelectedValue = norm;
+                    if (_qFilterStrength != null) _qFilterStrength.Enabled = !norm.Equals("Off", StringComparison.OrdinalIgnoreCase);
+                }
+                else if (def.Key.Equals("color_filter_strength", StringComparison.OrdinalIgnoreCase) && _qFilterStrength != null)
+                {
+                    _qFilterStrength.SelectedValue = (string.IsNullOrEmpty(val) || val.Equals("default", StringComparison.OrdinalIgnoreCase)) ? "100%" : val;
+                }
+                else if (def.Key.Equals("crowd_density", StringComparison.OrdinalIgnoreCase) && _qSlCrowd != null)
+                {
+                    int idx = DensityIndexFromIni(val);
+                    _qSlCrowd.SetValueSilent(idx);
+                    if (_qLblCrowdVal != null) _qLblCrowdVal.Text = DensitySteps[idx];
+                }
+                else if (def.Key.Equals("traffic_density", StringComparison.OrdinalIgnoreCase) && _qSlTraffic != null)
+                {
+                    int idx = DensityIndexFromIni(val);
+                    _qSlTraffic.SetValueSilent(idx);
+                    if (_qLblTrafficVal != null) _qLblTrafficVal.Text = DensitySteps[idx];
+                }
+                RefreshPresetButtons();
             };
 
-            if (useSeg)
+            bool isDensitySlider = def.Key.Equals("crowd_density", StringComparison.OrdinalIgnoreCase)
+                || def.Key.Equals("traffic_density", StringComparison.OrdinalIgnoreCase);
+
+            if (isDensitySlider)
+            {
+                string[] steps = DensitySteps;
+                Panel box = new Panel { Size = Z(220, 32), BackColor = Color.Transparent };
+                ModernSlider sl = new ModernSlider(_dpi, 162)
+                {
+                    Location = P(0, 3),
+                    Minimum = 0,
+                    Maximum = steps.Length - 1,
+                    Pal = _pal
+                };
+                sl.SetValueSilent(8);
+                Label valLbl = new Label
+                {
+                    Location = P(166, 5),
+                    Size = Z(52, 22),
+                    Text = "100%",
+                    TextAlign = ContentAlignment.MiddleRight,
+                    Font = new Font("Segoe UI Semibold", 8.8f)
+                };
+                sl.ValueChanged += (s, e) =>
+                {
+                    string picked = steps[sl.Value];
+                    valLbl.Text = picked;
+                    string iniVal = (picked == "100%") ? "default" : picked;
+                    row.IsModified = (iniVal != "default");
+                    row.Invalidate();
+                    persist(iniVal);
+                };
+                box.Controls.AddRange(new Control[] { sl, valLbl });
+                row.GetValue = () => steps[sl.Value] == "100%" ? "default" : steps[sl.Value];
+                row.SetValue = (v) =>
+                {
+                    int idx = DensityIndexFromIni(v);
+                    sl.SetValueSilent(idx);
+                    valLbl.Text = steps[idx];
+                    row.IsModified = (idx != 8);
+                    row.Invalidate();
+                };
+                row.AttachControl(box);
+            }
+            else if (useSeg)
             {
                 SegmentedControl seg = new SegmentedControl(def.Choices, _dpi) { Pal = _pal };
                 seg.SelectedChanged += (s, e) =>
@@ -2431,11 +3081,14 @@ namespace AmerLauncher
             _subGfx.Visible = sub == "gfx";
             _subCtrl.Visible = sub == "ctrl";
             _subAdv.Visible = sub == "adv";
+            if (_subMods != null) _subMods.Visible = sub == "mods";
             _subBtnUp.Primary = sub == "up";
             _subBtnGfx.Primary = sub == "gfx";
             _subBtnCtrl.Primary = sub == "ctrl";
             _subBtnAdv.Primary = sub == "adv";
+            if (_subBtnMods != null) _subBtnMods.Primary = sub == "mods";
             _subBtnUp.Invalidate(); _subBtnGfx.Invalidate(); _subBtnCtrl.Invalidate(); _subBtnAdv.Invalidate();
+            if (_subBtnMods != null) _subBtnMods.Invalidate();
         }
 
         private void ApplyTheme()
@@ -2461,6 +3114,7 @@ namespace AmerLauncher
                 if (c is NavButton) { ((NavButton)c).Pal = _pal; c.Invalidate(); }
                 else if (c is AccentButton) { ((AccentButton)c).Pal = _pal; c.Invalidate(); }
                 else if (c is ToggleSwitch) { ((ToggleSwitch)c).Pal = _pal; c.Invalidate(); }
+                else if (c is ModernSlider) { ((ModernSlider)c).Pal = _pal; c.Invalidate(); }
                 else if (c is SegmentedControl) { ((SegmentedControl)c).Pal = _pal; c.Invalidate(); }
                 else if (c is ModernDropdown) { ((ModernDropdown)c).Pal = _pal; c.Invalidate(); }
                 else if (c is CardPanel) { ((CardPanel)c).Pal = _pal; c.BackColor = _pal.BgElevated; c.Invalidate(); }
@@ -2478,7 +3132,8 @@ namespace AmerLauncher
                 }
                 else if (c is Panel && c != _topBar && c != _bottomBar && c != _brandLogoPanel)
                 {
-                    c.BackColor = (c.Parent == _topBar || c.Parent == _bottomBar || c.Parent is CardPanel || c.Parent is SettingRowPanel) ? _pal.BgElevated : _pal.Bg;
+                    bool elevated = (c.Parent == _topBar || c.Parent == _bottomBar || c.Parent is CardPanel || c.Parent is SettingRowPanel || (c.Parent != null && c.Parent.BackColor == _pal.BgElevated));
+                    c.BackColor = elevated ? _pal.BgElevated : _pal.Bg;
                 }
                 ApplyThemeRecursive(c);
             }
@@ -2569,11 +3224,26 @@ namespace AmerLauncher
             return EffectiveGpuMode() == "Standard";
         }
 
+        private bool IsDlssRrCapable()
+        {
+            return _gpu.IsNvidia && !_gpu.IsGtx16 && !_gpu.IsLegacyNoMesh && HasDlssRrDll() && IsEffectiveRtOn();
+        }
+
         private string GetRtSummaryDesc()
         {
-            return IsEffectiveRtOn()
-                ? "Output size \u00B7 RT ON (Full DXR lighting)"
-                : "Output size \u00B7 RT OFF (Ambient stand-in, higher FPS)";
+            if (!IsEffectiveRtOn())
+                return "RT OFF (No-RT ambient) \u00B7 DLSS RR disabled";
+            if (!_gpu.IsNvidia)
+                return "RT ON (Full DXR) \u00B7 DLSS RR NVIDIA RTX only";
+            if (!HasDlssRrDll())
+                return "RT ON (Full DXR) \u00B7 RR needs bin\\dlss\\nvngx_dlssd.dll";
+            if (_cfg.DlssRr)
+            {
+                if (!string.Equals(_cfg.Upscaler, "dlss", StringComparison.OrdinalIgnoreCase))
+                    return "RT ON \u00B7 DLSS RR ON (select DLSS upscaler to activate)";
+                return string.Format("RT ON \u00B7 DLSS RR ON (Preset {0})", string.IsNullOrEmpty(_cfg.DlssRrPreset) ? "F" : _cfg.DlssRrPreset);
+            }
+            return "RT ON (Full DXR) \u00B7 DLSS RR OFF (nvngx_dlssd.dll ready)";
         }
 
         private string GetRtShortStatus()
@@ -2585,13 +3255,90 @@ namespace AmerLauncher
             return "OFF (Ambient)";
         }
 
+        private void SyncRrControls()
+        {
+            bool cap = IsDlssRrCapable();
+            bool rrOn = cap && _cfg.DlssRr;
+            string rrPreset = string.IsNullOrEmpty(_cfg.DlssRrPreset) ? "F" : _cfg.DlssRrPreset;
+            if (_qRr != null) { _qRr.Enabled = cap; _qRr.Checked = rrOn; }
+            if (_tgDlssRr != null) { _tgDlssRr.Enabled = cap; _tgDlssRr.Checked = rrOn; }
+            if (_qRrPreset != null) { _qRrPreset.Enabled = rrOn; _qRrPreset.SelectedValue = rrPreset; }
+            if (_ddRrPreset != null) { _ddRrPreset.Enabled = rrOn; _ddRrPreset.SelectedValue = rrPreset; }
+        }
+
         private void SyncRtControls()
         {
             bool rtOn = IsEffectiveRtOn();
             if (_qRt != null) _qRt.Checked = rtOn;
             if (_tgRt != null) _tgRt.Checked = rtOn;
-            if (_lblRtStatus != null) _lblRtStatus.Text = GetRtShortStatus();
+            SyncRrControls();
             if (_lblResRtDesc != null) _lblResRtDesc.Text = GetRtSummaryDesc();
+        }
+
+        private void ApplyDlssRrToggle(bool enabled)
+        {
+            _loadingUi = true;
+            try
+            {
+                if (enabled)
+                {
+                    if (!_gpu.IsNvidia || _gpu.IsGtx16 || _gpu.IsLegacyNoMesh)
+                    {
+                        _cfg.DlssRr = false;
+                    }
+                    else if (!HasDlssRrDll())
+                    {
+                        _cfg.DlssRr = false;
+                        MessageBox.Show(
+                            "DLSS Ray Reconstruction requires bin\\dlss\\nvngx_dlssd.dll.\nFalls back automatically to DLSS Super Resolution.",
+                            "AMER \u2014 DLSS Ray Reconstruction", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
+                    else if (!IsEffectiveRtOn())
+                    {
+                        _cfg.DlssRr = false;
+                    }
+                    else
+                    {
+                        _cfg.DlssRr = true;
+                        if (!string.Equals(_cfg.Upscaler, "dlss", StringComparison.OrdinalIgnoreCase))
+                        {
+                            _cfg.Upscaler = "dlss";
+                            if (_qUpscaler != null) _qUpscaler.SelectedValue = "dlss";
+                            if (_segUpscaler != null) _segUpscaler.SelectedValue = "dlss";
+                        }
+                    }
+                }
+                else
+                {
+                    _cfg.DlssRr = false;
+                }
+                SyncRrControls();
+                RefreshGpuTileDesc();
+            }
+            finally { _loadingUi = false; }
+
+            var iniUpdates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            iniUpdates["ray_reconstruction"] = _cfg.DlssRr ? "on" : "default";
+            if (_cfg.DlssRr) iniUpdates["rr_preset"] = string.IsNullOrEmpty(_cfg.DlssRrPreset) ? "F" : _cfg.DlssRrPreset;
+            GameSettingsIni.Save(GameSettingsIni.GetPath(_larpRoot), iniUpdates);
+            SaveConfigSilent();
+            RefreshReadiness();
+        }
+
+        private void ApplyDlssRrPreset(string preset)
+        {
+            string p = (preset == "D" || preset == "E" || preset == "F") ? preset : "F";
+            _cfg.DlssRrPreset = p;
+            _loadingUi = true;
+            try
+            {
+                if (_qRrPreset != null) _qRrPreset.SelectedValue = p;
+                if (_ddRrPreset != null) _ddRrPreset.SelectedValue = p;
+                RefreshGpuTileDesc();
+            }
+            finally { _loadingUi = false; }
+            GameSettingsIni.SetSingleKey(GameSettingsIni.GetPath(_larpRoot), "rr_preset", p);
+            SaveConfigSilent();
         }
 
         private string GetGpuModeSummaryDesc()
@@ -2632,7 +3379,7 @@ namespace AmerLauncher
             double sc = ParseScale(_cfg.UpscalerScale);
             return string.Equals(_cfg.Console, "series-s", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(_cfg.StreamBudget, "Auto", StringComparison.OrdinalIgnoreCase)
-                && sc > 0.0 && sc <= 0.5801;
+                && sc > 0.0 && sc <= 0.6701;
         }
 
         private string Get6GbSummary()
@@ -2644,7 +3391,7 @@ namespace AmerLauncher
             string cons = string.Equals(_cfg.Console, "series-x", StringComparison.OrdinalIgnoreCase) ? "Series X" : "Series S";
             if (eff == "8 GB")
             {
-                string s8 = autoTag + "8 GB: " + cons + " \u00B7 6400M \u00B7 " + scale;
+                string s8 = autoTag + "8 GB: " + cons + " \u00B7 Stream " + _cfg.StreamBudget + " \u00B7 " + scale;
                 return Is8GbPackageIntact() ? s8 : s8 + " (custom)";
             }
             string s6 = autoTag + "6 GB: " + cons + " \u00B7 Stream " + _cfg.StreamBudget + " \u00B7 " + scale;
@@ -2659,7 +3406,7 @@ namespace AmerLauncher
             string scale = string.IsNullOrEmpty(_cfg.UpscalerScale) ? "?" : _cfg.UpscalerScale;
             if (eff == "8 GB")
             {
-                return cons + " \u00B7 6400M\nScale " + scale + (Is8GbPackageIntact() ? "" : " *");
+                return cons + " \u00B7 " + _cfg.StreamBudget + "\nScale " + scale + (Is8GbPackageIntact() ? "" : " *");
             }
             return cons + " \u00B7 " + _cfg.StreamBudget + "\nScale " + scale + (Is6GbPackageIntact() ? "" : " *");
         }
@@ -2668,7 +3415,6 @@ namespace AmerLauncher
         {
             if (_lblGpuTileDesc != null) _lblGpuTileDesc.Text = GetGpuModeSummaryDesc();
             if (_lbl6GbStatus != null) _lbl6GbStatus.Text = Get6GbShortStatus();
-            if (_lblRtStatus != null) _lblRtStatus.Text = GetRtShortStatus();
             if (_lblResRtDesc != null) _lblResRtDesc.Text = GetRtSummaryDesc();
         }
 
@@ -2782,6 +3528,7 @@ namespace AmerLauncher
                 _segUpscaler.SelectedValue = _cfg.Upscaler;
                 _ddScale.SelectedValue = _cfg.UpscalerScale;
                 _ddDlssPreset.SelectedValue = _cfg.DlssPreset;
+                SyncRrControls();
                 _ddFgGen.SelectedValue = _cfg.FrameGen;
                 _ddFgBackend.SelectedValue = _cfg.FrameGenerator;
                 _segReflex.SelectedValue = _cfg.Reflex;
@@ -2807,6 +3554,21 @@ namespace AmerLauncher
             finally { _loadingUi = false; }
         }
 
+        private static string NormalizeFilterName(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "Off";
+            string t = raw.Trim();
+            if (t.Equals("default", StringComparison.OrdinalIgnoreCase) || t.Equals("off", StringComparison.OrdinalIgnoreCase) || t == "0") return "Off";
+            if (t.Equals("vice_35mm", StringComparison.OrdinalIgnoreCase) || t.Equals("vice", StringComparison.OrdinalIgnoreCase) || t == "1") return "Vice";
+            if (t.Equals("miami_noir", StringComparison.OrdinalIgnoreCase) || t.Equals("noir", StringComparison.OrdinalIgnoreCase) || t == "2") return "Noir";
+            if (t.Equals("golden_coast", StringComparison.OrdinalIgnoreCase) || t.Equals("sunset", StringComparison.OrdinalIgnoreCase) || t == "3") return "Sunset";
+            if (t.Equals("bleach_bypass", StringComparison.OrdinalIgnoreCase) || t.Equals("bleach", StringComparison.OrdinalIgnoreCase) || t == "4") return "Bleach";
+            if (t.Equals("clean_realistic", StringComparison.OrdinalIgnoreCase) || t.Equals("clean", StringComparison.OrdinalIgnoreCase) || t == "5") return "Clean";
+            if (t.Equals("tokyo_midnight", StringComparison.OrdinalIgnoreCase) || t.Equals("neon", StringComparison.OrdinalIgnoreCase) || t == "6") return "Neon";
+            if (t.Equals("analog_gold", StringComparison.OrdinalIgnoreCase) || t.Equals("gold", StringComparison.OrdinalIgnoreCase) || t == "7") return "Gold";
+            return "Off";
+        }
+
         private void LoadIniRows()
         {
             _loadingUi = true;
@@ -2816,10 +3578,51 @@ namespace AmerLauncher
                 foreach (SettingRowPanel row in _iniRows)
                 {
                     string v;
-                    row.SetValue(map.TryGetValue(row.SettingKey, out v) ? v : "default");
+                    string rawVal = map.TryGetValue(row.SettingKey, out v) ? v : "default";
+                    if (row.SettingKey.Equals("color_filter", StringComparison.OrdinalIgnoreCase) && !rawVal.Equals("default", StringComparison.OrdinalIgnoreCase))
+                        rawVal = NormalizeFilterName(rawVal);
+                    row.SetValue(rawVal);
                 }
                 string texVal;
                 _qTex.SelectedValue = map.TryGetValue("texture_detail", out texVal) ? texVal : "full";
+
+                string filterVal;
+                string normFilter = NormalizeFilterName(map.TryGetValue("color_filter", out filterVal) ? filterVal : "default");
+                if (_qFilter != null) _qFilter.SelectedValue = normFilter;
+                string filterStrVal;
+                string normStrength = (map.TryGetValue("color_filter_strength", out filterStrVal) && !string.IsNullOrEmpty(filterStrVal) && !filterStrVal.Equals("default", StringComparison.OrdinalIgnoreCase))
+                    ? filterStrVal.Trim() : "100%";
+                if (_qFilterStrength != null)
+                {
+                    _qFilterStrength.SelectedValue = normStrength;
+                    _qFilterStrength.Enabled = !normFilter.Equals("Off", StringComparison.OrdinalIgnoreCase);
+                }
+
+                string crowdVal;
+                int crowdIdx = DensityIndexFromIni(map.TryGetValue("crowd_density", out crowdVal) ? crowdVal : "default");
+                if (_qSlCrowd != null) _qSlCrowd.SetValueSilent(crowdIdx);
+                if (_qLblCrowdVal != null) _qLblCrowdVal.Text = DensitySteps[crowdIdx];
+
+                string trafficVal;
+                int trafficIdx = DensityIndexFromIni(map.TryGetValue("traffic_density", out trafficVal) ? trafficVal : "default");
+                if (_qSlTraffic != null) _qSlTraffic.SetValueSilent(trafficIdx);
+                if (_qLblTrafficVal != null) _qLblTrafficVal.Text = DensitySteps[trafficIdx];
+
+                string rrIniVal;
+                if (map.TryGetValue("ray_reconstruction", out rrIniVal) && !string.IsNullOrEmpty(rrIniVal))
+                {
+                    bool iniRrOn = rrIniVal.Equals("on", StringComparison.OrdinalIgnoreCase) || rrIniVal == "1" || rrIniVal.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    if (_cfg.DlssRr != iniRrOn) { _cfg.DlssRr = iniRrOn; }
+                }
+                string rrPreIni;
+                if (map.TryGetValue("rr_preset", out rrPreIni) && !string.IsNullOrEmpty(rrPreIni))
+                {
+                    string up = rrPreIni.Trim().ToUpperInvariant();
+                    if (up == "D" || up == "E" || up == "F") _cfg.DlssRrPreset = up;
+                }
+                SyncRrControls();
+                RefreshGpuTileDesc();
+                RefreshPresetButtons(map);
             }
             finally { _loadingUi = false; }
         }
@@ -2842,6 +3645,7 @@ namespace AmerLauncher
         }
 
         private bool HasDlssCore() { return File.Exists(Path.Combine(_larpRoot, @"bin\dlss\nvngx_dlss.dll")); }
+        private bool HasDlssRrDll() { return File.Exists(Path.Combine(_larpRoot, @"bin\dlss\nvngx_dlssd.dll")); }
         private bool HasDlssFg() { return File.Exists(Path.Combine(_larpRoot, @"bin\dlss\nvngx_dlssg.dll")); }
         private bool HasStreamline() { return File.Exists(Path.Combine(_larpRoot, @"bin\streamline\sl.interposer.dll")) && File.Exists(Path.Combine(_larpRoot, @"bin\streamline\sl.dlss_g.dll")); }
         private bool HasFsr()
@@ -2917,11 +3721,12 @@ namespace AmerLauncher
 
             string effMode = EffectiveGpuMode();
             bool isLegacyBin = effMode != "Standard";
-            string larpExe = Path.Combine(_larpRoot, isLegacyBin ? @"bin\legacy\larp-legacy.exe" : @"bin\larp.exe");
+            string larpExe = isLegacyBin ? Path.Combine(_larpRoot, @"bin\legacy\larp-legacy.exe") : ResolveStandardExe(_larpRoot);
             bool hasExe = File.Exists(larpExe);
             bool hasMeshemu = effMode != "Legacy" || File.Exists(Path.Combine(_larpRoot, @"bin\legacy\meshemu\d3d12.dll"));
             bool hasGame = !string.IsNullOrEmpty(_gameDir) && File.Exists(Path.Combine(_gameDir, "game_scarlett_master.exe"));
             bool hasDlss = HasDlssCore();
+            bool hasDlssRr = HasDlssRrDll();
             bool hasDlssFg = HasDlssFg();
             bool hasStreamline = HasStreamline();
             bool hasFsr = HasFsr();
@@ -2935,8 +3740,11 @@ namespace AmerLauncher
             if (_lblMfgVal != null) _lblMfgVal.Text = hasMfg ? "Installed (OK)" : "Not installed";
             if (_lblUpscalerRuntimeState != null)
             {
+                string dlssTag = !hasDlss ? "No"
+                    : (hasDlssRr && hasDlssFg ? "OK+RR"
+                    : (hasDlssFg ? "OK" : (hasDlssRr ? "RR/NoFG" : "NoFG")));
                 _lblUpscalerRuntimeState.Text = string.Format("DLSS {0} \u00B7 FSR {1} \u00B7 XeSS {2}",
-                    hasDlss ? (hasDlssFg ? "OK" : "NoFG") : "No",
+                    dlssTag,
                     hasFsr ? "OK" : "No",
                     (hasXess && hasXessFg) ? "OK" : (hasXess ? "NoFG" : "No"));
             }
@@ -3098,7 +3906,7 @@ namespace AmerLauncher
         private void FixAllRecommendedSetup()
         {
             if (_downloadingRuntimes) return;
-            string larpExe = Path.Combine(_larpRoot, @"bin\larp.exe");
+            string larpExe = ResolveStandardExe(_larpRoot);
             string legacyExe = Path.Combine(_larpRoot, @"bin\legacy\larp-legacy.exe");
             bool hasGame = !string.IsNullOrEmpty(_gameDir) && File.Exists(Path.Combine(_gameDir, "game_scarlett_master.exe"));
             if (!hasGame) { BrowseGameFolder(); return; }
@@ -3149,8 +3957,8 @@ namespace AmerLauncher
             if (!needFg) { StartRuntimeDownload(true, false, false); return; }
             DialogResult dr = MessageBox.Show(
                 "Include NVIDIA DLSS Frame Generation (Streamline SDK 2.14.16)?\n\n" +
-                "Yes = DLSS + Frame Generation (~319 MB total)\n" +
-                "No = DLSS Upscaler only (~56 MB)",
+                "Yes = DLSS SR + Ray Reconstruction (nvngx_dlssd.dll) + Frame Generation (~367 MB)\n" +
+                "No = DLSS SR + Ray Reconstruction only (~104 MB)",
                 "AMER — Download DLSS",
                 MessageBoxButtons.YesNoCancel,
                 MessageBoxIcon.Question);
@@ -3164,14 +3972,25 @@ namespace AmerLauncher
             ApplyVramModeChange(target);
         }
 
+        private void Apply6GbGraphicsPresetToIni(bool enable)
+        {
+            var updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            updates["directional_shadow_quality"] = enable ? "medium" : "default";
+            updates["particle_quality"] = enable ? "low" : "default";
+            updates["grass_lod"] = enable ? "0.5" : "default";
+            updates["object_detail_distance"] = enable ? "0.75" : "default";
+            GameSettingsIni.Save(GameSettingsIni.GetPath(_larpRoot), updates);
+        }
+
         private void ApplyVramModeChange(string mode)
         {
+            string prevEff = EffectiveVramMode();
+            string newEff = prevEff;
             _loadingUi = true;
             try
             {
-                string prevEff = EffectiveVramMode();
                 _cfg.VramMode = LauncherConfig.NormalizeVramMode(mode);
-                string newEff = EffectiveVramMode();
+                newEff = EffectiveVramMode();
                 _cfg.Optimize6GbVram = (newEff == "6 GB");
                 if (newEff != "Off" && prevEff == "Off")
                 {
@@ -3190,16 +4009,20 @@ namespace AmerLauncher
                 }
                 else if (newEff == "8 GB")
                 {
+                    // 8 GB gets ZERO 6 GB tuners: preserve Quality scale (0.667) or user's chosen scale;
+                    // never force scale down to 0.58/0.50.
                     _cfg.Console = "series-s";
                     _cfg.StreamBudget = "Auto";
                     double sc = ParseScale(_cfg.UpscalerScale);
-                    if (sc <= 0.0 || sc > 0.5801) _cfg.UpscalerScale = "0.58";
+                    if (sc <= 0.0) _cfg.UpscalerScale = "0.667";
                 }
                 else if (prevEff != "Off")
                 {
-                    if (!string.IsNullOrEmpty(_cfg.Pre6GbConsole)) _cfg.Console = _cfg.Pre6GbConsole;
-                    if (!string.IsNullOrEmpty(_cfg.Pre6GbStreamBudget)) _cfg.StreamBudget = _cfg.Pre6GbStreamBudget;
-                    if (!string.IsNullOrEmpty(_cfg.Pre6GbUpscalerScale)) _cfg.UpscalerScale = _cfg.Pre6GbUpscalerScale;
+                    _cfg.Console = !string.IsNullOrEmpty(_cfg.Pre6GbConsole)
+                        ? _cfg.Pre6GbConsole
+                        : (_gpu.IsLowVram ? "series-s" : "series-x");
+                    _cfg.StreamBudget = !string.IsNullOrEmpty(_cfg.Pre6GbStreamBudget) ? _cfg.Pre6GbStreamBudget : "Auto";
+                    _cfg.UpscalerScale = !string.IsNullOrEmpty(_cfg.Pre6GbUpscalerScale) ? _cfg.Pre6GbUpscalerScale : "0.667";
                     _cfg.Pre6GbConsole = "";
                     _cfg.Pre6GbStreamBudget = "";
                     _cfg.Pre6GbUpscalerScale = "";
@@ -3216,6 +4039,18 @@ namespace AmerLauncher
                 RefreshGpuTileDesc();
             }
             finally { _loadingUi = false; }
+            if (newEff == "6 GB")
+            {
+                Apply6GbGraphicsPresetToIni(true);
+                LoadIniRows();
+                RefreshPresetButtons();
+            }
+            else if (prevEff == "6 GB")
+            {
+                Apply6GbGraphicsPresetToIni(false);
+                LoadIniRows();
+                RefreshPresetButtons();
+            }
             SaveConfigSilent();
             RefreshReadiness();
         }
@@ -3231,8 +4066,8 @@ namespace AmerLauncher
 
             string effMode = EffectiveGpuMode();
             bool isLegacyBin = effMode != "Standard";
-            string larpExe = Path.Combine(_larpRoot, isLegacyBin ? @"bin\legacy\larp-legacy.exe" : @"bin\larp.exe");
-            if (!File.Exists(larpExe)) { MessageBox.Show((isLegacyBin ? @"bin\legacy\larp-legacy.exe" : @"bin\larp.exe") + " not found in " + _larpRoot, "AMER", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
+            string larpExe = isLegacyBin ? Path.Combine(_larpRoot, @"bin\legacy\larp-legacy.exe") : ResolveStandardExe(_larpRoot);
+            if (!File.Exists(larpExe)) { MessageBox.Show((isLegacyBin ? @"bin\legacy\larp-legacy.exe" : @"bin\AmerAsli.exe / bin\larp.exe") + " not found in " + _larpRoot, "AMER", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
 
             string legacyDir = Path.Combine(_larpRoot, @"bin\legacy");
             string legacyD3d12 = Path.Combine(legacyDir, "d3d12.dll");
@@ -3317,7 +4152,7 @@ namespace AmerLauncher
             }
 
             string cacheSubDir = isLegacyBin ? @"cache\legacy" : "cache";
-            string srDir = Path.Combine(_larpRoot, isLegacyBin ? @"bin\legacy\shader-replace" : @"bin\shader-replace");
+            string srDir = isLegacyBin ? Path.Combine(_larpRoot, @"bin\legacy\shader-replace") : ResolveStandardShaderReplaceDir(_larpRoot, larpExe);
             InvalidateWarmManifestIfShaderReplaceChanged(srDir, cacheSubDir);
             bool needExePre = NeedsExePreload(larpExe, cacheSubDir);
             if (!precompile && (!HasWarmPipelineCache(cacheSubDir) || HasNeedsPreloadFlag(cacheSubDir) || needExePre))
@@ -3412,21 +4247,37 @@ namespace AmerLauncher
             env["LARP_HOST_FLOAT"] = "1";
             env["LARP_DRIVER_CACHE_QUIET"] = "1";
             env["LARP_ASYNC_RESIDENT"] = "1";
+            env["LARP_DEFER_BARRIERS"] = "0";
+            env["LARP_THIN_EARLY_PRIORITY"] = "0";
+            env["LARP_PSO_LRU"] = "0";
             string effVram = EffectiveVramMode();
             if (effVram == "6 GB")
             {
+                // 6 GB toggle ON: automatically enable Tier-A RT/BVH tuner + half-res 1080p UI.
                 env["LARP_TIER_A_TUNE"] = "1";
+                env["LARP_EXTREME_TUNE"] = "0";
                 env["LARP_UI_HALF"] = "1";
             }
             else if (effVram == "8 GB")
             {
-                env["LARP_UI_HALF"] = "0";
-                env["LARP_KEPT_MIPS_MB"] = "0";
+                // 8 GB: ZERO 6 GB RT/BVH tuners (1200m BVH, full stock visuals) while keeping
+                // native kept-mips cache, cardmem.rs elastic cap (6400 MiB), and output-aware
+                // UI_HALF (auto-halves 4K UI to 1080p ONLY when output <= 1080p; 1440p/4K/UW stay 4K).
+                env["LARP_PONGO_RT_TUNE"] = "0";
+                env["LARP_TIER_A_TUNE"] = "0";
+                env["LARP_EXTREME_TUNE"] = "0";
+                env["LARP_UI_HALF"] = "1";
             }
             else
             {
+                // 12 GB+ / Off: ZERO tuners at all, pure stock/Series X visuals.
+                env["LARP_PONGO_RT_TUNE"] = "0";
+                env["LARP_TIER_A_TUNE"] = "0";
+                env["LARP_EXTREME_TUNE"] = "0";
                 env["LARP_UI_HALF"] = "0";
             }
+            if (!string.IsNullOrWhiteSpace(_cfg.DisabledMods))
+                env["LARP_MODS_DISABLED"] = _cfg.DisabledMods;
             if (_cfg.StrictTiledAlias) env["LARP_TILED_STRICT_ALIAS"] = "1";
             if (_cfg.HdrOutput) env["LARP_HDR"] = "1";
             if (_cfg.NoTearing) env["LARP_NO_TEARING"] = "1";
@@ -3441,7 +4292,8 @@ namespace AmerLauncher
 
             env["LARP_DISPLAY_MODE"] = _cfg.DisplayMode;
             if (_cfg.DisplayMode == "borderless") env["LARP_BORDERLESS_EXACT"] = "1";
-            env["LARP_UPSCALER"] = _cfg.Upscaler;
+            string effUpscaler = (!_gpu.IsNvidia && string.Equals(_cfg.Upscaler, "dlss", StringComparison.OrdinalIgnoreCase)) ? "fsr" : _cfg.Upscaler;
+            env["LARP_UPSCALER"] = effUpscaler;
             env["LARP_XESS_PATH"] = Path.Combine(_larpRoot, @"bin\xess");
             env["LARP_DITTOSR_PATH"] = Path.Combine(_larpRoot, @"bin\dittosr");
             env["LARP_SHARPENING"] = _cfg.Sharpening == "off" ? "0" : _cfg.Sharpening;
@@ -3453,8 +4305,24 @@ namespace AmerLauncher
                     : _cfg.Reflex;
             }
             env["LARP_REFLEX"] = effReflex;
-            if (_cfg.Upscaler == "dlss" && _cfg.DlssPreset != "Default") env["LARP_DLSS_PRESET"] = _cfg.DlssPreset;
-            if (_cfg.Upscaler != "off") env["LARP_UPSCALER_SCALE"] = _cfg.UpscalerScale;
+            if (_gpu.IsNvidia && effUpscaler == "dlss" && _cfg.DlssPreset != "Default")
+                env["LARP_DLSS_PRESET"] = _cfg.DlssPreset;
+            bool rrActive = _gpu.IsNvidia && !_gpu.IsGtx16 && !_gpu.IsLegacyNoMesh && IsEffectiveRtOn() && effUpscaler == "dlss" && _cfg.DlssRr && HasDlssRrDll();
+            if (rrActive)
+            {
+                env["LARP_RR"] = "1";
+                env["LARP_RR_PRESET"] = string.IsNullOrEmpty(_cfg.DlssRrPreset) ? "F" : _cfg.DlssRrPreset;
+            }
+            else
+            {
+                env["LARP_RR"] = "0";
+            }
+            // Keep settings.ini aligned with launcher RR toggle so ASKED_OVERRIDE never conflicts with LARP_RR.
+            var rrIniSync = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            rrIniSync["ray_reconstruction"] = rrActive ? "on" : "default";
+            if (rrActive) rrIniSync["rr_preset"] = env["LARP_RR_PRESET"];
+            GameSettingsIni.Save(GameSettingsIni.GetPath(_larpRoot), rrIniSync);
+            if (effUpscaler != "off") env["LARP_UPSCALER_SCALE"] = _cfg.UpscalerScale;
             else if (_cfg.UpscalerScale != "1.00") env["LARP_RENDER_SCALE"] = _cfg.UpscalerScale;
 
             if (isLegacyBin)
@@ -3479,8 +4347,14 @@ namespace AmerLauncher
             if (_cfg.FrameGen != "off")
             {
                 string fgBack = EffectiveFgBackend();
+                if (!_gpu.IsNvidia && (fgBack == "dlss" || fgBack == "dlss-mfg"))
+                    fgBack = _cfg.FrameGen == "2x" ? "fsr" : "mvfg";
                 env["LARP_FRAME_GENERATOR"] = fgBack;
-                env["LARP_PRESENT_QUEUE"] = "1";
+                // Explicitly select FG backend so menu_style.ini's fg_backend=streamline
+                // can NEVER hijack MVFG (2x-6x), FSR (2x), Ditto, XeSS, or RTX 40/50 NGX DLSS MFG (3x-6x).
+                env["LARP_FG_BACKEND"] = (fgBack == "dlss" && _gpu.IsNvidia && _cfg.FrameGen == "2x") ? "streamline" : "ngx";
+                // Keep dedicated present queue NVIDIA-only even with FG ON (prevents AMD Adrenalin stalls).
+                env["LARP_PRESENT_QUEUE"] = _gpu.IsNvidia ? "1" : "0";
                 if (fgBack == "mvfg") env["LARP_FG_TURN_RESET"] = "8";
                 if (string.Equals(fgBack, "xess", StringComparison.OrdinalIgnoreCase))
                 {
@@ -3494,6 +4368,7 @@ namespace AmerLauncher
                     // RTX 30/20: Universal MFG Unlocker (bin\mfg\winmm.dll) via Streamline; sync Streamline DLLs into bin\dlss\ to prevent 0xBAD00004.
                     env["LARP_FRAME_GENERATOR"] = "dlss";
                     env["LARP_MFG_UNLOCKER"] = "1";
+                    env["LARP_FG_BACKEND"] = "ngx";
                     if (effReflex == "off") env["LARP_REFLEX"] = "on";
                     if (NeedsExternalMfg() && HasExternalMfgDll())
                     {
@@ -3516,18 +4391,19 @@ namespace AmerLauncher
                     }
                 }
             }
-            else { env["LARP_PRESENT_QUEUE"] = _gpu.IsNvidia ? "1" : "0"; }
+            else
+            {
+                env["LARP_FG_BACKEND"] = "ngx";
+                env["LARP_PRESENT_QUEUE"] = _gpu.IsNvidia ? "1" : "0";
+            }
 
             args.Add("run");
             args.Add("\"" + gameExe + "\"");
             args.Add("--console");
             args.Add(_cfg.Console);
             args.Add("--execute");
-            if (effVram == "8 GB")
-            {
-                args.Add("--card-budget");
-                args.Add("6400");
-            }
+            // Let cardmem.rs elastic_cap_for() manage the 8 GB safety headroom
+            // (min(budget - 384 MiB, 6400 MiB)) without cramping f.target() via --card-budget.
 
             int streamMb;
             if (_cfg.StreamBudget != "Auto" && int.TryParse(_cfg.StreamBudget, out streamMb) && streamMb > 0)
@@ -3545,6 +4421,7 @@ namespace AmerLauncher
                 env["LARP_PRELOAD"] = "1";
                 env["LARP_CORES"] = "free";
                 env["LARP_PIPELINE_HOLD_PRIORITY"] = "normal";
+                env["LARP_PRELOAD_FLUSH_S"] = "120";
                 var msPre = NativeApi.GetMemoryStatus();
                 long ramGb = (long)(msPre.ullTotalPhys >> 30);
                 long availCommitGb = (long)(msPre.ullAvailPageFile >> 30);
@@ -3656,6 +4533,12 @@ namespace AmerLauncher
             }
         }
 
+        internal static bool ShouldClearPreloadFlag(string endedKind, int exitCode, bool hasWarmCache)
+        {
+            if (endedKind == "preload") return exitCode == 0;
+            return endedKind == "play" && exitCode == 0 && hasWarmCache;
+        }
+
         private void OnProcessExited(object sender, EventArgs e)
         {
             int code = -1;
@@ -3672,8 +4555,8 @@ namespace AmerLauncher
                     {
                         StopHidingPreloadWindow();
                         bool preloadOk = endedKind == "preload" && code == 0;
-                        bool clearFlag = preloadOk || (endedKind == "play" && !string.IsNullOrEmpty(_activeCacheSubDir) && HasWarmPipelineCache(_activeCacheSubDir));
-                        if (clearFlag)
+                        bool warmNow = !string.IsNullOrEmpty(_activeCacheSubDir) && HasWarmPipelineCache(_activeCacheSubDir);
+                        if (ShouldClearPreloadFlag(endedKind, code, warmNow))
                         {
                             if (!string.IsNullOrEmpty(_preloadFlagPath)) { try { if (File.Exists(_preloadFlagPath)) File.Delete(_preloadFlagPath); } catch { } }
                             if (!string.IsNullOrEmpty(_activeExePath) && !string.IsNullOrEmpty(_activeCacheSubDir))
@@ -3686,6 +4569,7 @@ namespace AmerLauncher
                         try { if (endedProc != null) endedProc.Dispose(); } catch { }
                         SetRunningUiState(false, false);
                         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                        LoadIniRows();
                         RefreshReadiness();
                         if (code != 0) _lblHeroStatus.Text = string.Format("Exited with code {0} (see Logs)", code);
                         if (playNext) LaunchGame(false);
@@ -3806,7 +4690,10 @@ namespace AmerLauncher
 
         private void ApplyWindowsHighPerfGpuPref()
         {
-            EnsureHighPerfGpuSilent(Path.Combine(_larpRoot, @"bin\larp.exe"));
+            string stdExe = ResolveStandardExe(_larpRoot);
+            if (File.Exists(stdExe)) EnsureHighPerfGpuSilent(stdExe);
+            string baseExe = Path.Combine(_larpRoot, @"bin\larp.exe");
+            if (File.Exists(baseExe) && !string.Equals(stdExe, baseExe, StringComparison.OrdinalIgnoreCase)) EnsureHighPerfGpuSilent(baseExe);
             string legacyExe = Path.Combine(_larpRoot, @"bin\legacy\larp-legacy.exe");
             if (File.Exists(legacyExe)) EnsureHighPerfGpuSilent(legacyExe);
             RefreshReadiness();
@@ -3835,7 +4722,7 @@ namespace AmerLauncher
 
         private int? QueryNvShaderHeapSync()
         {
-            string larpExe = Path.Combine(_larpRoot, @"bin\larp.exe");
+            string larpExe = ResolveStandardExe(_larpRoot);
             if (!_gpu.IsNvidia || !File.Exists(larpExe)) return null;
             try
             {
@@ -3870,8 +4757,8 @@ namespace AmerLauncher
         private void ApplyNvShaderHeap()
         {
             if (!_gpu.IsNvidia) return;
-            string larpExe = Path.Combine(_larpRoot, @"bin\larp.exe");
-            if (!File.Exists(larpExe)) { MessageBox.Show("bin\\larp.exe not found.", "AMER", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
+            string larpExe = ResolveStandardExe(_larpRoot);
+            if (!File.Exists(larpExe)) { MessageBox.Show("bin\\AmerAsli.exe / bin\\larp.exe not found.", "AMER", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
 
             int targetMb = _gpu.IsMidOrLowVram ? 1024 : 2048;
             try
@@ -3919,8 +4806,12 @@ namespace AmerLauncher
                 if (!File.Exists(Path.Combine(pipeDir, "created-pipelines.bin"))) return false;
                 foreach (string blobDir in Directory.EnumerateDirectories(pipeDir, "blobs-*"))
                 {
-                    string mf = Path.Combine(blobDir, "warm-manifest-v1.bin");
-                    if (File.Exists(mf) && new FileInfo(mf).Length > 0) return true;
+                    foreach (string mf in Directory.EnumerateFiles(blobDir, "warm-manifest-v1*.bin"))
+                    {
+                        if (new FileInfo(mf).Length > 0) return true;
+                    }
+                    string pack0 = Path.Combine(blobDir, "pack-0.amri");
+                    if (File.Exists(pack0) && new FileInfo(pack0).Length > 0) return true;
                     if (Directory.EnumerateDirectories(blobDir).Take(16).Count() >= 16) return true;
                 }
             }
@@ -4399,7 +5290,9 @@ namespace AmerLauncher
 
         private static bool IsGameProcessRunning()
         {
-            return Process.GetProcessesByName("larp").Length > 0 || Process.GetProcessesByName("larp-legacy").Length > 0;
+            return Process.GetProcessesByName("AmerAsli").Length > 0
+                || Process.GetProcessesByName("larp").Length > 0
+                || Process.GetProcessesByName("larp-legacy").Length > 0;
         }
 
         private void ClearCompiledShaderCache()
@@ -4909,6 +5802,9 @@ namespace AmerLauncher
                     BeginInvoke(new Action(() =>
                     {
                         SetDownloadUiState(false, "");
+                        SyncRrControls();
+                        RefreshGpuTileDesc();
+                        RefreshReadiness();
                         if (err != null)
                         {
                             MessageBox.Show("Download failed:\n" + err, "AMER", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -4964,6 +5860,7 @@ namespace AmerLauncher
         private static readonly FileItem[] DlssItems = new[]
         {
             new FileItem(DlssBase + "/lib/Windows_x86_64/rel/nvngx_dlss.dll", @"bin\dlss", "nvngx_dlss.dll", "D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E"),
+            new FileItem(DlssBase + "/lib/Windows_x86_64/rel/nvngx_dlssd.dll", @"bin\dlss", "nvngx_dlssd.dll", "B49435AE346F227FEAFE7BBE937D88277EA0EE7323975EC06488F377FDB46CEE"),
             new FileItem(DlssBase + "/LICENSE.txt", @"bin\dlss", "LICENSE.txt", "D4216E39EBEF5F9B50A6712EBB37BEEB5379862A67733A9999C651F21592AAF0")
         };
 
@@ -5421,7 +6318,7 @@ namespace AmerLauncher
 
         public static StagedUpdate DownloadAndStage(string larpRoot, ReleaseInfo rel, Action<int, string> report)
         {
-            if (Process.GetProcessesByName("larp").Length > 0 || Process.GetProcessesByName("larp-legacy").Length > 0)
+            if (Process.GetProcessesByName("larp").Length > 0 || Process.GetProcessesByName("larp-legacy").Length > 0 || Process.GetProcessesByName("AmerAsli").Length > 0)
                 throw new InvalidOperationException("AMER is currently running. Please close the game first.");
 
             ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
@@ -5561,18 +6458,24 @@ namespace AmerLauncher
                         File.Copy(srcFile, Path.Combine(dstShaders, Path.GetFileName(srcFile)), true);
                     }
                 }
-                string srcHeap = Path.Combine(srcShaders, "heap-2097152");
-                if (Directory.Exists(srcHeap))
+                foreach (string subRel in new[] { "heap-2097152", "nvidia-od", @"nvidia-od\heap-2097152" })
                 {
-                    string dstHeap = Path.Combine(dstShaders, "heap-2097152");
-                    Directory.CreateDirectory(dstHeap);
-                    foreach (string oldFile in Directory.GetFiles(dstHeap, "*.dxil"))
+                    string srcSub = Path.Combine(srcShaders, subRel);
+                    string dstSub = Path.Combine(dstShaders, subRel);
+                    if (Directory.Exists(dstSub))
                     {
-                        try { File.Delete(oldFile); } catch { }
+                        foreach (string oldFile in Directory.GetFiles(dstSub, "*.dxil"))
+                        {
+                            try { File.Delete(oldFile); } catch { }
+                        }
                     }
-                    foreach (string srcFile in Directory.GetFiles(srcHeap, "*.dxil"))
+                    if (Directory.Exists(srcSub))
                     {
-                        File.Copy(srcFile, Path.Combine(dstHeap, Path.GetFileName(srcFile)), true);
+                        Directory.CreateDirectory(dstSub);
+                        foreach (string srcFile in Directory.GetFiles(srcSub, "*.dxil"))
+                        {
+                            File.Copy(srcFile, Path.Combine(dstSub, Path.GetFileName(srcFile)), true);
+                        }
                     }
                 }
             }

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The layer's settings for the title (`larp_game::settings`): the
 //! settings file beside the saves, the values it gives put into the
 //! title's settings blocks at the title's own points, and the menu over
@@ -210,6 +213,27 @@ fn output_size_alias(text: &str) -> &str {
     }
 }
 
+fn color_filter_alias(text: &str) -> &str {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("vice_35mm") {
+        "Vice"
+    } else if t.eq_ignore_ascii_case("miami_noir") {
+        "Noir"
+    } else if t.eq_ignore_ascii_case("golden_coast") {
+        "Sunset"
+    } else if t.eq_ignore_ascii_case("bleach_bypass") {
+        "Bleach"
+    } else if t.eq_ignore_ascii_case("clean_realistic") {
+        "Clean"
+    } else if t.eq_ignore_ascii_case("tokyo_midnight") {
+        "Neon"
+    } else if t.eq_ignore_ascii_case("analog_gold") {
+        "Gold"
+    } else {
+        t
+    }
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
@@ -218,6 +242,8 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     }
     let lookup = if matches!(s.target, Target::OutputSize { .. }) {
         output_size_alias(value)
+    } else if matches!(s.target, Target::ColorFilter) {
+        color_filter_alias(value)
     } else {
         value
     };
@@ -233,6 +259,16 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
         .map(Some)
+}
+
+fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
+    let t = text.trim();
+    let v = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        t.parse::<f64>().ok()?
+    };
+    (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
 /// The environment's value for `s`, if a variable fixes it.
@@ -324,6 +360,33 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                     .map(|c| c.value)
             }
         }
+        Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+        Target::DepthOfField | Target::ScreenEffect(_) | Target::RayReconstruction => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
+        Target::RayReconstructionPreset => match text.trim().to_ascii_lowercase().as_str() {
+            "d" | "4" => Some(4.0),
+            "e" | "5" => Some(5.0),
+            "f" | "6" => Some(6.0),
+            _ => None,
+        },
+        Target::ColorFilter => {
+            let t = color_filter_alias(&text);
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value)
+                .or_else(|| t.parse::<u32>().ok().filter(|&n| n <= 7).map(f64::from))
+        }
+        Target::FilterStrength => parse_scale_env(&text, 0.0, 1.0),
+        Target::FilterVibrance => parse_scale_env(&text, -0.20, 0.40),
+        Target::FilterContrast => parse_scale_env(&text, -0.15, 0.25),
+        Target::FilterSharpen => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (0.0..=0.50).contains(v)),
+        },
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -365,6 +428,21 @@ fn ours(target: Target, value: Option<f64>) {
                 _ => None,
             };
             larp_core::i18n::set_language(tag);
+        }
+        Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+        Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::DepthOfField => larp_gpu::dof::ask(value != Some(0.0)),
+        Target::ColorFilter => larp_gpu::planes::ask_color_filter(value.unwrap_or(0.0) as u32),
+        Target::FilterStrength => larp_gpu::planes::ask_filter_strength(value.unwrap_or(1.0)),
+        Target::FilterVibrance => larp_gpu::planes::ask_filter_vibrance(value.unwrap_or(0.0)),
+        Target::FilterContrast => larp_gpu::planes::ask_filter_contrast(value.unwrap_or(0.0)),
+        Target::FilterSharpen => larp_gpu::planes::ask_filter_sharpen(value.unwrap_or(0.0)),
+        Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
+        Target::RayReconstructionPreset => larp_gpu::rr::ask_preset(value.map(|v| v as u32)),
+        Target::ScreenEffect(idx) => {
+            if let Some(&effect) = crate::screenfx::Effect::ALL.get(usize::from(idx)) {
+                crate::screenfx::set(effect, value == Some(0.0));
+            }
         }
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
@@ -410,7 +488,21 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::CrowdDensity => crate::population::crowd_status(),
+        Target::TrafficDensity => crate::population::traffic_status(),
+        Target::RayReconstruction => larp_gpu::rr::status(),
+        Target::Language
+        | Target::FirstPerson
+        | Target::ScreenEffect(_)
+        | Target::DepthOfField
+        | Target::ColorFilter
+        | Target::FilterStrength
+        | Target::FilterVibrance
+        | Target::FilterContrast
+        | Target::FilterSharpen
+        | Target::RayReconstructionPreset
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -983,7 +1075,18 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => None,
+            | Target::Language
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::ScreenEffect(_)
+            | Target::DepthOfField
+            | Target::ColorFilter
+            | Target::FilterStrength
+            | Target::FilterVibrance
+            | Target::FilterContrast
+            | Target::FilterSharpen
+            | Target::RayReconstruction
+            | Target::RayReconstructionPreset => None,
         }
     }
 }
@@ -1029,7 +1132,18 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => {}
+            | Target::Language
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::ScreenEffect(_)
+            | Target::DepthOfField
+            | Target::ColorFilter
+            | Target::FilterStrength
+            | Target::FilterVibrance
+            | Target::FilterContrast
+            | Target::FilterSharpen
+            | Target::RayReconstruction
+            | Target::RayReconstructionPreset => {}
         }
     }
 }

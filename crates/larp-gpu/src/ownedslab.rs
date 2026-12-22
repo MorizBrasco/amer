@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Host copies of memory the GPU owns outside the title's alias pool
 //! (`crate::shadow`'s owned copies), placed in heaps shared by many.
 //!

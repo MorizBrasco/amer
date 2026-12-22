@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The colour of a presented frame without the title's interface, for
 //! frame generation's UI exclusion (DLSS-G's `DLSSG.HUDLess`, FSR's
 //! `hudless`): where the interface is drawn into the texture the title
@@ -62,7 +65,11 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    wanted_for(OFF.load(Ordering::Relaxed), crate::dlssfg::generated_each(), crate::dlssfg::running())
+    let off = OFF.load(Ordering::Relaxed);
+    if !off && crate::xefg::presents() {
+        return true;
+    }
+    wanted_for(off, crate::dlssfg::generated_each(), crate::dlssfg::running())
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -299,6 +306,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+    crate::barriers::flush(list);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours is a copy's destination; same size, one level, formats of one
@@ -354,7 +362,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<HudlessCopy> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let ring_slots = active_ring_slots(crate::dlssfg::fg_fence_cap_enabled());
+    let ring_slots = active_ring_slots(crate::dlssfg::fg_fence_cap_enabled() && !crate::xefg::presents());
     let mut ring = lock(&HUD_RING_STATE);
     ring.acquire_or_busy(size, format.0, id, ring_slots, &HUD_COUNTS[HUD_BUSY], |n| {
         let mut ours = desc;

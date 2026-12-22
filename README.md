@@ -5,7 +5,7 @@
 # AMER
 
 Custom Windows compatibility layer and native launcher by Moriz Brasco.<br/>
-Latest release: [**AMER v5.2.8.1**](https://github.com/MorizBrasco/amer/releases/tag/v5.2.8.1) — tuned for 6 GB & 8 GB VRAM GPUs, faster on higher-VRAM cards too.<br/>
+Latest release: [**AMER v6.0.0**](https://github.com/MorizBrasco/amer/releases/tag/v6.0.0) — faster, smoother, and ready for 6 GB, 8 GB, and 12 GB+ GPUs.<br/>
 Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 
 [English](#english) | [Bahasa Indonesia](#bahasa-indonesia) | [Performance](#performance) | [Build](#building-from-source) | [Fluxer](https://fluxer.gg/NloyFNpm) | [Credits](CREDITS.md) | [GPL-3.0](LICENSE)
@@ -30,9 +30,18 @@ Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 | **RAM** | 16 GB dual-channel + SSD pagefile | 16–32 GB |
 | **Disk** | SSD (~20 GB free for shader cache) | NVMe SSD |
 
-> **NVIDIA note:** driver **616.92** is the most stable version tested so far (**621.x** currently has known DXGI crash and Frame Generation issues).
+> **NVIDIA note:** drivers **616.92** and **617.42** are the most stable versions tested so far (**621.x** currently has known DXGI crash and Frame Generation issues).
 
-### GPU Modes & Ray Tracing Toggle (updated in v5.2.8)
+### What's New in v6.0.0
+
+- **More FPS & Fixes (All GPUs):** Around **+8–15% higher FPS** in the city, steadier gameplay, **~100–250 MB lower VRAM usage**, faster/sharper texture loading, fixed rainbow glitches on car windows, fewer freezes, and clean **6 GB / 8 GB / 12 GB+** support (6 GB optimizer toggles fully ON or OFF).
+- **Faster, Smaller Shader Cache:** Near-instant startup, uses less RAM and SSD space, stays safe after crashes, and keeps separate caches for **RT ON** and **RT OFF / Legacy**.
+- **RT OFF / Legacy Updated:** **No-RT (GTX 16xx)** and **Legacy (GTX 10xx / RX 5xxx)** now include all v6.0.0 updates and features.
+- **Frame Generation & Upscaling:** Fixed **XeSS `2x`** flicker/crashes, reduced car ghosting on **FSR / Frame Gen**, fixed **`3x–6x` Frame Gen**, and added optional **DLSS Ray Reconstruction**.
+- **New In-Game Features (`F9` / `F10`):** Built-in **Game Filter** (`Off`–`Gold`), **Crowd & Traffic (`0%–150%`)**, individual **Visual Effect** toggles, cleaner **`F9`** overlay with specs & active Frame Gen, single map cursor, and auto-hiding cursor on Map/F10 close or controller use.
+- **AMD Fixes & Launcher `v6.0.0`:** Better AMD stability (including fixed black phone photos), cleaner **Play** layout synced with **F10**, new **Settings -> Mods** tab, and safer auto-updates from v5.2.8.1.
+
+### GPU Modes & Ray Tracing Toggle (updated in v6.0.0)
 
 The **GPU Mode** dropdown on the **Play** page (default **Auto**, detected from your GPU) picks the appropriate runtime:
 
@@ -92,7 +101,7 @@ Recommended on 12–16 GB RAM PCs before compiling shaders or playing to avoid o
 
 ### 5. Compile Shaders & Play
 
-1. On first setup or after a core update, click **`Compile Shaders`** once and wait for it to finish.
+1. On first setup or after a core update, click **`Fast Compile Shaders`** once and wait for it to finish. *(Upgrading from v5.2.8.1 with low SSD space? Delete the old `cache\` folder first — always keep `data\` for your saves.)*
 2. Click **`PLAY`**.
 
 ### 6. Controls & In-Game Menu
@@ -121,9 +130,18 @@ Recommended on 12–16 GB RAM PCs before compiling shaders or playing to avoid o
 | **RAM** | 16 GB dual-channel + pagefile SSD | 16–32 GB |
 | **Disk** | SSD (sisa ~20 GB untuk cache shader) | NVMe SSD |
 
-> **Catatan NVIDIA:** driver **616.92** paling stabil sejauh ini (**621.x** masih sering kena crash DXGI dan masalah Frame Generation).
+> **Catatan NVIDIA:** driver **616.92** dan **617.42** paling stabil sejauh ini (**621.x** masih sering kena crash DXGI dan masalah Frame Generation).
 
-### Mode GPU & Toggle Ray Tracing (diperbarui di v5.2.8)
+### Yang Baru di v6.0.0
+
+- **FPS Lebih Tinggi & Perbaikan (Semua GPU):** Sekitar **+8–15% FPS lebih tinggi** di kota, lebih mulus, **VRAM lebih hemat ~100–250 MB**, tekstur lebih cepat tajam, perbaikan glitch pelangi di kaca mobil, lebih minim freeze, dan dukungan penuh **6 GB / 8 GB / 12 GB+** (optimizer 6 GB bisa ON/OFF total).
+- **Cache Shader Lebih Cepat & Ringkas:** Startup hampir instan, lebih hemat RAM & ruang SSD, tetap aman saat crash, dan cache terpisah untuk **RT ON** vs **RT OFF / Legacy**.
+- **RT OFF / Legacy Ikut Terbaru:** **No-RT (GTX 16xx)** dan **Legacy (GTX 10xx / RX 5xxx)** kini sudah mendapat semua pembaruan & fitur v6.0.0.
+- **Frame Generation & Upscaling:** Perbaikan flicker/crash **XeSS `2x`**, pengurangan ghosting mobil di **FSR / Frame Gen**, perbaikan mode **`3x–6x` Frame Gen**, serta opsi **DLSS Ray Reconstruction**.
+- **Fitur Baru di Game (`F9` / `F10`):** **Game Filter** bawaan (`Off`–`Gold`), **Crowd & Traffic (`0%–150%`)**, saklar **Efek Visual** satuan, overlay **`F9`** lebih rapi (spek + status Frame Gen aktif), 1 kursor peta, dan kursor otomatis sembunyi saat tutup Map/F10 atau pakai stik.
+- **Perbaikan AMD & Launcher `v6.0.0`:** Stabilitas AMD meningkat (termasuk perbaikan foto HP hitam), layout **Play** lebih rapi & sinkron **F10**, tab **Settings -> Mods**, serta auto-update v5.2.8.1 lebih aman.
+
+### Mode GPU & Toggle Ray Tracing (diperbarui di v6.0.0)
 
 Dropdown **GPU Mode** di halaman **Play** (default **Auto**, dideteksi otomatis dari GPU kamu):
 
@@ -175,7 +193,7 @@ Disarankan sebelum compile shader atau main supaya tidak crash kehabisan memori 
 
 ### 5. Compile Shaders & Main
 
-1. Saat pertama kali pasang atau setelah update inti, klik **`Compile Shaders`** sekali dan tunggu sampai selesai.
+1. Saat pertama kali pasang atau setelah update inti, klik **`Fast Compile Shaders`** sekali dan tunggu sampai selesai. *(Upgrade dari v5.2.8.1 tapi ruang SSD sempit? Hapus folder `cache\` lama dulu — folder `data\` tempat save tetap aman.)*
 2. Klik **`PLAY`**.
 
 ### 6. Stik & Menu In-Game
@@ -213,6 +231,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\launcher\build-gui.ps1
 
 ## License & Credits
 
-Licensed under **GNU GPL v3.0** ([LICENSE](LICENSE)). Full upstream and community attributions are listed in [CREDITS.md](CREDITS.md).
+Copyright (C) 2026 **Moriz Brasco** ([MorizBrasco/amer](https://github.com/MorizBrasco/amer)).
+Licensed under **GNU GPL v3.0 or later** ([LICENSE](LICENSE), [NOTICE](NOTICE)). Any fork, copy, or redistribution of AMER source code or binaries must preserve all copyright and attribution notices per GNU GPL v3.0 (Sections 4, 5 & 7b). Full upstream and community attributions are listed in [CREDITS.md](CREDITS.md).
 
 No game files, copyrighted assets, or download links are included.

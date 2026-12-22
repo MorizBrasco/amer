@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 use super::super::{
     Bytecode, ComputeHead, GraphicsHead, PIPELINE_IIDS, create_compute, create_graphics, pipeline,
     release,
@@ -92,7 +95,7 @@ fn register_compute(container: &[u8]) -> Arc<Shader> {
     let shader = Arc::clone(&pipeline(out).shaders[0]);
     assert_eq!(release(out), 0);
     assert!(
-        shader.container.as_slice() == container,
+        &*shader.container_bytes() == container,
         "registered bytes differ from input"
     );
     shader
@@ -137,7 +140,7 @@ fn catalog_shares_registered_shader_payloads() {
             .iter()
             .zip(&live)
             .filter(|(queued, owner)| !Arc::ptr_eq(queued, owner))
-            .map(|(queued, _)| queued.container.len())
+            .map(|(queued, _)| queued.container_len())
             .sum::<usize>()
     };
     println!("pending shader payload: {copied_bytes} extra bytes for {CONTAINER_COUNT} containers");
@@ -160,7 +163,7 @@ fn catalog_shares_registered_shader_payloads() {
             let owner = &live[saved];
             assert_eq!(&hash.to_hex()[..16], owner.hash);
             assert!(
-                original == owner.container.as_slice(),
+                original == &*owner.container_bytes(),
                 "stored container {saved} differs from input"
             );
             saved += 1;

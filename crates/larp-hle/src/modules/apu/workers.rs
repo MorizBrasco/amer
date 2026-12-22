@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Dedicated Opus and convolution workers (`VODKA v0.7.1`).
 //! `LARP_AUDIO_LOGICAL_CAP` limits pool sizing; `LARP_AUDIO_TIMING=1` instruments queue/work latency.
 

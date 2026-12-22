@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Textures driven by the title's events: placed views, and texture
 //! objects the title fills. Textures the host writes hold what the host
 //! wrote (`crate::texture`), but for a lock of the title's that writes one
@@ -863,6 +866,7 @@ impl Registry {
         if !self.waiting.is_empty()
             && let Some(waiting) = self.waiting.remove(&address)
         {
+            WAITING_KEYS.store(self.waiting.len(), std::sync::atomic::Ordering::Release);
             for e in waiting {
                 e.hosted.leave();
             }
@@ -875,6 +879,10 @@ impl Registry {
         before.into_iter().chain(self.entries.range(start..end).map(|(a, _)| *a)).collect()
     }
 }
+
+/// Exact mirror of `Registry::waiting.len()` so `handles_sent` skips acquiring
+/// the global `REGISTRY.write()` lock whenever zero mip handles are waiting.
+static WAITING_KEYS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 static REGISTRY: std::sync::RwLock<Option<Registry>> = std::sync::RwLock::new(None);
 
@@ -2854,6 +2862,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
         };
         if waits {
             r.waiting.entry(handle).or_default().push(entry);
+            WAITING_KEYS.store(r.waiting.len(), std::sync::atomic::Ordering::Release);
             add(HANDLE_WAITED, 1);
             return false;
         }
@@ -2861,6 +2870,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             old.hosted.leave();
         }
         if let Some(passed) = r.waiting.remove(&handle) {
+            WAITING_KEYS.store(r.waiting.len(), std::sync::atomic::Ordering::Release);
             add(HANDLE_PASSED, passed.len() as u64);
             for e in passed {
                 e.hosted.leave();
@@ -2882,6 +2892,9 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// earlier and never shown, are passed over. One that waits behind it
 /// stays, for the drain that sends it.
 pub(crate) fn handles_sent(sent: &[(u64, Arc<Hosted>)]) {
+    if sent.is_empty() || WAITING_KEYS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let made: Vec<u64> = with_registry(|r| {
         sent.iter().filter(|(handle, hosted)| handle_sent_in(r, *handle, hosted)).map(|(handle, _)| *handle).collect()
     });
@@ -2897,6 +2910,7 @@ fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
         let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
         if waiting.is_empty() {
             r.waiting.remove(&handle);
+            WAITING_KEYS.store(r.waiting.len(), std::sync::atomic::Ordering::Release);
         }
         let Some(entry) = ahead.pop() else { return false };
         add(HANDLE_PASSED, ahead.len() as u64);

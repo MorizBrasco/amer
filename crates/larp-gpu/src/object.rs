@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! What every console graphics object starts with: a function table
 //! pointer, bookkeeping bits and a reference count. Tables begin with
 //! IUnknown's three slots. Our objects are static and never destroyed.
@@ -74,6 +77,19 @@ unsafe impl<const N: usize> Sync for Table<N> {}
 pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Increments the reference count only if it is currently non-zero (prevents
+/// resurrecting a resource that has already started dropping).
+///
+/// # Safety
+/// The object must stay allocated throughout the call, even if its count reaches zero.
+pub(crate) unsafe fn add_ref_alive(this: This) -> bool {
+    // SAFETY: `this` is a boxed object protected by a lookup table lock across release.
+    unsafe { &*this }
+        .refs
+        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| (n > 0).then(|| n + 1))
+        .is_ok()
 }
 
 pub(crate) extern "system" fn release(this: This) -> u32 {

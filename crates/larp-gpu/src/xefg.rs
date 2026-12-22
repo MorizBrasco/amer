@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Intel XeSS frame generation (`LARP_XESS_FG=<2..6>`, or
 //! `LARP_FRAME_GENERATOR=xess` with `LARP_FRAME_GENERATION=<2x..6x>`) from
 //! Intel's `libxess_fg.dll` and `libxell.dll` in `LARP_XESS_PATH` (or `xess\`
@@ -28,7 +31,8 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
+    ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::{GUID, Interface};
@@ -45,6 +49,7 @@ const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
 const RV_ONLY_NOW: u32 = 1;
+const UI_MODE_AUTO: u32 = 0;
 const UI_MODE_NONE: u32 = 1;
 const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
 const LOG_DEBUG: u32 = 0;
@@ -221,7 +226,8 @@ pub(crate) fn on() -> bool {
 fn parse_ui_mode(raw: Option<&str>) -> u32 {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("none" | "1") => UI_MODE_NONE,
-        _ => UI_MODE_BACKBUFFER_HUDLESS,
+        Some("hudless" | "4") => UI_MODE_BACKBUFFER_HUDLESS,
+        _ => UI_MODE_AUTO,
     }
 }
 
@@ -386,6 +392,11 @@ struct Running {
     tagged: bool,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
+    /// Dedicated fence signalled on the graphics queue AFTER XeSS FG's proxy `Present()`.
+    /// Kept strictly separate from `Host::fences[GRAPHICS]` so it never perturbs `Host::submitted`.
+    retire_fence: Option<ID3D12Fence>,
+    retire_val: u64,
+    retire_hudless: Vec<(u64, crate::hudless::HudlessCopy)>,
     meter: Meter,
 }
 
@@ -588,6 +599,8 @@ pub(crate) fn swap_chain(
         debug_mode = xefg_debug,
         "XeSS frame generation: its swap chain presents"
     );
+    // SAFETY: live device; private fence strictly for post-Present XeSS FG input retirement.
+    let retire_fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok();
     *held() = Some(Running {
         fg,
         xell,
@@ -597,6 +610,9 @@ pub(crate) fn swap_chain(
         enabled: false,
         tagged: false,
         slept: None,
+        retire_fence,
+        retire_val: 0,
+        retire_hudless: Vec::new(),
         meter: Meter::new(),
     });
     SHOWN_EACH.store(0, Relaxed);
@@ -626,8 +642,7 @@ const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1
 #[must_use]
 pub(crate) fn tag(
     list: &ID3D12GraphicsCommandList,
-    hudless: &ID3D12Resource,
-    hudless_state: D3D12_RESOURCE_STATES,
+    hudless: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>,
     size: [u32; 2],
 ) -> Option<([ID3D12Resource; 2], crate::dlssfg::XefgLease)> {
     let mut running = held();
@@ -672,11 +687,12 @@ pub(crate) fn tag(
     };
     let rest = crate::dlssfg::XEFG_INPUT_STATE;
     let (view, projection) = input.camera.map_or((IDENTITY, IDENTITY), |(v, p)| (flat(v), flat(p)));
+    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let constants = FrameConstants {
         view,
         projection,
         jitter: input.jitter,
-        motion_scale: input.vectors_scale,
+        motion_scale: [scale(input.vectors_scale[0]), scale(input.vectors_scale[1])],
         reset_history: u32::from(input.reset || !r.enabled),
         frame_render_time: 0.0,
     };
@@ -686,15 +702,17 @@ pub(crate) fn tag(
     if let Some(host) = crate::host::host() {
         host.order_frame_generation();
     }
-    // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
-    // kept by the next frame's dispatch only after this present).
+    // SAFETY: a live context and an open list; the resources and ring lease live until
+    // the post-`Present()` graphics fence completes.
     let code = unsafe {
-        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, input.vectors_size, rest));
+        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, input.render, rest));
         if code == SUCCESS {
             code = (api.tag_resource)(r.fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
         }
         if code == SUCCESS && r.ui_mode != UI_MODE_NONE {
-            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless, size, hudless_state));
+            if let Some((hudless_res, hudless_state)) = hudless {
+                code = (api.tag_resource)(r.fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless_res, size, hudless_state));
+            }
         }
         if code == SUCCESS {
             code = (api.tag_constants)(r.fg, id, &constants);
@@ -754,8 +772,13 @@ pub(crate) fn before_present() {
     }
 }
 
-/// Right after the present call: what the present showed.
-pub(crate) fn after_present() {
+/// Right after the present call: what the present showed, plus retirement of
+/// this frame's depth/MV/hudless copies against XeSS FG's own dedicated fence.
+pub(crate) fn after_present(
+    queue: &ID3D12CommandQueue,
+    lease: Option<crate::dlssfg::XefgLease>,
+    hudless: Option<crate::hudless::HudlessCopy>,
+) {
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
@@ -764,6 +787,23 @@ pub(crate) fn after_present() {
     unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
         (api.last_status)(r.fg, &mut status);
+    }
+    if let Some(ref fence) = r.retire_fence {
+        r.retire_val = r.retire_val.saturating_add(1);
+        let v = r.retire_val;
+        // SAFETY: graphics queue and our dedicated XeSS FG fence (isolated from `Host::submitted`).
+        if unsafe { queue.Signal(fence, v) }.is_ok() {
+            if let Some(lease) = lease {
+                lease.retire(fence, v);
+            }
+            crate::dlssfg::note_xefg_frame_fence(fence, v);
+            if let Some(h) = hudless {
+                r.retire_hudless.push((v, h));
+            }
+            // SAFETY: plain fence completion query.
+            let done = unsafe { fence.GetCompletedValue() };
+            r.retire_hudless.retain(|(fv, _)| *fv > done);
+        }
     }
     r.id = r.id.wrapping_add(1);
     r.meter.presented(status.frames_presented);
@@ -1026,8 +1066,9 @@ mod tests {
 
     #[test]
     fn parses_xefg_ui_mode_opt_in() {
-        assert_eq!(parse_ui_mode(None), UI_MODE_BACKBUFFER_HUDLESS);
-        assert_eq!(parse_ui_mode(Some("")), UI_MODE_BACKBUFFER_HUDLESS);
+        assert_eq!(parse_ui_mode(None), UI_MODE_AUTO);
+        assert_eq!(parse_ui_mode(Some("")), UI_MODE_AUTO);
+        assert_eq!(parse_ui_mode(Some("auto")), UI_MODE_AUTO);
         assert_eq!(parse_ui_mode(Some("hudless")), UI_MODE_BACKBUFFER_HUDLESS);
         assert_eq!(parse_ui_mode(Some("none")), UI_MODE_NONE);
         assert_eq!(parse_ui_mode(Some(" NONE ")), UI_MODE_NONE);

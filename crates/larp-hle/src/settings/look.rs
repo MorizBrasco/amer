@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The settings menu's new look, as Darner's F1 menu draws it: the whole
 //! picture in a plum gradient, the tabs along the top, the rows of the tab
 //! on the left and what the row picked does on the right. The rows, their
@@ -78,7 +81,18 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.display",
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
-            ("look.section.image", &["gamma", "exposure"]),
+            (
+                "look.section.image",
+                &[
+                    "gamma",
+                    "exposure",
+                    "color_filter",
+                    "color_filter_strength",
+                    "filter_vibrance",
+                    "filter_contrast",
+                    "filter_sharpen",
+                ],
+            ),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*see", "*text", "*export", "*import", "*restart"]),
@@ -111,8 +125,18 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+            (
+                "look.section.upscaler",
+                &[
+                    "upscaler",
+                    "scaling_mode",
+                    "upscaler_mode",
+                    "upscaler_sharpening",
+                    "ray_reconstruction",
+                    "rr_preset",
+                ],
+            ),
+            ("look.section.detail", &["taa", "texture_detail", "crowd_density", "traffic_density", "+graphics_preset"]),
         ],
     ),
     (
@@ -121,7 +145,19 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
             ("look.section.latency", &["reflex"]),
-            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+            (
+                "look.section.blur",
+                &[
+                    "depth_of_field",
+                    "motion_blur",
+                    "motion_blur_limit",
+                    "motion_blur_scale",
+                    "film_grain",
+                    "chromatic_aberration",
+                    "vignette",
+                    "lens_flares",
+                ],
+            ),
         ],
     ),
 ];

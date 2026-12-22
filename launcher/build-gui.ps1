@@ -1,3 +1,5 @@
+﻿# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 <#
 .SYNOPSIS
     Compiles the AMER Lightweight Universal Launcher (AmerLauncher.exe)

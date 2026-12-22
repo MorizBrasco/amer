@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The title's graphics settings the layer offers the player (the
 //! settings file and the menu over the game, `larp_hle::settings`):
 //! where each lies in the title's settings block, its type, the values
@@ -60,6 +63,29 @@ pub enum Target {
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
+    /// Live ambient & scenario pedestrian crowd density multiplier (`larp_hle::population`).
+    CrowdDensity,
+    /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
+    TrafficDensity,
+    /// A screen effect of the title's (`larp_hle::screenfx`): 0 off, 1 on.
+    /// Payload index: 0 vignette, 1 film grain, 2 lens flares, 3 chromatic aberration.
+    ScreenEffect(u8),
+    /// Live Depth of Field toggle (`larp_gpu::dof`): 0 off, 1 on.
+    DepthOfField,
+    /// Built-in Game Filter preset (`larp_gpu::planes`): 0 off, 1..=7 curated film presets.
+    ColorFilter,
+    /// Built-in Game Filter blend strength (`larp_gpu::planes`): 0.25..=1.0.
+    FilterStrength,
+    /// Built-in Game Filter luminance-preserving vibrance (`larp_gpu::planes`): -0.20..=0.40.
+    FilterVibrance,
+    /// Built-in Game Filter filmic contrast (`larp_gpu::planes`): -0.15..=0.25.
+    FilterContrast,
+    /// Built-in Game Filter lightweight CAS-lite sharpening (`larp_gpu::planes`): 0.0..=0.50.
+    FilterSharpen,
+    /// Opt-in DLSS Ray Reconstruction (`larp_gpu::rr`, default OFF): 0 off, 1 on.
+    RayReconstruction,
+    /// Opt-in DLSS Ray Reconstruction render preset (`larp_gpu::rr`): D (4), E (5), F (6).
+    RayReconstructionPreset,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -86,6 +112,12 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::ScreenEffect(_) | Target::DepthOfField => Some("on"),
+            Target::ColorFilter | Target::FilterSharpen | Target::RayReconstruction => Some("off"),
+            Target::RayReconstructionPreset => Some("F"),
+            Target::FilterStrength => Some("100%"),
+            Target::FilterVibrance | Target::FilterContrast => Some("0%"),
         }
     }
 
@@ -106,7 +138,18 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => false,
+            | Target::Language
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::ScreenEffect(_)
+            | Target::DepthOfField
+            | Target::ColorFilter
+            | Target::FilterStrength
+            | Target::FilterVibrance
+            | Target::FilterContrast
+            | Target::FilterSharpen
+            | Target::RayReconstruction
+            | Target::RayReconstructionPreset => false,
         }
     }
 }
@@ -241,12 +284,110 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
     RENAMED_KEYS.iter().find(|(old, _)| *old == key).map(|&(_, new)| new)
 }
 
+const DENSITY_SCALE: &[Choice] = &[
+    c("0%", 0.0),
+    c("10%", 0.10),
+    c("25%", 0.25),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("65%", 0.65),
+    c("75%", 0.75),
+    c("85%", 0.85),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
+
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
 /// resolutions, refresh rate, the window, triple buffering) and the HDR
 /// fields (the layer's swap chain is not an HDR one).
 pub const SETTINGS: &[Setting] = &[
+    Setting {
+        key: "color_filter",
+        page: Page::Picture,
+        label: "Game filter",
+        about: "Built-in cinematic color filter on the scene plane (< 0.2 ms, HUD untouched, SDR & HDR10 safe).",
+        target: Target::ColorFilter,
+        choices: &[
+            c("Off", 0.0),
+            c("Vice", 1.0),
+            c("Noir", 2.0),
+            c("Sunset", 3.0),
+            c("Bleach", 4.0),
+            c("Clean", 5.0),
+            c("Neon", 6.0),
+            c("Gold", 7.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_COLOR_FILTER"),
+    },
+    Setting {
+        key: "color_filter_strength",
+        page: Page::Picture,
+        label: "Strength",
+        about: "Blend intensity of the active Game Filter (25% to 100%). Takes effect immediately.",
+        target: Target::FilterStrength,
+        choices: &[c("25%", 0.25), c("50%", 0.50), c("75%", 0.75), c("100%", 1.00)],
+        when: When::Now,
+        env: Some("LARP_FILTER_STRENGTH"),
+    },
+    Setting {
+        key: "filter_vibrance",
+        page: Page::Picture,
+        label: "Vibrance",
+        about: "Skin-safe color vibrance (-20% to +40%) on the scene plane only. Takes effect immediately.",
+        target: Target::FilterVibrance,
+        choices: &[
+            c("-20%", -0.20),
+            c("-10%", -0.10),
+            c("0%", 0.0),
+            c("+10%", 0.10),
+            c("+20%", 0.20),
+            c("+30%", 0.30),
+            c("+40%", 0.40),
+        ],
+        when: When::Now,
+        env: Some("LARP_FILTER_VIBRANCE"),
+    },
+    Setting {
+        key: "filter_contrast",
+        page: Page::Picture,
+        label: "Contrast",
+        about: "Filmic contrast (-15% to +25%) with shadow/highlight protection on the scene plane only.",
+        target: Target::FilterContrast,
+        choices: &[
+            c("-15%", -0.15),
+            c("-10%", -0.10),
+            c("-5%", -0.05),
+            c("0%", 0.0),
+            c("+5%", 0.05),
+            c("+10%", 0.10),
+            c("+15%", 0.15),
+            c("+20%", 0.20),
+            c("+25%", 0.25),
+        ],
+        when: When::Now,
+        env: Some("LARP_FILTER_CONTRAST"),
+    },
+    Setting {
+        key: "filter_sharpen",
+        page: Page::Picture,
+        label: "Sharpen",
+        about: "Lightweight edge-aware CAS-lite sharpening (off to 0.5) on the scene plane only.",
+        target: Target::FilterSharpen,
+        choices: &[
+            c("off", 0.0),
+            c("0.1", 0.1),
+            c("0.2", 0.2),
+            c("0.3", 0.3),
+            c("0.4", 0.4),
+            c("0.5", 0.5),
+        ],
+        when: When::Now,
+        env: Some("LARP_FILTER_SHARPEN"),
+    },
     Setting {
         key: "language",
         page: Page::Picture,
@@ -355,6 +496,26 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "ray_reconstruction",
+        page: Page::Picture,
+        label: "DLSS Ray Reconstruction",
+        about: "Opt-in DLSS Ray Reconstruction (nvngx_dlssd.dll, NGX feature 13). Default OFF; falls back automatically to DLSS SR if unavailable.",
+        target: Target::RayReconstruction,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "rr_preset",
+        page: Page::Picture,
+        label: "DLSS RR preset",
+        about: "DLSS Ray Reconstruction render preset (D, E, or F; default F). Takes effect when DLSS Ray Reconstruction is enabled.",
+        target: Target::RayReconstructionPreset,
+        choices: &[c("D", 4.0), c("E", 5.0), c("F", 6.0)],
+        when: When::Now,
+        env: Some("LARP_RR_PRESET"),
     },
     Setting {
         key: "hud_placement",
@@ -516,6 +677,76 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0)],
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        about: "Camera background blur (DoF). Off skips the DoF prefilter, blur, and blend composite live with zero PSO rebuild.",
+        target: Target::DepthOfField,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_DOF"),
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "Darkened screen edges and subtle top/bottom/side screen gradients. Takes effect immediately.",
+        target: Target::ScreenEffect(0),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "film_grain",
+        page: Page::Picture,
+        label: "Film grain",
+        about: "Subtle camera film grain noise overlay. Takes effect immediately.",
+        target: Target::ScreenEffect(1),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "chromatic_aberration",
+        page: Page::Picture,
+        label: "Chromatic aberration",
+        about: "RGB color fringing toward the edges of the lens. Takes effect immediately.",
+        target: Target::ScreenEffect(3),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "lens_flares",
+        page: Page::Picture,
+        label: "Lens flares",
+        about: "Bright camera lens flares and glare halos. Takes effect immediately.",
+        target: Target::ScreenEffect(2),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "Crowd density",
+        about: "Scales ambient pedestrian and scenario spawn density live (0% to 150%) to cut CPU AI, draw calls, and VRAM load.",
+        target: Target::CrowdDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LARP_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Traffic density",
+        about: "Scales road and parked vehicle spawn density live (0% to 150%) to cut simulation, draw calls, and VRAM load.",
+        target: Target::TrafficDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LARP_TRAFFIC_DENSITY"),
     },
     Setting {
         key: "motion_blur_scale",
