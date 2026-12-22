@@ -566,6 +566,7 @@ namespace AmerLauncher
         public bool Trainer = false;
         public bool DlssRr = false;
         public string DlssRrPreset = "F";
+        public bool RrPromptDismissed = false;
         public string DisabledMods = "";
 
         public static string NormalizeVramMode(string v)
@@ -661,6 +662,7 @@ namespace AmerLauncher
                         case "trainer": c.Trainer = b; break;
                         case "dlss_rr": c.DlssRr = b; break;
                         case "dlss_rr_preset": c.DlssRrPreset = (v == "D" || v == "E" || v == "F") ? v : "F"; break;
+                        case "rr_prompt_dismissed": c.RrPromptDismissed = b; break;
                         case "disabled_mods": c.DisabledMods = v; break;
                     }
                 }
@@ -710,6 +712,7 @@ namespace AmerLauncher
             sb.AppendLine("trainer = " + (Trainer ? "1" : "0"));
             sb.AppendLine("dlss_rr = " + (DlssRr ? "1" : "0"));
             sb.AppendLine("dlss_rr_preset = " + DlssRrPreset);
+            sb.AppendLine("rr_prompt_dismissed = " + (RrPromptDismissed ? "1" : "0"));
             sb.AppendLine("disabled_mods = " + DisabledMods);
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
         }
@@ -1650,6 +1653,8 @@ namespace AmerLauncher
         private string _preloadFlagPath, _activeCacheSubDir, _activeExePath;
         private bool _downloadingRuntimes = false;
         private bool _checkingUpdates = false;
+        private bool _startupUpdatePrompted = false;
+        private bool _startupRrPrompted = false;
         private AppUpdater.ReleaseInfo _pendingUpdate = null;
         private string _missingAction = "";
         private int? _nvShaderHeapMb = null;
@@ -5652,6 +5657,19 @@ namespace AmerLauncher
                                     MessageBoxIcon.Information);
                             }
                         }
+                        else
+                        {
+                            bool busy = _downloadingRuntimes || (_activeProc != null && !_activeProc.HasExited);
+                            if (ShouldPromptUpdateOnStartup(newer, _startupUpdatePrompted, busy, Visible && !IsDisposed))
+                            {
+                                _startupUpdatePrompted = true;
+                                PromptAndInstallUpdate(rel);
+                            }
+                            else if (!newer)
+                            {
+                                MaybePromptMissingRrOnStartup();
+                            }
+                        }
                     }));
                 }
                 catch { _checkingUpdates = false; }
@@ -5710,6 +5728,42 @@ namespace AmerLauncher
             }
         }
 
+        internal static bool ShouldPromptUpdateOnStartup(bool newer, bool alreadyPrompted, bool busy, bool visible)
+        {
+            return newer && !alreadyPrompted && !busy && visible;
+        }
+
+        internal static bool ShouldPromptRrOnStartup(bool rtxHw, bool rtOn, bool hasDlssCore, bool hasRrDll, bool dismissed, bool alreadyPrompted, bool busy, bool visible)
+        {
+            return rtxHw && rtOn && hasDlssCore && !hasRrDll && !dismissed && !alreadyPrompted && !busy && visible;
+        }
+
+        private void MaybePromptMissingRrOnStartup()
+        {
+            bool busy = _downloadingRuntimes || (_activeProc != null && !_activeProc.HasExited);
+            if (!ShouldPromptRrOnStartup(IsRtxHardwareCapable(), IsEffectiveRtOn(), HasDlssCore(), HasDlssRrDll(), _cfg.RrPromptDismissed, _startupRrPrompted, busy, Visible && !IsDisposed))
+                return;
+            _startupRrPrompted = true;
+            DialogResult dr = MessageBox.Show(
+                "Optional DLSS Ray Reconstruction DLL (nvngx_dlssd.dll, ~46 MiB) is not installed yet.\n\n" +
+                "Note: Ray Reconstruction stays OFF by default and uses extra VRAM on 6 GB GPUs.\n\n" +
+                "Yes = Download nvngx_dlssd.dll now (skips already-verified DLSS files)\n" +
+                "No = Don't ask again (still available in Setup \u2192 Download RR or RR toggle)\n" +
+                "Cancel = Remind me next time",
+                "AMER \u2014 Optional DLSS Ray Reconstruction",
+                MessageBoxButtons.YesNoCancel,
+                MessageBoxIcon.Question);
+            if (dr == DialogResult.Yes)
+            {
+                StartRuntimeDownload(true, false, false);
+            }
+            else if (dr == DialogResult.No)
+            {
+                _cfg.RrPromptDismissed = true;
+                SaveConfigSilent();
+            }
+        }
+
         private void PromptAndInstallUpdate(AppUpdater.ReleaseInfo rel)
         {
             if (rel == null || _downloadingRuntimes) return;
@@ -5735,13 +5789,12 @@ namespace AmerLauncher
                 string.Format(
                     "AMER {0}{1} is available (installed: v{2}).\n\n{3}\n\n" +
                     "Yes = Download, SHA-256 verify & auto-update now (saves & settings preserved)\n" +
-                    "No = Open GitHub release page in browser",
+                    "No = Later",
                     rel.TagName, sizeInfo, AppVersion, notes),
                 "AMER — Update Available",
-                MessageBoxButtons.YesNoCancel,
+                MessageBoxButtons.YesNo,
                 MessageBoxIcon.Question);
 
-            if (dr == DialogResult.No) { AppUpdater.OpenReleaseUrl(rel.HtmlUrl); return; }
             if (dr != DialogResult.Yes) return;
 
             StartAppUpdateDownload(rel);

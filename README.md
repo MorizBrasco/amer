@@ -5,7 +5,7 @@
 # AMER
 
 Custom Windows compatibility layer and native launcher by Moriz Brasco.<br/>
-Latest release: [**AMER v6.0.1**](https://github.com/MorizBrasco/amer/releases/tag/v6.0.1) — launcher hotfix for optional **DLSS Ray Reconstruction** notice & one-click download (no shader recompile from v6.0.0).<br/>
+Latest release: [**AMER v6.0.1**](https://github.com/MorizBrasco/amer/releases/tag/v6.0.1) — launcher hotfix for optional **DLSS Ray Reconstruction** notice, one-click download & startup update prompts (no shader recompile from v6.0.0).<br/>
 Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 
 [English](#english) | [Bahasa Indonesia](#bahasa-indonesia) | [Performance](#performance) | [Build](#building-from-source) | [Fluxer](https://fluxer.gg/NloyFNpm) | [Credits](CREDITS.md) | [GPL-3.0](LICENSE)
@@ -40,6 +40,7 @@ Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 
 ### What's New in v6.0.1 (Launcher Hotfix)
 
+- **Automatic Startup Prompts (Max 1 per Launch):** When a newer AMER release is available, `AmerLauncher.exe` opens the update prompt automatically (`Yes` = download, SHA-256 verify, and auto-update; `No` = later, never opens the browser). When up to date on an RTX GPU with Ray Tracing ON and `nvngx_dlss.dll` installed (but `nvngx_dlssd.dll` missing), it offers once to download `nvngx_dlssd.dll` (~46 MiB, skips verified files; `No` = don't ask again).
 - **Optional Ray Reconstruction Notice & One-Click Download:** On RTX GPUs with Ray Tracing ON, **Setup -> Upscaler DLLs** now shows **`DLSS OK/NoRR`** (or **`NoFG/RR`**) in amber and switches the button to **`Download RR`** when only `nvngx_dlssd.dll` (~46 MiB) is missing (skips already-verified DLSS files; top status stays **`Ready`**).
 - **Clickable `RR` Toggle & Cleaner Layout:** The **RR** toggle on **Play** and **Settings** now offers to download `nvngx_dlssd.dll` when clicked, the **Setup** status text no longer clips, and **Play** shows a subtle optional hint. No shader recompile needed from **v6.0.0**.
 
@@ -145,6 +146,7 @@ Recommended on 12–16 GB RAM PCs before compiling shaders or playing to avoid o
 
 ### Yang Baru di v6.0.1 (Hotfix Launcher)
 
+- **Popup Otomatis Saat Startup (Maks 1× per Buka):** Saat ada rilis AMER baru, `AmerLauncher.exe` langsung menampilkan popup update (`Yes` = download, verifikasi SHA-256 & auto-update; `No` = nanti, tidak lagi membuka browser). Jika sudah versi terbaru di GPU RTX dengan Ray Tracing ON dan `nvngx_dlss.dll` sudah ada (tetapi `nvngx_dlssd.dll` belum ada), launcher menawarkan sekali untuk mengunduh `nvngx_dlssd.dll` (~46 MiB, file lain yang sudah cocok di-skip; `No` = jangan tanya lagi).
 - **Peringatan Opsional Ray Reconstruction & Download 1 Klik:** Pada GPU RTX dengan Ray Tracing ON, **Setup -> Upscaler DLLs** kini menampilkan **`DLSS OK/NoRR`** (atau **`NoFG/RR`**) berwarna kuning dan mengubah tombol menjadi **`Download RR`** bila hanya `nvngx_dlssd.dll` (~46 MiB) yang belum ada (file DLSS yang sudah cocok otomatis di-skip; status atas tetap **`Ready`**).
 - **Toggle `RR` Bisa Diklik & Layout Lebih Rapi:** Toggle **RR** di **Play** dan **Settings** kini menawarkan download `nvngx_dlssd.dll` saat diklik, teks status **Setup** tidak lagi terpotong, dan halaman **Play** menampilkan hint opsional singkat. Tidak perlu recompile shader dari **v6.0.0**.
 
