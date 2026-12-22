@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/amer-logo-v528.png" alt="AMER Logo" width="112" />
+<img src="assets/amer-logo-v600.png" alt="AMER Logo" width="112" />
 
 # AMER
 
@@ -12,9 +12,15 @@ Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 
 <br/>
 
-<img src="assets/launcher-dark-v528.png" alt="AMER Launcher Dark" width="32%" />
-<img src="assets/launcher-settings-v528.png" alt="AMER Launcher Settings" width="32%" />
-<img src="assets/launcher-light-v528.png" alt="AMER Launcher Light" width="32%" />
+<img src="assets/launcher-dark-v600.png" alt="AMER Launcher v6.0.0" width="88%" />
+
+<details>
+<summary><b>See more screenshots (Settings &amp; Light Mode)</b></summary>
+<br/>
+<img src="assets/launcher-settings-v600.png" alt="AMER Launcher Settings v6.0.0" width="88%" />
+<br/><br/>
+<img src="assets/launcher-light-v600.png" alt="AMER Launcher Light Mode v6.0.0" width="88%" />
+</details>
 
 </div>
 
