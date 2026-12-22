@@ -12,14 +12,16 @@ Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 
 <br/>
 
-<img src="assets/launcher-dark-v600.png" alt="AMER Launcher v6.0.0" width="88%" />
+<img src="assets/launcher-dark-v601.png" alt="AMER Launcher v6.0.1" width="88%" />
 
 <details>
-<summary><b>See more screenshots (Settings &amp; Light Mode)</b></summary>
+<summary><b>See more screenshots (Setup, Settings &amp; Light Mode)</b></summary>
 <br/>
-<img src="assets/launcher-settings-v600.png" alt="AMER Launcher Settings v6.0.0" width="88%" />
+<img src="assets/launcher-setup-v601.png" alt="AMER Launcher Setup v6.0.1 (Optional Ray Reconstruction Notice)" width="88%" />
 <br/><br/>
-<img src="assets/launcher-light-v600.png" alt="AMER Launcher Light Mode v6.0.0" width="88%" />
+<img src="assets/launcher-settings-v601.png" alt="AMER Launcher Settings v6.0.1" width="88%" />
+<br/><br/>
+<img src="assets/launcher-light-v601.png" alt="AMER Launcher Light Mode v6.0.1" width="88%" />
 </details>
 
 </div>
