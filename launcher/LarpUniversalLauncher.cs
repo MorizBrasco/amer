@@ -31,8 +31,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Moriz Brasco / AMER")]
 [assembly: AssemblyProduct("AMER")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Moriz Brasco — GNU GPL-3.0-or-later")]
-[assembly: AssemblyVersion("6.0.0.0")]
-[assembly: AssemblyFileVersion("6.0.0.0")]
+[assembly: AssemblyVersion("6.0.1.0")]
+[assembly: AssemblyFileVersion("6.0.1.0")]
 
 namespace AmerLauncher
 {
@@ -1622,7 +1622,7 @@ namespace AmerLauncher
     // ========================================================================
     class LauncherForm : Form
     {
-        private const string AppVersion = "6.0.0";
+        private const string AppVersion = "6.0.1";
         private readonly string _larpRoot, _configPath;
         private readonly NativeApi.GpuInfo _gpu;
         private readonly Size _nativeRes;
@@ -2250,12 +2250,12 @@ namespace AmerLauncher
             bBrowse.Click += (s, e) => BrowseGameFolder();
             folderBox.Controls.AddRange(new Control[] { _lblGameDirVal, bBrowse });
 
-            Panel rtBox = new Panel { Size = Z(476, 30), BackColor = Color.Transparent };
-            _lblUpscalerRuntimeState = new Label { Text = "", Location = P(0, 6), Size = Z(150, 18), TextAlign = ContentAlignment.MiddleRight, AutoEllipsis = true, Font = new Font("Segoe UI", 8.0f) };
+            Panel rtBox = new Panel { Size = Z(548, 30), BackColor = Color.Transparent };
+            _lblUpscalerRuntimeState = new Label { Text = "", Location = P(0, 6), Size = Z(222, 18), TextAlign = ContentAlignment.MiddleRight, AutoEllipsis = true, Font = new Font("Segoe UI", 8.0f) };
             _mutedLabels.Add(_lblUpscalerRuntimeState);
-            _btnDlDlss = new AccentButton("Download DLSS") { Location = P(156, 0), Size = Z(104, 30) };
-            _btnDlFsr = new AccentButton("Download FSR") { Location = P(266, 0), Size = Z(98, 30) };
-            _btnDlXess = new AccentButton("Download XeSS") { Location = P(370, 0), Size = Z(106, 30) };
+            _btnDlDlss = new AccentButton("Download DLSS") { Location = P(228, 0), Size = Z(104, 30) };
+            _btnDlFsr = new AccentButton("Download FSR") { Location = P(338, 0), Size = Z(98, 30) };
+            _btnDlXess = new AccentButton("Download XeSS") { Location = P(442, 0), Size = Z(106, 30) };
             _btnDlDlss.Click += (s, e) => PromptAndDownloadDlss();
             _btnDlFsr.Click += (s, e) => StartRuntimeDownload(false, false, true, false);
             _btnDlXess.Click += (s, e) => StartRuntimeDownload(false, false, false, true);
@@ -2572,12 +2572,14 @@ namespace AmerLauncher
             AddRow(flp, "Upscaler", "NVIDIA DLSS, AMD FSR, Intel XeSS, DittoSR, or Off.", _segUpscaler);
             AddRow(flp, "Render Scale", "0.50 Performance, 0.58 Balanced, 0.667 Quality, 1.00 Native.", _ddScale);
             AddRow(flp, "DLSS Preset", _gpu.IsNvidia ? "DLSS model preset (M for RTX 40/50, E recommended on RTX 20/30)." : "NVIDIA RTX only (auto-guarded on AMD/Intel GPUs).", _ddDlssPreset);
-            bool rrCapable = _gpu.IsNvidia && !_gpu.IsGtx16 && !_gpu.IsLegacyNoMesh && HasDlssRrDll();
-            _tgDlssRr.Enabled = rrCapable;
+            bool rrHwCapable = IsRtxHardwareCapable() && IsEffectiveRtOn();
+            bool hasRrDll = HasDlssRrDll();
+            bool rrCapable = rrHwCapable && hasRrDll;
+            _tgDlssRr.Enabled = rrHwCapable;
             _ddRrPreset.Enabled = rrCapable;
-            _ddDlssPreset.Enabled = _gpu.IsNvidia && !_gpu.IsGtx16 && !_gpu.IsLegacyNoMesh;
+            _ddDlssPreset.Enabled = IsRtxHardwareCapable();
             _segReflex.Enabled = _gpu.IsNvidia;
-            AddRow(flp, "DLSS Ray Reconstruction (Opt-in)", rrCapable ? "Default OFF. Uses nvngx_dlssd.dll (NGX feature 13) with automatic fallback to DLSS SR." : (_gpu.IsNvidia ? "Requires bin\\dlss\\nvngx_dlssd.dll (auto-falls back to DLSS SR)." : "NVIDIA RTX only (auto-guarded on AMD/Intel GPUs)."), _tgDlssRr);
+            AddRow(flp, "DLSS Ray Reconstruction (Opt-in)", rrCapable ? "Default OFF. Uses nvngx_dlssd.dll (NGX feature 13); uses extra VRAM on 6 GB GPUs, falls back to DLSS SR." : (rrHwCapable ? "Optional (~46 MiB nvngx_dlssd.dll missing). Toggle ON to download; auto-falls back to DLSS SR." : (_gpu.IsNvidia ? "Requires RT ON on RTX GPU (auto-falls back to DLSS SR)." : "NVIDIA RTX only (auto-guarded on AMD/Intel GPUs).")), _tgDlssRr);
             AddRow(flp, "DLSS RR Preset", "DLSS Ray Reconstruction render preset (D, E, or F; default F).", _ddRrPreset);
             AddRow(flp, "Frame Generation", "2x = standard FG, 3x-6x = Multi-Frame Gen (MVFG, DLSS MFG, or XeSS MFG Unlocker).", _ddFgGen);
             _upFgBackendRow = new SettingRowPanel("", "", "Frame Generator", "Auto: 2x=DLSS (RTX 40/50) or FSR (AMD/older), 3x-6x=MVFG (any GPU). Manual selection available.", _dpi) { Width = S(680), Pal = _pal };
@@ -3224,19 +3226,29 @@ namespace AmerLauncher
             return EffectiveGpuMode() == "Standard";
         }
 
+        private bool IsRtxHardwareCapable()
+        {
+            return _gpu.IsNvidia && !_gpu.IsGtx16 && !_gpu.IsLegacyNoMesh;
+        }
+
         private bool IsDlssRrCapable()
         {
-            return _gpu.IsNvidia && !_gpu.IsGtx16 && !_gpu.IsLegacyNoMesh && HasDlssRrDll() && IsEffectiveRtOn();
+            return IsRtxHardwareCapable() && HasDlssRrDll() && IsEffectiveRtOn();
+        }
+
+        private bool CanOfferDlssRrDownload()
+        {
+            return IsRtxHardwareCapable() && IsEffectiveRtOn() && !HasDlssRrDll();
         }
 
         private string GetRtSummaryDesc()
         {
             if (!IsEffectiveRtOn())
                 return "RT OFF (No-RT ambient) \u00B7 DLSS RR disabled";
-            if (!_gpu.IsNvidia)
+            if (!IsRtxHardwareCapable())
                 return "RT ON (Full DXR) \u00B7 DLSS RR NVIDIA RTX only";
             if (!HasDlssRrDll())
-                return "RT ON (Full DXR) \u00B7 RR needs bin\\dlss\\nvngx_dlssd.dll";
+                return "RT ON \u00B7 RR DLL missing \u2014 click RR or Setup \u2192 Download RR";
             if (_cfg.DlssRr)
             {
                 if (!string.Equals(_cfg.Upscaler, "dlss", StringComparison.OrdinalIgnoreCase))
@@ -3257,13 +3269,23 @@ namespace AmerLauncher
 
         private void SyncRrControls()
         {
-            bool cap = IsDlssRrCapable();
-            bool rrOn = cap && _cfg.DlssRr;
+            bool canToggle = IsRtxHardwareCapable() && IsEffectiveRtOn();
+            bool hasRrDll = HasDlssRrDll();
+            bool rrOn = canToggle && hasRrDll && _cfg.DlssRr;
             string rrPreset = string.IsNullOrEmpty(_cfg.DlssRrPreset) ? "F" : _cfg.DlssRrPreset;
-            if (_qRr != null) { _qRr.Enabled = cap; _qRr.Checked = rrOn; }
-            if (_tgDlssRr != null) { _tgDlssRr.Enabled = cap; _tgDlssRr.Checked = rrOn; }
+            if (_qRr != null) { _qRr.Enabled = canToggle; _qRr.Checked = rrOn; }
+            if (_tgDlssRr != null) { _tgDlssRr.Enabled = canToggle; _tgDlssRr.Checked = rrOn; }
             if (_qRrPreset != null) { _qRrPreset.Enabled = rrOn; _qRrPreset.SelectedValue = rrPreset; }
             if (_ddRrPreset != null) { _ddRrPreset.Enabled = rrOn; _ddRrPreset.SelectedValue = rrPreset; }
+            string rrTip = !IsRtxHardwareCapable()
+                ? "DLSS Ray Reconstruction requires an NVIDIA RTX GPU."
+                : (!IsEffectiveRtOn()
+                    ? "DLSS Ray Reconstruction requires Ray Tracing ON."
+                    : (hasRrDll
+                        ? "DLSS Ray Reconstruction (Opt-in, default OFF). Uses extra VRAM on 6 GB GPUs; falls back to DLSS SR."
+                        : "Optional nvngx_dlssd.dll (~46 MiB) is missing. Click to download it now (skips verified DLSS files)."));
+            if (_qRr != null) _toolTip.SetToolTip(_qRr, rrTip);
+            if (_tgDlssRr != null) _toolTip.SetToolTip(_tgDlssRr, rrTip);
         }
 
         private void SyncRtControls()
@@ -3289,9 +3311,13 @@ namespace AmerLauncher
                     else if (!HasDlssRrDll())
                     {
                         _cfg.DlssRr = false;
-                        MessageBox.Show(
-                            "DLSS Ray Reconstruction requires bin\\dlss\\nvngx_dlssd.dll.\nFalls back automatically to DLSS Super Resolution.",
-                            "AMER \u2014 DLSS Ray Reconstruction", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        DialogResult dl = MessageBox.Show(
+                            "DLSS Ray Reconstruction requires bin\\dlss\\nvngx_dlssd.dll (~46 MiB, optional, default OFF).\n" +
+                            "Note: uses extra VRAM on 6 GB GPUs and auto-falls back to DLSS SR if unavailable.\n\n" +
+                            "Download nvngx_dlssd.dll now? (Already-verified DLSS files are skipped.)",
+                            "AMER \u2014 DLSS Ray Reconstruction", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                        if (dl == DialogResult.Yes && IsHandleCreated && !IsDisposed)
+                            BeginInvoke(new Action(() => StartRuntimeDownload(true, false, false)));
                     }
                     else if (!IsEffectiveRtOn())
                     {
@@ -3738,15 +3764,26 @@ namespace AmerLauncher
             if (_lblGameDirVal != null) _lblGameDirVal.Text = hasGame ? _gameDir : "Not set";
             if (_lblGpuPrefVal != null) _lblGpuPrefVal.Text = hasGpuPref ? "High-Perf (OK)" : "Default (Not set)";
             if (_lblMfgVal != null) _lblMfgVal.Text = hasMfg ? "Installed (OK)" : "Not installed";
+            bool offerRrDl = CanOfferDlssRrDownload() && hasDlss;
+            bool rrOnlyMissing = offerRrDl && hasDlssFg && hasStreamline;
             if (_lblUpscalerRuntimeState != null)
             {
                 string dlssTag = !hasDlss ? "No"
                     : (hasDlssRr && hasDlssFg ? "OK+RR"
-                    : (hasDlssFg ? "OK" : (hasDlssRr ? "RR/NoFG" : "NoFG")));
+                    : (hasDlssFg ? (offerRrDl ? "OK/NoRR" : "OK")
+                    : (hasDlssRr ? "RR/NoFG" : (offerRrDl ? "NoFG/RR" : "NoFG"))));
                 _lblUpscalerRuntimeState.Text = string.Format("DLSS {0} \u00B7 FSR {1} \u00B7 XeSS {2}",
                     dlssTag,
                     hasFsr ? "OK" : "No",
                     (hasXess && hasXessFg) ? "OK" : (hasXess ? "NoFG" : "No"));
+            }
+            if (_btnDlDlss != null)
+            {
+                string dlBtnText = rrOnlyMissing ? "Download RR" : "Download DLSS";
+                if (_btnDlDlss.Text != dlBtnText) { _btnDlDlss.Text = dlBtnText; _btnDlDlss.Invalidate(); }
+                _toolTip.SetToolTip(_btnDlDlss, rrOnlyMissing
+                    ? "Download optional nvngx_dlssd.dll (~46 MiB) for DLSS Ray Reconstruction. Already-verified DLLs are skipped."
+                    : "Download SHA-256 verified DLSS SR, Ray Reconstruction (nvngx_dlssd.dll), and optional Frame Generation DLLs.");
             }
             if (_lblNvHeapVal != null)
             {
@@ -3808,7 +3845,7 @@ namespace AmerLauncher
             int issues = issueNames.Count;
 
             SetSetupStatusTag(_lblGameDirVal, !hasGame);
-            SetSetupStatusTag(_lblUpscalerRuntimeState, needDlss || needFsr || needFgDll || needXess || needXessFg);
+            SetSetupStatusTag(_lblUpscalerRuntimeState, needDlss || needFsr || needFgDll || needXess || needXessFg || offerRrDl);
             SetSetupStatusTag(_lblMfgVal, needMfg ? (bool?)true : (hasMfg ? (bool?)false : null));
             SetSetupStatusTag(_lblGpuPrefVal, !hasGpuPref);
             SetSetupStatusTag(_lblNvHeapVal, _gpu.IsNvidia && _nvShaderHeapMb.HasValue ? (bool?)needNvHeap : null);
@@ -3876,6 +3913,7 @@ namespace AmerLauncher
                     ? "New update detected \u2014 click Fast Compile Shaders before playing."
                     : "Shaders are not compiled yet \u2014 click Fast Compile Shaders before playing.";
             else if (_pendingUpdate != null) _lblHeroStatus.Text = "Update available: AMER " + _pendingUpdate.TagName + " \u2014 click Check Update in the top bar.";
+            else if (offerRrDl && string.IsNullOrEmpty(_importedSaveNotice)) _lblHeroStatus.Text = "Optional: Ray Reconstruction DLL missing \u2014 click RR or Setup \u2192 " + (rrOnlyMissing ? "Download RR." : "Download DLSS.");
             else _lblHeroStatus.Text = _importedSaveNotice;
         }
 
