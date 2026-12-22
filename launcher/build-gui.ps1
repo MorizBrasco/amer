@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 <#
 .SYNOPSIS
@@ -16,6 +16,7 @@ $ErrorActionPreference = "Stop"
 $scriptDir = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($OutputPath)) { $OutputPath = Join-Path (Split-Path -Parent $scriptDir) "AmerLauncher.exe" }
 $srcFile   = Join-Path $scriptDir "LarpUniversalLauncher.cs"
+$logoPng   = Join-Path $scriptDir "amer-logo.png"
 $icoFile   = Join-Path $scriptDir "amer.ico"
 $cscPath   = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
@@ -245,11 +246,39 @@ function New-AmerPngBytes {
     }
 }
 
-$sizes = @(16, 32, 48, 256)
 $pngList = New-Object System.Collections.ArrayList
-foreach ($sz in $sizes) {
-    $b = New-AmerPngBytes -Size $sz
-    [void]$pngList.Add($b)
+if (Test-Path -LiteralPath $logoPng) {
+    $sizes = @(16, 32, 48, 64, 128, 256)
+    $srcImg = [System.Drawing.Image]::FromFile($logoPng)
+    try {
+        foreach ($sz in $sizes) {
+            $bmp = New-Object System.Drawing.Bitmap($sz, $sz, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            try {
+                $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+                $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+                $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+                $g.Clear([System.Drawing.Color]::Transparent)
+                $g.DrawImage($srcImg, (New-Object System.Drawing.Rectangle(0, 0, $sz, $sz)))
+                $ms = New-Object System.IO.MemoryStream
+                $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+                [void]$pngList.Add($ms.ToArray())
+                $ms.Dispose()
+            } finally {
+                $g.Dispose()
+                $bmp.Dispose()
+            }
+        }
+    } finally {
+        $srcImg.Dispose()
+    }
+} else {
+    $sizes = @(16, 32, 48, 256)
+    foreach ($sz in $sizes) {
+        $b = New-AmerPngBytes -Size $sz
+        [void]$pngList.Add($b)
+    }
 }
 
 $icoMs = New-Object System.IO.MemoryStream
@@ -304,6 +333,9 @@ $cscArgs = @(
     "/r:System.IO.Compression.FileSystem.dll",
     "/r:System.Windows.Forms.dll"
 )
+if (Test-Path -LiteralPath $logoPng) {
+    $cscArgs += "/resource:$logoPng,amer_logo.png"
+}
 $drawnSeedGz = Join-Path $scriptDir "pipeline-seed-drawn.txt.gz"
 $quadSeedGz  = Join-Path $scriptDir "pipeline-seed-quad.txt.gz"
 if (Test-Path -LiteralPath $drawnSeedGz) {

@@ -2099,7 +2099,7 @@ namespace AmerLauncher
             _titleLabels.Add(lbl8GbCompact);
             _qOpt8Gb.Left = S(266);
             _qOpt8Gb.Top = S(4);
-            _lbl6GbStatus = new Label { Text = Get6GbShortStatus(), UseMnemonic = false, AutoSize = false, Size = Z(78, 32), Location = P(318, 0), TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Segoe UI", 8.2f, FontStyle.Bold), AutoEllipsis = true };
+            _lbl6GbStatus = new Label { Text = Get6GbShortStatus(), UseMnemonic = false, AutoSize = false, Size = Z(82, 32), Location = P(314, 0), TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Segoe UI", 7.6f, FontStyle.Bold), AutoEllipsis = false };
             _titleLabels.Add(_lbl6GbStatus);
             gpuOptBox.Controls.Add(_qGpuMode);
             gpuOptBox.Controls.Add(lbl6GbCompact);
@@ -3406,9 +3406,9 @@ namespace AmerLauncher
             string scale = string.IsNullOrEmpty(_cfg.UpscalerScale) ? "?" : _cfg.UpscalerScale;
             if (eff == "8 GB")
             {
-                return cons + " \u00B7 " + _cfg.StreamBudget + "\nScale " + scale + (Is8GbPackageIntact() ? "" : " *");
+                return cons + " \u00B7 " + _cfg.StreamBudget + "\r\nScale " + scale + (Is8GbPackageIntact() ? "" : " *");
             }
-            return cons + " \u00B7 " + _cfg.StreamBudget + "\nScale " + scale + (Is6GbPackageIntact() ? "" : " *");
+            return cons + " \u00B7 " + _cfg.StreamBudget + "\r\nScale " + scale + (Is6GbPackageIntact() ? "" : " *");
         }
 
         private void RefreshGpuTileDesc()
