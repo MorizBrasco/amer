@@ -5,7 +5,7 @@
 # AMER
 
 Custom Windows compatibility layer and native launcher by Moriz Brasco.<br/>
-Latest release: [**AMER v6.0.2**](https://github.com/MorizBrasco/amer/releases/tag/v6.0.2) — lower VRAM overhead (~100–140 MB saved across all GPUs), **4 GB VRAM support**, **RT OFF / Legacy visual upgrades**, **AmericasM** export, **Ultimate Edition** toggle, **Mods/Trainer** upgrade & expanded resolution picker (no shader recompile from v6.0.0/v6.0.1).<br/>
+Latest release: [**AMER v6.0.3**](https://github.com/MorizBrasco/amer/releases/tag/v6.0.3) — fixes neon green/yellow car glass & headlight reflection artifacts and glowing red specular dot grids in **RT OFF / Legacy** mode (no shader recompile from v6.0.0–v6.0.2).<br/>
 Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 
 [English](#english) | [Bahasa Indonesia](#bahasa-indonesia) | [Performance](#performance) | [Build](#building-from-source) | [Fluxer](https://fluxer.gg/NloyFNpm) | [Credits](CREDITS.md) | [GPL-3.0](LICENSE)
@@ -39,6 +39,10 @@ Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 | **Disk** | SSD (~20 GB free for shader cache) | NVMe SSD |
 
 > **NVIDIA note:** drivers **616.92** and **617.42** are the most stable versions tested so far (**621.x** currently has known DXGI crash and Frame Generation issues).
+
+### What's New in v6.0.3 (RT OFF / Legacy Hotfix)
+
+- **Vehicle Reflection & Specular Cleanup (RT OFF / Legacy):** Fixed neon green/yellow reflection corruption on car windshields, side windows, and headlights plus glowing red specular dot grids on glossy car bodies in **No-RT (GTX 16xx / RT OFF)** and **Legacy (GTX 10xx)** mode. Zero impact on **Ray Tracing ON** and **no shader recompile needed from v6.0.0–v6.0.2**.
 
 ### What's New in v6.0.2
 
@@ -152,6 +156,10 @@ Recommended on 12–16 GB RAM PCs before compiling shaders or playing to avoid o
 | **Disk** | SSD (sisa ~20 GB untuk cache shader) | NVMe SSD |
 
 > **Catatan NVIDIA:** driver **616.92** dan **617.42** paling stabil sejauh ini (**621.x** masih sering kena crash DXGI dan masalah Frame Generation).
+
+### Yang Baru di v6.0.3 (Hotfix RT OFF / Legacy)
+
+- **Perbaikan Refleksi Kaca & Specular Mobil (RT OFF / Legacy):** Memperbaiki artefak warna hijau/kuning neon pada kaca depan, kaca samping, dan lampu mobil serta pola titik merah menyala pada bodi mobil mengilap di mode **No-RT (GTX 16xx / RT OFF)** dan **Legacy (GTX 10xx)**. Tidak berdampak pada **Ray Tracing ON** dan **tidak perlu recompile shader dari v6.0.0–v6.0.2**.
 
 ### Yang Baru di v6.0.2
 
