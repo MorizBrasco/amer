@@ -2192,15 +2192,19 @@ impl Store {
 
 const TINY_CARD: u64 = 7 << 30;
 const TINY_CARD_KEPT_LIMIT: u64 = 192 << 20;
+const CARD_4GB_KEPT_LIMIT: u64 = 96 << 20;
 
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
-/// nothing is kept unless the limit asks for it). On `<= 6 GiB` cards
-/// (`dedicated < 7 GiB`), defaults to `192 MiB` (preventing dense-crowd texture
-/// eviction thrashing while staying below `target / 24`) unless `LARP_KEPT_MIPS_MB` is set.
+/// nothing is kept unless the limit asks for it). On `<= 4 GiB` cards
+/// (`dedicated < 5 GiB`), defaults to `96 MiB` to preserve active VRAM headroom;
+/// on `6 GiB` cards (`5–7 GiB`), defaults to `192 MiB` (preventing dense-crowd
+/// texture eviction thrashing while staying below `target / 24`) unless
+/// `LARP_KEPT_MIPS_MB` is set.
 fn kept_limit_for(target: Option<u64>, cap: Option<u64>, dedicated: u64) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
+        (None, Some(_)) if dedicated != 0 && dedicated < crate::cardmem::CARD_4GB_UNDER => CARD_4GB_KEPT_LIMIT,
         (None, Some(_)) if dedicated != 0 && dedicated < TINY_CARD => TINY_CARD_KEPT_LIMIT,
         (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
         (None, None) => 0,
@@ -2231,7 +2235,9 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{ContentIndex, Name, TINY_CARD_KEPT_LIMIT, kept_limit, kept_limit_for, parse_kept_cap};
+    use super::{
+        CARD_4GB_KEPT_LIMIT, ContentIndex, Name, TINY_CARD_KEPT_LIMIT, kept_limit, kept_limit_for, parse_kept_cap,
+    };
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -2240,7 +2246,11 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
-        // <= 6 GiB cards default to 192 MiB while LARP_KEPT_MIPS_MB still overrides.
+        // <= 4 GiB cards default to 96 MiB while LARP_KEPT_MIPS_MB still overrides.
+        assert_eq!(kept_limit_for(Some(3190 << 20), None, 4 << 30), CARD_4GB_KEPT_LIMIT);
+        assert_eq!(CARD_4GB_KEPT_LIMIT, 96 << 20);
+        assert_eq!(kept_limit_for(Some(3190 << 20), Some(64 << 20), 4 << 30), 64 << 20);
+        // 6 GiB cards default to 192 MiB while LARP_KEPT_MIPS_MB still overrides.
         assert_eq!(kept_limit_for(Some(4830 << 20), None, 6 << 30), TINY_CARD_KEPT_LIMIT);
         assert_eq!(TINY_CARD_KEPT_LIMIT, 192 << 20);
         assert_eq!(kept_limit_for(Some(4830 << 20), Some(128 << 20), 6 << 30), 128 << 20);
@@ -2389,8 +2399,13 @@ const COMPACT_EVERY: u64 = 24;
 const COMPACT_MOST_REFUSED: u32 = 4;
 /// Submissions to cool down a source heap after a `no_room` refusal.
 const COMPACT_HEAP_COOLDOWN: u64 = 120;
+/// Submissions to pause compaction looks after a pass hits the refusal cap
+/// (`COMPACT_MOST_REFUSED`) or produces only refusals, preventing repeated
+/// futile copy churn while `over_target` keeps compaction hysteresis armed.
+const COMPACT_REFUSED_BACKOFF: u64 = 120;
 
 static COMPACT_LOOKS: AtomicU64 = AtomicU64::new(0);
+static COMPACT_NEXT_ALLOWED: AtomicU64 = AtomicU64::new(0);
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -2436,9 +2451,12 @@ struct Group {
 /// under it again where nothing changed meanwhile ([`movable`]).
 fn compact_look() {
     static COOLDOWN: std::sync::LazyLock<Mutex<HashMap<u64, u64>>> = std::sync::LazyLock::new(Default::default);
+    let now = crate::host::started();
+    if now < COMPACT_NEXT_ALLOWED.load(Relaxed) {
+        return;
+    }
     let Some(host) = crate::host::host() else { return };
     let Some(order) = with_mips(compact) else { return };
-    let now = crate::host::started();
     let mut cooled = COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
     cooled.retain(|_, &mut until| until > now);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
@@ -2467,10 +2485,11 @@ fn compact_look() {
         placed.push((g, new, count, size));
     }
     drop(cooled);
+    if refused >= COMPACT_MOST_REFUSED || (placed.is_empty() && refused > 0) {
+        crate::texheap::compaction_cool_down();
+        COMPACT_NEXT_ALLOWED.store(now.saturating_add(COMPACT_REFUSED_BACKOFF), Relaxed);
+    }
     if placed.is_empty() {
-        if refused > 0 {
-            crate::texheap::compaction_cool_down();
-        }
         return;
     }
     let (moved, bytes) = with_mips(|m| {

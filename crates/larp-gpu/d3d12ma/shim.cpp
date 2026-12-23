@@ -391,7 +391,10 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
     // Track free destination space per pool separately (`[0]` regular 64 KiB
     // textures vs `[2]` 4 KiB small textures): a texture can only relocate
     // inside its own pool, so free space in pool[0] cannot absorb pool[2].
+    // Also track the largest single-heap free space among fuller heaps so
+    // tiny scattered slivers do not trigger doomed relocation passes.
     UINT64 elsewhere[3] = {0, 0, 0};
+    UINT64 max_free[3] = {0, 0, 0};
     {
         std::lock_guard<std::mutex> g(heaps->lock);
         for (const auto& [heap, held] : heaps->taken) {
@@ -400,9 +403,22 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
             const UINT64 taken = held.taken;
             if (taken * 1000 <= heaps->block * most)
                 found.push_back(Candidate{taken, heap, held.pool});
-            else
-                elsewhere[held.pool] += heaps->block - (std::min)(taken, heaps->block);
+            else {
+                const UINT64 room = heaps->block - (std::min)(taken, heaps->block);
+                elsewhere[held.pool] += room;
+                if (room > max_free[held.pool]) max_free[held.pool] = room;
+            }
         }
+    }
+    // Check largest contiguous unused range per pool outside `heaps->lock`
+    // so severely fragmented pools with no usable contiguous hole skip churn.
+    constexpr UINT64 MIN_HOLE[3] = {256ull << 10, 0, 16ull << 10};
+    bool pool_viable[3] = {false, false, false};
+    for (int p : {0, 2}) {
+        if (elsewhere[p] == 0 || max_free[p] < MIN_HOLE[p] || !heaps->pools[p]) continue;
+        D3D12MA::DetailedStatistics stats = {};
+        heaps->pools[p]->CalculateStatistics(&stats);
+        pool_viable[p] = stats.UnusedRangeSizeMax >= MIN_HOLE[p];
     }
     std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) {
         return a.taken < b.taken;
@@ -410,7 +426,7 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
     UINT64 usable_free = 0;
     bool pool_counted[3] = {false, false, false};
     for (const auto& c : found) {
-        if (elsewhere[c.pool] == 0) continue;
+        if (!pool_viable[c.pool]) continue;
         if (!pool_counted[c.pool]) {
             pool_counted[c.pool] = true;
             usable_free += elsewhere[c.pool];

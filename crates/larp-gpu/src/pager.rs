@@ -213,14 +213,25 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if third == 0 {
         return 0;
     }
-    third.max(AUTO_FLOOR)
+    let floor = if physical < crate::cardmem::CARD_4GB_UNDER {
+        AUTO_FLOOR_4GB
+    } else {
+        AUTO_FLOOR
+    };
+    third.max(floor)
 }
 
-/// The least pool budget [`auto_stream_budget`] lowers the title's to
-/// (a multiple of 64 KiB): 2,880 MiB absorbs Chapter 2's dense working set on
-/// 6 GB GPUs (made safe by DirectSlab + RT/Tile reclamation saving 500+ MiB)
-/// without triggering minute-4→5 pager refusal storms.
+/// The least pool budget [`auto_stream_budget`] lowers the title's to on
+/// `6–8 GiB` cards (a multiple of 64 KiB): 2,880 MiB absorbs Chapter 2's dense
+/// working set on 6 GB GPUs (made safe by DirectSlab + RT/Tile reclamation
+/// saving 500+ MiB) without triggering minute-4→5 pager refusal storms.
 const AUTO_FLOOR: u64 = 2880 << 20;
+/// The least pool budget [`auto_stream_budget`] lowers the title's to on
+/// `<= 4 GiB` cards (`physical < 5 GiB`, typical WDDM budget ~3.3 GiB):
+/// 2,200 MiB prevents WDDM spill while staying above the ~1.7 GiB refusal-storm
+/// crash threshold (`larp-image+0x2279daa`), and allows `elastic_tick` to shrink
+/// back to 2,200 MiB under VRAM pressure.
+const AUTO_FLOOR_4GB: u64 = 2200 << 20;
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
@@ -1807,8 +1818,10 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), AUTO_FLOOR);
         assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), AUTO_FLOOR);
         assert_eq!(auto_stream_budget(0, 5226 * MIB, 6 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(0, 3350 * MIB, 4 << 30), AUTO_FLOOR_4GB);
         assert_eq!(auto_stream_budget(1500 * MIB, 5226 * MIB, 6 << 30), 1500 * MIB);
         assert_eq!(AUTO_FLOOR & 0xFFFF, 0);
+        assert_eq!(AUTO_FLOOR_4GB & 0xFFFF, 0);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);

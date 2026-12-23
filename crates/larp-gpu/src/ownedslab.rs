@@ -49,6 +49,25 @@ const LARGEST: u64 = 1 << 20;
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+/// Tighter slab slack on `<= 6 GiB` cards (`dedicated < 7 GiB`).
+const SLACK_TINY_CARD: u64 = 16 << 20;
+
+fn slack_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < TINY_CARD {
+        SLACK_TINY_CARD
+    } else {
+        SLACK
+    }
+}
+
+fn slack_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&s) = BYTES.get() {
+        return s;
+    }
+    let Some(host) = crate::host::host_if_initialized() else { return SLACK };
+    *BYTES.get_or_init(|| slack_for(host.adapter_memory()))
+}
 
 fn heap_size_for(dedicated: u64) -> u64 {
     if dedicated != 0 && dedicated < TINY_CARD {
@@ -132,7 +151,7 @@ fn may_grow(live: u64, kept: u64, size: u64, heap_bytes: u64) -> bool {
         <= live
             .saturating_add(size)
             .saturating_mul(2)
-            .saturating_add(SLACK)
+            .saturating_add(slack_bytes())
 }
 
 /// The heap placed in now, and its next free offset.
@@ -615,5 +634,13 @@ mod tests {
         drop(shared_slabs);
         assert_eq!(SHARED_COUNTS.live.load(Relaxed), shared_before.0);
         assert_eq!(SHARED_COUNTS.kept.load(Relaxed), shared_before.1);
+    }
+
+    #[test]
+    fn slack_for_tightens_on_6gb_and_under() {
+        assert_eq!(slack_for(4 << 30), SLACK_TINY_CARD);
+        assert_eq!(slack_for(6 << 30), SLACK_TINY_CARD);
+        assert_eq!(slack_for(8 << 30), SLACK);
+        assert_eq!(slack_for(0), SLACK);
     }
 }

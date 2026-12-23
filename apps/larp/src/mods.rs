@@ -434,6 +434,13 @@ pub fn load_mods() {
         return;
     }
     let mut dirs = Vec::new();
+    if let Some(custom) = std::env::var_os("LARP_MODS_DIR") {
+        let trimmed = custom.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed));
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
             if let Some(root) = bin_dir.parent() {

@@ -128,9 +128,19 @@ impl Figures {
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between [`RESERVE_LEAST`] (or [`RESERVE_LEAST_4GB`] on
+    /// `<= 4 GiB` cards) and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        self.reserve_for(dedicated_memory_bytes())
+    }
+
+    pub(crate) fn reserve_for(&self, dedicated: u64) -> u64 {
+        let least = if dedicated > 0 && dedicated < CARD_4GB_UNDER {
+            RESERVE_LEAST_4GB
+        } else {
+            RESERVE_LEAST
+        };
+        (self.budget / 16).clamp(least, RESERVE_MOST)
     }
 }
 
@@ -140,6 +150,9 @@ impl Figures {
 const MARGIN_LEAST: u64 = 160 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
+/// Tighter reserve floor on `<= 4 GiB` cards (`dedicated < 5 GiB`) so
+/// `texheap` does not lock 256 MiB (~8% of a ~3.3 GiB WDDM budget) empty.
+const RESERVE_LEAST_4GB: u64 = 128 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
 /// How long figures are held when no frame begins (a load).
@@ -464,14 +477,14 @@ pub(crate) fn pressure_tick(frame: u64) {
 
 /// Elastic streaming ceiling by VRAM tier:
 /// - `<= 6.5 GiB`: `budget - 128 MiB` (verified `EE5F1B29` baseline on 6 GB).
-/// - `8 GiB` (`6.5–9 GiB`) without `--card-budget`: reserve at least `384 MiB`
-///   and cap at `6,400 MiB` so DLSS/FG stays clear of the ~7 GB WDDM cliff.
+/// - `8 GiB` (`6.5–9 GiB`) without `--card-budget`: `budget - 256 MiB` so
+///   `series-x` / 1440p avoid premature eviction stutter around 6.4 GiB while
+///   still keeping 256 MiB of headroom below the WDDM cliff for DLSS/FG.
 /// - `8 GiB` with explicit `--card-budget` or `> 9 GiB`: `budget - 128 MiB`.
 fn elastic_cap_for(f: Figures, asked: u64) -> u64 {
     let default_cap = f.budget.saturating_sub(128 << 20).max(f.target());
     if asked == 0 && f.budget > (6656 << 20) && f.budget <= (9216 << 20) {
-        let safe_8gb = f.budget.saturating_sub(384 << 20).min(6400 << 20);
-        return safe_8gb.max(f.target().min(6400 << 20));
+        return f.budget.saturating_sub(256 << 20);
     }
     default_cap
 }
@@ -581,15 +594,29 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
+/// Card-copy placement ceiling: `65%` of budget on `<= 4 GiB` cards
+/// (`dedicated < 5 GiB`) so early hot copies stay in VRAM while late cold
+/// copies spill to PC RAM before crowding out world textures/geometry; `80%`
+/// on `>= 6 GiB` cards.
+pub(crate) fn may_place_limit(budget: u64, dedicated: u64) -> u64 {
+    if dedicated > 0 && dedicated < CARD_4GB_UNDER {
+        budget / 100 * 65
+    } else {
+        budget / 10 * 8
+    }
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+/// under four fifths of the budget (65% on `<= 4 GiB` cards). Copies are made
+/// as the world loads, before its textures and targets are on the card: the
+/// remainder is theirs. With no figures, it may. What was allowed since the
+/// frame's look is counted with the use: a load makes many copies between two
+/// looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let limit = may_place_limit(f.budget, dedicated_memory_bytes());
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= limit;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -622,6 +649,11 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
+
+/// Physical VRAM boundary below which `<= 4 GiB` ultra-tight memory tuners apply.
+/// `6 GiB+`, `8 GiB+`, and `12 GiB+` GPUs sit at or above this threshold and
+/// are completely unaffected.
+pub const CARD_4GB_UNDER: u64 = 5 << 30;
 
 /// Physical VRAM boundary below which `<= 6 GiB` tiny-card memory tuners apply.
 /// `8 GiB+` and `12 GiB+` GPUs sit at or above this threshold and run without
@@ -852,12 +884,29 @@ mod tests {
         assert_eq!(elastic_cap_for(f6, 0), 5024 << 20);
 
         let f8_unasked = Figures { budget: 7100 << 20, system: 7100 << 20, used: 5000 << 20 };
-        assert_eq!(elastic_cap_for(f8_unasked, 0), 6400 << 20);
+        assert_eq!(elastic_cap_for(f8_unasked, 0), 6844 << 20);
 
         let f8_asked = Figures { budget: 6400 << 20, system: 7100 << 20, used: 5000 << 20 };
         assert_eq!(elastic_cap_for(f8_asked, 6400 << 20), 6272 << 20);
 
         let f12 = Figures { budget: 11264 << 20, system: 11264 << 20, used: 6000 << 20 };
         assert_eq!(elastic_cap_for(f12, 0), 11136 << 20);
+    }
+
+    #[test]
+    fn card_4gb_tier_tightens_reserve_and_may_place_without_touching_6gb_plus() {
+        let f4 = Figures { budget: 3350 << 20, system: 3350 << 20, used: 2000 << 20 };
+        // On 4 GiB, budget/16 (~209 MiB) stays above RESERVE_LEAST_4GB (128 MiB);
+        // on 6 GiB+, RESERVE_LEAST (256 MiB) still applies.
+        assert_eq!(f4.reserve_for(4 << 30), f4.budget / 16);
+        assert_eq!(f4.reserve_for(6 << 30), RESERVE_LEAST);
+        let f4_tight = Figures { budget: 1600 << 20, system: 1600 << 20, used: 1000 << 20 };
+        assert_eq!(f4_tight.reserve_for(4 << 30), RESERVE_LEAST_4GB);
+        assert_eq!(f4_tight.reserve_for(6 << 30), RESERVE_LEAST);
+
+        // may_place_limit: 65% on 4 GiB, 80% on 6 GiB+ and unknown (0).
+        assert_eq!(may_place_limit(3350 << 20, 4 << 30), (3350 << 20) / 100 * 65);
+        assert_eq!(may_place_limit(5152 << 20, 6 << 30), (5152 << 20) / 10 * 8);
+        assert_eq!(may_place_limit(5152 << 20, 0), (5152 << 20) / 10 * 8);
     }
 }

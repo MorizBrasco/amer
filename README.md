@@ -5,23 +5,23 @@
 # AMER
 
 Custom Windows compatibility layer and native launcher by Moriz Brasco.<br/>
-Latest release: [**AMER v6.0.1**](https://github.com/MorizBrasco/amer/releases/tag/v6.0.1) — launcher hotfix for optional **DLSS Ray Reconstruction** notice, one-click download & startup update prompts (no shader recompile from v6.0.0).<br/>
+Latest release: [**AMER v6.0.2**](https://github.com/MorizBrasco/amer/releases/tag/v6.0.2) — lower VRAM overhead (~100–140 MB saved across all GPUs), **4 GB VRAM support**, **RT OFF / Legacy visual upgrades**, **AmericasM** export, **Ultimate Edition** toggle, **Mods/Trainer** upgrade & expanded resolution picker (no shader recompile from v6.0.0/v6.0.1).<br/>
 Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 
 [English](#english) | [Bahasa Indonesia](#bahasa-indonesia) | [Performance](#performance) | [Build](#building-from-source) | [Fluxer](https://fluxer.gg/NloyFNpm) | [Credits](CREDITS.md) | [GPL-3.0](LICENSE)
 
 <br/>
 
-<img src="assets/launcher-dark-v601.png" alt="AMER Launcher v6.0.1" width="88%" />
+<img src="assets/launcher-dark-v602.png" alt="AMER Launcher v6.0.2" width="88%" />
 
 <details>
 <summary><b>See more screenshots (Setup, Settings &amp; Light Mode)</b></summary>
 <br/>
-<img src="assets/launcher-setup-v601.png" alt="AMER Launcher Setup v6.0.1 (Optional Ray Reconstruction Notice)" width="88%" />
+<img src="assets/launcher-setup-v602.png" alt="AMER Launcher Setup v6.0.2" width="88%" />
 <br/><br/>
-<img src="assets/launcher-settings-v601.png" alt="AMER Launcher Settings v6.0.1" width="88%" />
+<img src="assets/launcher-settings-v602.png" alt="AMER Launcher Settings v6.0.2" width="88%" />
 <br/><br/>
-<img src="assets/launcher-light-v601.png" alt="AMER Launcher Light Mode v6.0.1" width="88%" />
+<img src="assets/launcher-light-v602.png" alt="AMER Launcher Light Mode v6.0.2" width="88%" />
 </details>
 
 </div>
@@ -39,6 +39,13 @@ Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 | **Disk** | SSD (~20 GB free for shader cache) | NVMe SSD |
 
 > **NVIDIA note:** drivers **616.92** and **617.42** are the most stable versions tested so far (**621.x** currently has known DXGI crash and Frame Generation issues).
+
+### What's New in v6.0.2
+
+- **Lower VRAM Usage & Steadier Memory (All GPUs):** Reworked internal GPU buffer pooling and memory reclamation save roughly **~100–140 MB** of baseline VRAM across both Ray Tracing ON and RT OFF / Legacy builds, reduce wasted texture compaction churn, and expand automatic VRAM headroom on **8 GB GPUs** to cut streaming stutter (e.g. Series X profile).
+- **4 GB VRAM Support:** Added a dedicated 4 GB VRAM tier with tighter VRAM budgets, safer texture headroom, and a matching 4 GB preset in `AmerLauncher.exe` (zero effect on 6 GB / 8 GB / 12 GB+ GPUs).
+- **RT OFF / Legacy Visual Upgrades:** Improved ambient lighting, mirror reflections, and highlight cleanup for **No-RT (GTX 16xx / RT OFF)** and **Legacy (GTX 10xx)** players.
+- **AmericasM, Mods, Ultimate Edition & Resolutions:** Added one-click **Export AmericasM** (`Settings -> Display & Upscaling`), upgraded **Settings -> Mods** (`.dll`/`.asi` loader, host name, synced In-Game Trainer), **Ultimate Edition & Vintage Vice City Pack** quick-toggle below **PLAY**, and **18 resolution presets + Custom (`WxH`)**. **No shader recompile needed from v6.0.0 / v6.0.1.**
 
 ### What's New in v6.0.1 (Launcher Hotfix)
 
@@ -145,6 +152,13 @@ Recommended on 12–16 GB RAM PCs before compiling shaders or playing to avoid o
 | **Disk** | SSD (sisa ~20 GB untuk cache shader) | NVMe SSD |
 
 > **Catatan NVIDIA:** driver **616.92** dan **617.42** paling stabil sejauh ini (**621.x** masih sering kena crash DXGI dan masalah Frame Generation).
+
+### Yang Baru di v6.0.2
+
+- **VRAM Lebih Hemat & Stabil (Semua GPU):** Optimalisasi pooling buffer GPU dan reklamasi memori menghemat sekitar **~100–140 MB** VRAM dasar di build Ray Tracing ON maupun RT OFF / Legacy, mengurangi churn compaction tekstur, serta melonggarkan headroom VRAM otomatis pada **GPU 8 GB** agar streaming berat (seperti profil Series X) lebih minim stutter.
+- **Dukungan VRAM 4 GB:** Menambahkan tier VRAM 4 GB tersendiri dengan batas VRAM lebih aman, ruang tekstur lebih terjaga, dan preset 4 GB di `AmerLauncher.exe` (tidak memengaruhi GPU 6 GB / 8 GB / 12 GB+).
+- **Upgrade Visual RT OFF / Legacy:** Peningkatan pencahayaan ambient, pantulan cermin, dan pembersihan highlight/firefly untuk pengguna **No-RT (GTX 16xx / RT OFF)** dan **Legacy (GTX 10xx)**.
+- **AmericasM, Mods, Ultimate Edition & Resolusi:** Tambah tombol **Export AmericasM** (`Settings -> Display & Upscaling`), peningkatan **Settings -> Mods** (loader `.dll`/`.asi`, nama host, sinkronisasi In-Game Trainer), toggle cepat **Ultimate Edition & Vintage Vice City Pack** di bawah **PLAY**, dan **18 preset resolusi + Custom (`WxH`)**. **Tidak perlu recompile shader dari v6.0.0 / v6.0.1.**
 
 ### Yang Baru di v6.0.1 (Hotfix Launcher)
 
