@@ -3925,6 +3925,7 @@ impl State {
             // Its geometry stage or zero-GS replacement expects rectangle topology.
             once!("rectangle pipeline: drawn with another topology");
         }
+        self.mirror_part(list, &p);
         let p = self.quad_pipeline(p);
         if !self.bind(list, &p, false) {
             return false;
@@ -4159,7 +4160,7 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            p.first_bind.run(p.pso.as_raw() as usize, || unsafe { l.SetPipelineState(&p.pso) });
             self.host_pipeline = p.pso.as_raw() as usize;
             list.used_pipeline_arc(&p.name);
             // The title may release the pipeline before it submits the list.
@@ -5319,7 +5320,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) {
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.lighting.ambient) {
             let resolve = role.is_resolve();
             if resolve {
                 ambient_count(0);
@@ -5351,32 +5352,14 @@ impl State {
     }
 
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        crate::ambient::skip_sky_miss()
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+        p.stages.first().and_then(|s| s.shader.lighting.ambient) == Some(crate::ambient::Role::Miss)
+            && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
+            && crate::ambient::fill_asked()
+            && crate::ambient::on(crate::ambient::Role::Miss)
     }
 
-    fn miss_replaced_here(&mut self, list: &HostList, p: &HostPipeline) -> bool {
-        use crate::ambient::{MISS_ALPHA, MISS_OPAQUE, Role};
-        if p.stages.first().and_then(|s| s.shader.ambient) != Some(Role::Miss)
-            || !crate::ambient::miss_replaced()
-            || !crate::ambient::on(Role::Miss)
-        {
-            return false;
-        }
-        let layer = self.miss_layer(p);
-        if !(layer == MISS_OPAQUE || (crate::ambient::specular_alpha() && layer == MISS_ALPHA)) {
-            return false;
-        }
-        crate::barriers::flush(list);
-        if !self.ambient(list, p, Role::Miss) {
-            return false;
-        }
-        once!("reflections' miss program left out where the stand-in replaces it (replaced=0 in LARP_AMBIENT_LIVE runs it)");
-        self.host_pipeline = 0;
-        self.host_roots[1] = 0;
-        inc_dispatched();
-        true
+    fn miss_replaced_here(&mut self, _list: &HostList, _p: &HostPipeline) -> bool {
+        false
     }
 
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
@@ -5389,12 +5372,15 @@ impl State {
             return false;
         };
         let layer = if role == Role::Miss { self.miss_layer(p) } else { 0 };
-        if role == Role::Miss
+        let alpha_too = !std::env::var("LARP_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
+        let water = role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE
-                || (crate::ambient::specular_alpha() && layer == crate::ambient::MISS_ALPHA))
-        {
+                || (alpha_too && layer == crate::ambient::MISS_ALPHA));
+        if water {
             crate::ambient::note_miss(MissNote::Water);
-            return false;
+            if layer == crate::ambient::MISS_ALPHA {
+                return false;
+            }
         }
         let at_slot = |slot: u8, offset: u32| -> Option<(View, u32, &'static crate::descriptor::host::HostHeap)> {
             let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
@@ -5513,6 +5499,28 @@ impl State {
             }
             _ => entry(ResourceType::Uav, at),
         };
+        if water {
+            return image.is_some_and(|(of, image)| {
+                of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && of.Format.0 == 26
+                    && crate::ambient::spread_water(
+                        list,
+                        &Views {
+                            image,
+                            depth: image,
+                            size: [of.Width as u32, of.Height],
+                            slices: 1,
+                            depth_size: [of.Width as u32, of.Height],
+                            exposed: Err("water"),
+                            specular_packed: None,
+                            specular: None,
+                            specular_trans_packed: None,
+                            specular_trans: None,
+                            specular_unpacked2: None,
+                        },
+                    )
+            });
+        }
         let picture_depth = |d: &D3D12_RESOURCE_DESC, of: &D3D12_RESOURCE_DESC| {
             use windows::Win32::Graphics::Dxgi::Common::{
                 DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
@@ -5573,6 +5581,7 @@ impl State {
                     size: [of.Width as u32, of.Height],
                     slices: 1,
                     depth_size: [of.Width as u32, of.Height],
+                    exposed: Err("without depth"),
                     specular_packed: None,
                     specular: None,
                     specular_trans_packed: None,
@@ -5580,12 +5589,17 @@ impl State {
                     specular_unpacked2: None,
                 })
         };
+        if role == Role::Miss && crate::ambient::fill_asked() && image.as_ref().is_some_and(|(of, image)| without_depth(of, *image)) {
+            crate::ambient::note_miss(MissNote::Bound);
+            return true;
+        }
         if role == Role::Miss && (image.is_none() || depth.is_none()) {
             let bound = image.is_some_and(|(of, image)| without_depth(&of, image));
             crate::ambient::note_miss(if bound { MissNote::Bound } else { MissNote::NotReady });
             return bound;
         }
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+            crate::ambient::note_role(role, crate::ambient::RoleNote::NoViews);
             return false;
         };
         let format = if matches!(role, Role::Resolve | Role::ResolveCb | Role::Particles | Role::TemporalReflect(_)) {
@@ -5599,6 +5613,7 @@ impl State {
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
         if of.Format.0 != format || !sizes || volume != matches!(role, Role::Air | Role::Alpha) {
+            crate::ambient::note_role(role, crate::ambient::RoleNote::OtherImage);
             if without_depth(&of, image) {
                 crate::ambient::note_miss(MissNote::Bound);
                 return true;
@@ -5608,26 +5623,36 @@ impl State {
             }
             return false;
         }
-        let (specular_packed, specular, specular_trans_packed, specular_trans, specular_unpacked2) = if role.is_resolve() {
-            let match_uav = |slot: (u8, u32), fmt: i32| {
-                entry(ResourceType::Uav, slot)
-                    .filter(|(d, _)| {
-                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                            && d.Format.0 == fmt
-                            && (d.Width, d.Height) == (of.Width, of.Height)
-                    })
-                    .map(|(_, h)| h)
-            };
-            (
-                match_uav(SPECULAR_PACKED, 42),
-                match_uav(SPECULAR, 26),
-                match_uav(SPECULAR_TRANS_PACKED, 42),
-                match_uav(SPECULAR_TRANS, 26),
-                match_uav(SPECULAR_2_UNPACKED, 26),
-            )
+        let exposed = if role.is_resolve() {
+            p.stages
+                .first()
+                .ok_or("no program")
+                .and_then(|s| self.exposed(list, s, crate::ambient::EXPOSED, true))
+                .map(|f| f.0)
         } else {
-            (None, None, None, None, None)
+            Err("not asked for")
         };
+        let (specular_packed, specular, specular_trans_packed, specular_trans, specular_unpacked2) =
+            if role.is_resolve() {
+                let match_uav = |slot: (u8, u32), fmt: i32| {
+                    entry(ResourceType::Uav, slot)
+                        .filter(|(d, _)| {
+                            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                                && d.Format.0 == fmt
+                                && (d.Width, d.Height) == (of.Width, of.Height)
+                        })
+                        .map(|(_, h)| h)
+                };
+                (
+                    match_uav(SPECULAR_PACKED, 42),
+                    match_uav(SPECULAR, 26),
+                    match_uav(SPECULAR_TRANS_PACKED, 42),
+                    match_uav(SPECULAR_TRANS, 26),
+                    match_uav(SPECULAR_2_UNPACKED, 26),
+                )
+            } else {
+                (None, None, None, None, None)
+            };
         static RAN: AtomicU64 = AtomicU64::new(0);
         let ran = crate::ambient::after(list, role, &Views {
             image,
@@ -5635,6 +5660,7 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            exposed,
             specular_packed,
             specular,
             specular_trans_packed,
@@ -5647,7 +5673,133 @@ impl State {
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
         }
+        crate::ambient::note_role(
+            role,
+            if ran { crate::ambient::RoleNote::Ran } else { crate::ambient::RoleNote::Off },
+        );
         ran
+    }
+
+    fn exposed(
+        &self,
+        list: &HostList,
+        stage: &crate::pipeline::host::Stage,
+        offset: u32,
+        compute: bool,
+    ) -> Result<(u64, u64), &'static str> {
+        const BYTES: u64 = 16;
+        let u = stage
+            .translated()
+            .used
+            .iter()
+            .find(|u| {
+                u.kind == ResourceType::Srv
+                    && u.root == RootType::Table
+                    && u.table_offset_dwords == offset
+                    && u.dwords == 4
+                    && u64::from(u.stride) == BYTES
+            })
+            .ok_or("the program has no such buffer")?;
+        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            return Err("its table is not set");
+        };
+        let view = crate::descriptor::view(table + u64::from(offset) * 4).ok_or("its table has no view there")?;
+        let (copy, address, len) = crate::descriptor::host::buffer_copy(&view).ok_or("its buffer is not on the card")?;
+        if len < BYTES || copy.left(address) < BYTES {
+            return Err("its buffer is too short");
+        }
+        let gpu = copy.gpu(address);
+        if gpu % 4 != 0 {
+            return Err("its buffer is not on four bytes");
+        }
+        copy.refresh(list, address, BYTES, crate::askwhy::Ask::sized(crate::askwhy::Who::TableSrv, BYTES));
+        Ok((gpu, address))
+    }
+
+    fn mirror_part(&mut self, list: &HostList, p: &HostPipeline) {
+        let Some(part) = p.stages.iter().find_map(|s| s.shader.lighting.mirror) else {
+            return;
+        };
+        match part {
+            crate::mirror::Part::Mask => self.mirror_colour(p),
+            crate::mirror::Part::Sky => {
+                if self.mirror_light(list) {
+                    self.host_compute_lost();
+                }
+            }
+        }
+    }
+
+    fn mirror_colour(&self, p: &HostPipeline) {
+        for stage in &p.stages {
+            let t = stage.translated();
+            for u in t.used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
+                let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                    continue;
+                };
+                let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                let View::Shader(resource, _) = view else {
+                    continue;
+                };
+                let Some(texture) = crate::resource::host_resource(resource as This) else {
+                    continue;
+                };
+                // SAFETY: a live resource.
+                let d = unsafe { texture.GetDesc() };
+                if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && matches!(d.Format.0, 27..=29) {
+                    crate::mirror::note_colour(resource);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn mirror_light(&self, list: &HostList) -> bool {
+        let (Some(&lit), Some(colour)) = (self.targets.first(), crate::mirror::colour()) else {
+            return false;
+        };
+        if crate::mirror::level() == 0.0 || colour == lit {
+            return false;
+        }
+        let rect = match (self.scissors.first(), self.viewports.first()) {
+            (Some(rect), _) => *rect,
+            (None, Some(v)) => windows::Win32::Foundation::RECT {
+                left: v.TopLeftX as i32,
+                top: v.TopLeftY as i32,
+                right: (v.TopLeftX + v.Width) as i32,
+                bottom: (v.TopLeftY + v.Height) as i32,
+            },
+            (None, None) => return false,
+        };
+        let layout_holds = |resource: usize, ok: &[D3D12_BARRIER_LAYOUT]| -> bool {
+            let Some(copy) = crate::resource::host_copy(resource as This) else {
+                return false;
+            };
+            let layout = (copy.shape() == [1, 1, 1]).then(|| list.layout_of_now(&copy, 0)).flatten();
+            match layout {
+                Some(layout) => ok.iter().any(|l| l.0 as u32 == layout),
+                None => true,
+            }
+        };
+        let readable = [
+            D3D12_BARRIER_LAYOUT_COMMON,
+            D3D12_BARRIER_LAYOUT_GENERIC_READ,
+            D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE,
+        ];
+        static MIRROR_HELD: AtomicU64 = AtomicU64::new(0);
+        if !layout_holds(lit, &[D3D12_BARRIER_LAYOUT_RENDER_TARGET]) || !layout_holds(colour, &readable) {
+            if MIRROR_HELD.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::info!("mirror light: a texture is in another layout here; held back (counted once)");
+            }
+            return false;
+        }
+        crate::mirror::light(list, lit as This, colour as This, rect)
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -8832,7 +8984,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH
-            && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && let Some(role) = p.stages.first().and_then(|s| s.shader.lighting.ambient)
         {
             let resolve = role.is_resolve();
             if resolve {

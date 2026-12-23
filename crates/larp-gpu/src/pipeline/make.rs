@@ -3377,7 +3377,7 @@ mod tests {
             lists: OnceLock::new(),
             pruned: std::sync::Mutex::new(std::collections::HashMap::new()),
             rules_digest: OnceLock::new(),
-            ambient: None,
+            lighting: crate::ambient::Parts::default(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -3415,7 +3415,7 @@ mod tests {
             lists: OnceLock::new(),
             pruned: std::sync::Mutex::new(std::collections::HashMap::new()),
             rules_digest: OnceLock::new(),
-            ambient: None,
+            lighting: crate::ambient::Parts::default(),
         })
     }
 

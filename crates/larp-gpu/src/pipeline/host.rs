@@ -10,8 +10,8 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, Weak};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -1123,6 +1123,49 @@ fn dedup_or_create(
     Ok(LIVE_PSOS.insert_or_get(device_raw, name.to_owned(), Arc::new(pso)))
 }
 
+/// Serializes the first `SetPipelineState` of each host PSO across threads.
+#[derive(Default)]
+pub(crate) struct FirstBind(AtomicBool);
+
+const FIRST_BIND_STRIPES: usize = 64;
+
+static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] =
+    [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
+
+fn first_bind_lock_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_first_bind_lock(std::env::var("LARP_PSO_FIRST_BIND_LOCK").ok().as_deref()))
+}
+
+fn parse_first_bind_lock(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
+    })
+}
+
+fn first_bind_stripe(key: usize) -> usize {
+    let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
+}
+
+impl FirstBind {
+    pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        if self.0.load(Ordering::Acquire) || !first_bind_lock_enabled() {
+            return bind();
+        }
+        self.run_locked(key, bind)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        let result = bind();
+        self.0.store(true, Ordering::Release);
+        result
+    }
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -1131,6 +1174,8 @@ pub(crate) struct HostPipeline {
     pub(crate) pso: ID3D12PipelineState,
     /// Shared ownership backing the [`LIVE_PSOS`] `Weak` deduplication entry.
     _pso_shared: Arc<ID3D12PipelineState>,
+    /// Serializes the first `SetPipelineState` across concurrent worker threads.
+    pub(crate) first_bind: FirstBind,
     pub(crate) root: ID3D12RootSignature,
     /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch (`larpcity/larp#4234`).
     pub(crate) pso_unk: Option<windows::core::IUnknown>,
@@ -1473,6 +1518,7 @@ impl HostPipeline {
                 mesh: false,
                 pso,
                 _pso_shared: pso_shared,
+                first_bind: FirstBind::default(),
                 root,
                 pso_unk,
                 root_unk,
@@ -1556,6 +1602,7 @@ impl HostPipeline {
                 mesh: true,
                 pso,
                 _pso_shared: pso_shared,
+                first_bind: FirstBind::default(),
                 root,
                 pso_unk,
                 root_unk,
@@ -1725,6 +1772,7 @@ impl HostPipeline {
             mesh: false,
             pso,
             _pso_shared: pso_shared,
+            first_bind: FirstBind::default(),
             root,
             pso_unk,
             root_unk,
@@ -2726,7 +2774,7 @@ mod direct_tests {
                 lists: translated(lists),
                 pruned: std::sync::Mutex::new(HashMap::new()),
                 rules_digest: OnceLock::new(),
-                ambient: None,
+                lighting: crate::ambient::Parts::default(),
             })
         };
         let user_data = |dwords: u32| {

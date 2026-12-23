@@ -6,6 +6,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::sync::OnceLock;
 
 use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL};
 use super::xgameruntime::{
@@ -141,18 +142,51 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// Parses a comma-separated list of Xbox Store durable IDs from `LARP_OWNED`
+/// (e.g. `9PN4LLBR8RCH,9PLVSSH8849X`), normalized to uppercase ASCII.
+fn parse_owned(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase())
+        .collect()
+}
+
+fn owned_durables() -> &'static [String] {
+    static OWNED: OnceLock<Vec<String>> = OnceLock::new();
+    OWNED
+        .get_or_init(|| {
+            let list = std::env::var("LARP_OWNED")
+                .map(|v| parse_owned(&v))
+                .unwrap_or_default();
+            if !list.is_empty() {
+                tracing::info!(owned = ?list, "store: add-ons the user owns (LARP_OWNED)");
+            }
+            list
+        })
+        .as_slice()
+}
+
+fn is_durable_owned(owned: &[String], store_id: &str) -> bool {
+    let trimmed = store_id.trim();
+    !trimmed.is_empty() && owned.iter().any(|id| id.eq_ignore_ascii_case(trimmed))
+}
+
+/// Durables listed in `LARP_OWNED` answer valid; all others answer not owned.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).unwrap_or_default();
+    let owned = is_durable_owned(owned_durables(), &id);
+    if owned {
+        tracing::info!(store_id = id, owned, "store: durable licence asked");
+    } else {
+        tracing::debug!(store_id = id, owned, "store: durable not owned");
+    }
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)

@@ -104,8 +104,8 @@ pub(crate) struct Shader {
     /// Cached per-program scoped rules digest (`larp_shader::emit::rules_for`),
     /// computed at most once per unique shader container for scoped warm-manifest keying.
     rules_digest: OnceLock<[u8; 32]>,
-    /// Role in the indirect-light stand-in (`crate::ambient`), by name in container.
-    pub(crate) ambient: Option<crate::ambient::Role>,
+    /// Parts in the indirect-light and mirror stand-ins (`crate::ambient`, `crate::mirror`).
+    pub(crate) lighting: crate::ambient::Parts,
 }
 
 impl std::fmt::Debug for Shader {
@@ -161,7 +161,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 lists: OnceLock::new(),
                 pruned: Mutex::new(HashMap::new()),
                 rules_digest: OnceLock::new(),
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                lighting: crate::ambient::Parts::of(stage, bytes),
             })
         })
         .clone()
@@ -718,7 +718,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         lists: OnceLock::new(),
         pruned: Mutex::new(HashMap::new()),
         rules_digest: OnceLock::new(),
-        ambient: None,
+        lighting: crate::ambient::Parts::default(),
     }))
 }
 
@@ -2181,7 +2181,7 @@ mod stream_tests {
             lists: OnceLock::new(),
             pruned: Mutex::new(HashMap::new()),
             rules_digest: OnceLock::new(),
-            ambient: None,
+            lighting: crate::ambient::Parts::default(),
         };
 
         let t_ref = shader.translated().unwrap();

@@ -4384,6 +4384,8 @@ const DIRTY_CARD_READS: u16 = 1 << 4;
 const DIRTY_CARD_CONSTANTS: u16 = 1 << 5;
 const DIRTY_NOTES: u16 = 1 << 6;
 const DIRTY_SCRATCH: u16 = 1 << 7;
+const DIRTY_CARD_BUDGET: u16 = 1 << 8;
+const DIRTY_INDIRECT_ARGS: u16 = 1 << 9;
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -4490,10 +4492,12 @@ pub(crate) struct HostList {
     budget: OnceLock<Option<(ID3D12Resource, usize)>>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
-    /// first clamp, its notes copied to `budget` when the list closes.
-    card_budget: OnceLock<Option<ID3D12Resource>>,
+    /// first clamp, its notes copied to `budget` when the list closes, and
+    /// returned to `CARD_BUDGET_SPARE` on [`HostList::clear`].
+    card_budget: Mutex<Option<ID3D12Resource>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
-    /// grown to the largest indirect execution recorded on the list.
+    /// grown to the largest indirect execution recorded on the list and
+    /// returned to `INDIRECT_ARGS_SPARE` on [`HostList::clear`].
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
     /// A device-local buffer constant buffer views of the list read, filled by
     /// copies on the card ([`HostList::card_constants`]): bump-allocated so fresh
@@ -5406,6 +5410,62 @@ fn give_card_const(buffer: ID3D12Resource, size: u64) {
     drop(extra);
 }
 
+/// Pooled `HostList::card_budget` buffers (`256 B` logical, `64 KiB` D3D12
+/// committed alignment; capped at 1 MiB idle spare) so inactive `HostList`s
+/// do not permanently pin `Pool::Bind` memory.
+const CARD_BUDGET_BYTES: u64 = 64 << 10;
+const CARD_BUDGET_SPARE_MOST: u64 = 1 << 20;
+
+static CARD_BUDGET_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+
+fn take_card_budget(host: &Host) -> Option<ID3D12Resource> {
+    if let Some(buf) = CARD_BUDGET_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(CARD_BUDGET_BYTES)
+    {
+        return Some(buf);
+    }
+    let buffer = host.uav_buffer(Pool::Bind, 256)?;
+    name(&buffer, || "indirect budget".to_owned());
+    Some(buffer)
+}
+
+fn give_card_budget(buffer: ID3D12Resource) {
+    let extra = CARD_BUDGET_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .give(buffer, CARD_BUDGET_BYTES, CARD_BUDGET_SPARE_MOST);
+    drop(extra);
+}
+
+/// Pooled `HostList::indirect_args` scratch buffers (capped at 4 MiB idle
+/// spare) so inactive `HostList`s do not permanently pin `Pool::Bind`.
+const INDIRECT_ARGS_SPARE_MOST: u64 = 4 << 20;
+
+static INDIRECT_ARGS_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+
+fn take_indirect_args(host: &Host, min_size: u64) -> Option<(ID3D12Resource, u64)> {
+    if let Some(hit) = INDIRECT_ARGS_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_at_least(min_size)
+    {
+        return Some(hit);
+    }
+    let buffer = host.uav_buffer(Pool::Bind, min_size)?;
+    name(&buffer, || format!("indirect arguments {min_size:#x}"));
+    Some((buffer, min_size))
+}
+
+fn give_indirect_args(buffer: ID3D12Resource, size: u64) {
+    let extra = INDIRECT_ARGS_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .give(buffer, size, INDIRECT_ARGS_SPARE_MOST);
+    drop(extra);
+}
+
 fn spare_most() -> u64 {
     if is_small_card() {
         SPARE_MOST_SMALL_CARD
@@ -5474,6 +5534,22 @@ impl<T> Spare<T> {
         Some(self.kept.remove(at).0)
     }
 
+    /// Smallest kept thing with `min_size <= s <= min_size * 2` (exact match
+    /// preferred), returning `(thing, actual_size)`.
+    fn take_at_least(&mut self, min_size: u64) -> Option<(T, u64)> {
+        let max_size = min_size.saturating_mul(2);
+        let at = self
+            .kept
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, s))| *s >= min_size && *s <= max_size)
+            .min_by_key(|(_, (_, s))| *s)
+            .map(|(i, _)| i)?;
+        let (thing, size) = self.kept.remove(at);
+        self.bytes -= size;
+        Some((thing, size))
+    }
+
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
@@ -5484,6 +5560,23 @@ impl<T> Spare<T> {
         self.kept.push((thing, size));
         None
     }
+}
+
+#[cfg(test)]
+#[test]
+fn spare_take_at_least_prefers_smallest_fit_within_2x_and_enforces_cap() {
+    let mut spare = Spare::<u32>::new();
+    assert!(spare.give(1, 256 << 10, 1 << 20).is_none());
+    assert!(spare.give(2, 128 << 10, 1 << 20).is_none());
+    assert!(spare.give(3, 64 << 10, 1 << 20).is_none());
+    // Exact 64 KiB match wins over 128 KiB and 256 KiB.
+    assert_eq!(spare.take_at_least(64 << 10), Some((3, 64 << 10)));
+    // Next 64 KiB request reuses 128 KiB (within 2x) and reports its real size.
+    assert_eq!(spare.take_at_least(64 << 10), Some((2, 128 << 10)));
+    // 256 KiB is > 2x of 64 KiB so it is not wasted on a tiny request.
+    assert_eq!(spare.take_at_least(64 << 10), None);
+    assert_eq!(spare.take_at_least(192 << 10), Some((1, 256 << 10)));
+    assert_eq!(spare.bytes, 0);
 }
 
 /// Scratch chunks kept by size (`SCRATCH_FIRST`, `SCRATCH_MIDDLE`, `full_size`),
@@ -9330,7 +9423,7 @@ impl Host {
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
-                card_budget: OnceLock::new(),
+                card_budget: Mutex::default(),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_const_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -11229,10 +11322,10 @@ impl Host {
         total: u64,
     ) -> Option<Vec<u8>> {
         struct Own {
-            list: Prelude,
+            list: Option<Prelude>,
             fence: ID3D12Fence,
             event: HANDLE,
-            sent: u64,
+            copy: ReadNow<ID3D12Resource>,
         }
         // SAFETY: D3D12 objects and an event handle, used under the lock.
         unsafe impl Send for Own {}
@@ -11240,23 +11333,30 @@ impl Host {
         let _zone = larp_tracy::zone!("mips: a level read back");
         let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
         if own.is_none() {
-            let list = self.own_pair()?;
             // SAFETY: plain objects of our own.
             *own = unsafe {
                 let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
-                Some(Own { list, fence, event, sent: 0 })
+                Some(Own {
+                    list: None,
+                    fence,
+                    event,
+                    copy: ReadNow { sent: 0, pending: None },
+                })
             };
         }
         let o = own.as_mut()?;
-        let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
-        o.sent += 1;
-        let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
-        // SAFETY: the list's last run was waited for under this lock; a live
-        // texture and buffer, footprints inside the buffer, subresources of
-        // the texture; the fence and the event are ours.
+        if o.list.is_none() {
+            o.list = self.own_pair();
+        }
+        let ((allocator, list), fence, event) = (o.list.as_ref()?, &o.fence, o.event);
+        // SAFETY: the locked slot checks the previous copy fence before reset
+        // and retains both resources until the fence completes.
         let ran = unsafe {
-            (|| -> windows::core::Result<()> {
+            let record = || -> windows::core::Result<_> {
+                let buffer = self
+                    .read_back_buffer(Pool::ReadBack, total)
+                    .ok_or_else(windows::core::Error::empty)?;
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
                 for (sub, footprint) in parts {
@@ -11273,20 +11373,30 @@ impl Host {
                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 }
                 list.Close()?;
+                Ok((list.cast::<ID3D12CommandList>()?, texture.clone(), buffer))
+            };
+            o.copy.run(|| fence.GetCompletedValue(), record, |cmd, sent| {
                 let graphics = &self.queues[crate::queues::GRAPHICS];
-                crate::async_residency::execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
+                crate::async_residency::execute(graphics, &[Some(cmd)]);
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
                 wait_card(event, "a mip level read back");
                 Ok(())
-            })()
+            })
         };
-        if let Err(e) = ran {
-            tracing::warn!(error = %e, "mips: a level could not be read back from the card");
-            return None;
-        }
+        let buffer = match ran {
+            Ok(Some(buffer)) => buffer,
+            Ok(None) => return None,
+            Err(e) => {
+                if o.copy.pending.is_none() {
+                    o.list = None;
+                }
+                tracing::warn!(error = %e, "mips: a level could not be read back from the card");
+                return None;
+            }
+        };
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
         let written = D3D12_RANGE::default();
@@ -14018,6 +14128,16 @@ impl HostList {
             // small shared pool so inactive HostLists do not pin Pool::Bind.
             give_card_const(cc.buffer, cc.cap);
         }
+        if dirty & DIRTY_CARD_BUDGET != 0
+            && let Some(buf) = self.card_budget.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            give_card_budget(buf);
+        }
+        if dirty & DIRTY_INDIRECT_ARGS != 0
+            && let Some((buf, cap)) = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            give_indirect_args(buf, cap);
+        }
         if dirty & DIRTY_NOTES != 0 {
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -15330,7 +15450,7 @@ impl HostList {
                 Some((b, d as usize))
             })
             .as_ref()?;
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        let card = self.card_budget_resource();
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
@@ -15369,12 +15489,32 @@ impl HostList {
                 }
             })));
             drop(deferred);
-            if let Some(card) = card {
+            if let Some(card) = card.as_ref() {
                 self.zero_card_budget(card);
             }
         }
         // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        Some(unsafe { card.as_ref().unwrap_or(buffer).GetGPUVirtualAddress() })
+    }
+
+    /// The list's pooled card-budget buffer for the current recording, acquired
+    /// on first use and returned to `CARD_BUDGET_SPARE` on [`HostList::clear`].
+    fn card_budget_resource(&self) -> Option<ID3D12Resource> {
+        if let Some(buf) = self.card_budget.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Some(buf.clone());
+        }
+        let made = self.make_card_budget()?;
+        let mut slot = self.card_budget.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_ref() {
+            let keep = existing.clone();
+            drop(slot);
+            give_card_budget(made);
+            return Some(keep);
+        }
+        *slot = Some(made.clone());
+        drop(slot);
+        self.mark_dirty(DIRTY_CARD_BUDGET);
+        Some(made)
     }
 
     /// The budget's words in the card's own memory, if the list can zero
@@ -15383,9 +15523,7 @@ impl HostList {
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
-        name(&buffer, || "indirect budget".to_owned());
-        Some(buffer)
+        take_card_budget(host()?)
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
@@ -15426,23 +15564,22 @@ impl HostList {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
-            (self.card_budget.get(), self.budget.get())
-        else {
+        let card = self.card_budget.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (Some(card), Some(Some((mapped, _)))) = (card, self.budget.get()) else {
             return;
         };
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
             self.list.ResourceBarrier(&[transition(
-                card,
+                &card,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
+            self.list.CopyBufferRegion(mapped, 0, &card, 0, 40);
             self.list.ResourceBarrier(&[transition(
-                card,
+                &card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
             )]);
@@ -15450,30 +15587,40 @@ impl HostList {
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
-    /// clamped indirect arguments, reused across executions and resets of the
-    /// list. Smaller buffers replaced mid-list stay alive until
-    /// [`HostList::reset`].
+    /// clamped indirect arguments, acquired from `INDIRECT_ARGS_SPARE` on
+    /// demand and returned on [`HostList::clear`]. Smaller buffers replaced
+    /// mid-list stay alive until [`HostList::reset`].
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
         let needed = size.max(64 << 10);
-        let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((buffer, cap)) = &*slot
-            && *cap >= needed
-        {
-            return Some(buffer.clone());
-        }
-        let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
+        let prev = {
+            let slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((buffer, cap)) = &*slot
+                && *cap >= needed
+            {
+                return Some(buffer.clone());
+            }
+            slot.as_ref().map_or(0, |(_, cap)| *cap)
+        };
         let alloc = prev
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        // Committed per-list buffer (permanent for the run's HostLists): kept
-        // out of `Kind::Card` so permanent 64 KiB indirect buffers never pin
-        // ephemeral 32 MiB frame-scratch heaps from emptying.
-        let host = host()?;
-        let buffer = host.uav_buffer(Pool::Bind, alloc)?;
-        name(&buffer, || format!("indirect arguments {alloc:#x}"));
-        let old = slot.replace((buffer.clone(), alloc));
-        drop(slot);
+        // Committed buffer pooled across HostLists: kept out of `Kind::Card`
+        // so indirect buffers never pin ephemeral 32 MiB heaps.
+        let (buffer, actual_cap) = take_indirect_args(host()?, alloc)?;
+        let old = {
+            let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((existing, cap)) = &*slot
+                && *cap >= needed
+            {
+                let keep = existing.clone();
+                drop(slot);
+                give_indirect_args(buffer, actual_cap);
+                return Some(keep);
+            }
+            slot.replace((buffer.clone(), actual_cap))
+        };
+        self.mark_dirty(DIRTY_INDIRECT_ARGS);
         if let Some((old_buf, _)) = old {
             self.keep(&old_buf);
         }
@@ -22041,7 +22188,7 @@ pub(crate) mod pix_test_support {
             leases: Mutex::new([None, None, None]),
             pipelines: Mutex::default(),
             budget: OnceLock::new(),
-            card_budget: OnceLock::new(),
+            card_budget: Mutex::default(),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
             card_const_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -22508,5 +22655,37 @@ mod scratch_and_touch_tests {
         merged.push((20, 30));
         merged.join();
         assert!(matches!(merged, TouchRanges::One((10, 40))));
+    }
+}
+
+/// Single copy slot for [`Host::read_now`]: retains both source texture and
+/// readback buffer until the private copy fence confirms completion.
+struct ReadNow<T> {
+    sent: u64,
+    pending: Option<(T, T)>,
+}
+
+impl<T> ReadNow<T> {
+    fn take_completed(&mut self, done: u64) -> Option<T> {
+        if done == u64::MAX || done < self.sent {
+            return None;
+        }
+        self.pending.take().map(|(_, buffer)| buffer)
+    }
+
+    fn run<C, E>(
+        &mut self,
+        completed: impl Fn() -> u64,
+        record: impl FnOnce() -> Result<(C, T, T), E>,
+        execute_and_wait: impl FnOnce(C, u64) -> Result<(), E>,
+    ) -> Result<Option<T>, E> {
+        if self.pending.is_some() && self.take_completed(completed()).is_none() {
+            return Ok(None);
+        }
+        let (cmd, texture, buffer) = record()?;
+        self.sent += 1;
+        self.pending = Some((texture, buffer));
+        execute_and_wait(cmd, self.sent)?;
+        Ok(self.take_completed(completed()))
     }
 }

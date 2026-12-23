@@ -69,9 +69,11 @@ const MOST: u64 = 32 << 20;
 /// falling back to committed buffers (which trigger OS page-zeroing stutters).
 const PC_HEAP: u64 = 64 << 20;
 /// Grace period before releasing an extra empty system-memory heap (`Upload`,
-/// `ReadBack`, `Shared`, ported from PR #3571). `on_card()` VRAM heaps keep
-/// immediate release.
+/// `ReadBack`, `Shared`, ported from PR #3571).
 const PC_EMPTY_HOLD: Duration = Duration::from_secs(60);
+/// Grace period before releasing an idle empty spare VRAM heap (`Card`,
+/// `CardTiles`, `CardRtTiles`) when local VRAM usage exceeds 75% of budget.
+const CARD_SPARE_HOLD: Duration = Duration::from_secs(15);
 
 /// The piece a buffer of `size` bytes takes for `kind` on a card with
 /// `dedicated` bytes of local VRAM (whole 64 KiB steps); `None` where it is
@@ -96,7 +98,7 @@ fn piece_len_for(kind: Kind, size: u64) -> Option<u64> {
 
 #[cfg(test)]
 fn piece_len(size: u64) -> Option<u64> {
-    piece_len_for(Kind::Card, size)
+    piece_len_for_dedicated(Kind::Card, size, 0)
 }
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
@@ -632,8 +634,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         h.free.give_back(at, len);
         if h.empty() {
             if on_card {
-                let keep_spare = kind != Kind::CardSlabs as usize
-                    && !(kind == Kind::CardRtTiles as usize && PRESSURE.load(Ordering::Relaxed));
+                let keep_spare = kind != Kind::CardSlabs as usize;
                 let other_empty = pool
                     .heaps
                     .iter()
@@ -643,6 +644,8 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
                     if let Some(gone) = pool.heaps[heap].take() {
                         released.push(gone);
                     }
+                } else if let Some(Some(h)) = pool.heaps.get_mut(heap) {
+                    h.empty_since = Some(Instant::now());
                 }
             } else {
                 let now = Instant::now();
@@ -687,26 +690,68 @@ fn reap_expired_pc_locked(pool: &mut Pool, now: Instant, force_immediate: bool, 
     }
 }
 
+/// Collects idle empty spare VRAM heaps (`Card`, `CardTiles`, `CardRtTiles`)
+/// that have remained empty for at least [`CARD_SPARE_HOLD`] under local VRAM
+/// pressure.
+fn reap_expired_card_locked(pool: &mut Pool, now: Instant, out: &mut Vec<Heap>) {
+    for slot in &mut pool.heaps {
+        let expired = slot.as_ref().is_some_and(|h| {
+            h.empty()
+                && h.empty_since
+                    .is_some_and(|t| now.saturating_duration_since(t) >= CARD_SPARE_HOLD)
+        });
+        if expired {
+            if let Some(gone) = slot.take() {
+                out.push(gone);
+            }
+        }
+    }
+}
+
+/// Splits DXGI `[own_budget, own_used, shared_budget, shared_used]` into
+/// `(card_pressure, shared_pressure)` using a >75% budget threshold.
+fn memory_pressure(vm: [u64; 4]) -> (bool, bool) {
+    let [own_budget, own_used, shared_budget, shared_used] = vm;
+    (
+        own_budget > 0 && own_used > own_budget / 4 * 3,
+        shared_budget > 0 && shared_used > shared_budget / 4 * 3,
+    )
+}
+
 /// Reclaims extra empty PC (`Upload`, `ReadBack`, `Shared`) heaps whose 60 s
 /// [`PC_EMPTY_HOLD`] grace period has expired (or immediately for `Upload` under
-/// >75% VRAM budget pressure). Called once per second from `host::sweep()`.
+/// >75% shared memory pressure), and releases cold-idle (`>= 15 s`) empty spare
+/// VRAM heaps (`Card`, `CardTiles`, `CardRtTiles`) under >75% local VRAM
+/// pressure. Called once per second from `host::sweep()`.
 pub(crate) fn trim_idle() {
-    let pressure = crate::host::host()
+    let (card_pressure, shared_pressure) = crate::host::host()
         .and_then(|h| h.video_memory())
-        .is_some_and(|[_, _, shared_budget, shared_used]| shared_budget > 0 && shared_used > shared_budget / 4 * 3);
-    PRESSURE.store(pressure, Ordering::Relaxed);
+        .map(memory_pressure)
+        .unwrap_or((false, false));
+    PRESSURE.store(shared_pressure, Ordering::Relaxed);
     let retain_upload = crate::perf_flags::upload_heap_retain();
     let now = Instant::now();
-    let mut released: Vec<Heap> = Vec::new();
+    let mut released_pc: Vec<Heap> = Vec::new();
+    let mut released_card: Vec<Heap> = Vec::new();
     {
         let mut pools = pools();
         for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
-            let force = kind == Kind::Upload && (!retain_upload || pressure);
-            reap_expired_pc_locked(&mut pools[kind as usize], now, force, &mut released);
+            let force = kind == Kind::Upload && (!retain_upload || shared_pressure);
+            reap_expired_pc_locked(&mut pools[kind as usize], now, force, &mut released_pc);
+        }
+        if card_pressure {
+            for kind in [Kind::Card, Kind::CardTiles, Kind::CardRtTiles] {
+                reap_expired_card_locked(&mut pools[kind as usize], now, &mut released_card);
+            }
         }
     }
-    for h in released {
+    for h in released_pc {
         crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, h.size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(h);
+    }
+    for h in released_card {
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -828,18 +873,23 @@ pub(crate) fn buffer(
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(piece.cast()) };
-    // SAFETY: a plain call on a live buffer; the host takes a reference of
-    // its own, and releases it when it destroys the buffer.
-    if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
-        // The piece is given back when `unknown` goes, right here: keep it
-        // out of the heap instead, so that nothing else is placed in it
-        // while this buffer lives.
-        std::mem::forget(unknown);
-        COUNT[2].fetch_add(1, Ordering::Relaxed);
-    }
-    // Counted while taken; a lost piece stays counted, as it stays taken.
+    // Charge before attachment so Piece::release balances both counters on rollback.
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
+    if let Err(error) = unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) } {
+        drop(buffer);
+        drop(unknown);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                %error,
+                kind = kind as usize,
+                size,
+                "placed buffer refused its heap piece, falling back to committed buffers"
+            );
+        });
+        return None;
+    }
     Some(buffer)
 }
 
@@ -1211,6 +1261,19 @@ mod tests {
         assert_eq!(piece_len_for(Kind::Upload, 16 << 20), Some(16 << 20));
         assert_eq!(piece_len_for(Kind::ReadBack, 16 << 20), Some(16 << 20));
         assert_eq!(PC_EMPTY_HOLD, Duration::from_secs(60));
+        assert_eq!(CARD_SPARE_HOLD, Duration::from_secs(15));
         assert_eq!(PC_HEAP % (16 << 20), 0);
+    }
+
+    #[test]
+    fn memory_pressure_separates_local_vram_from_shared_ram() {
+        // Local VRAM full (90%), PC shared RAM plenty (10%): only card_pressure is true.
+        assert_eq!(memory_pressure([5000, 4500, 16000, 1600]), (true, false));
+        // Local VRAM plenty (50%), PC shared RAM full (80%): only shared_pressure is true.
+        assert_eq!(memory_pressure([8000, 4000, 16000, 12800]), (false, true));
+        // Both healthy (<= 75%).
+        assert_eq!(memory_pressure([8000, 6000, 16000, 12000]), (false, false));
+        // Zero budgets never report pressure.
+        assert_eq!(memory_pressure([0, 100, 0, 100]), (false, false));
     }
 }

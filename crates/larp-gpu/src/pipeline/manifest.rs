@@ -55,7 +55,7 @@ const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 95] = [
+const RUNTIME_ONLY: [&str; 106] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -155,6 +155,19 @@ const RUNTIME_ONLY: [&str; 95] = [
     "LARP_RAYMISS_KEEP",
     "LARP_RAYMISS_REPLACED",
     "LARP_EXP_AMBIENT_CLEAN",
+    "LARP_PSO_FIRST_BIND_LOCK",
+    "LARP_MIRROR_AMBIENT",
+    "LARP_FIREFLY",
+    // AmericasM multiplayer, mod loader, and offline durable entitlement knobs
+    // never alter shader translation or PSO blobs.
+    "LARP_MP",
+    "LARP_MODS_DIR",
+    "LARP_LMB_MELEE",
+    "LARP_OWNED",
+    "LARP_NO_MODS",
+    "LARP_MODS_DISABLED",
+    "LARP_HOST_NAME",
+    "LARP_ALLOW_PROXY_MODS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 5] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_AUDIO_", "LARP_XMA_", "LARP_AMBIENT"];
