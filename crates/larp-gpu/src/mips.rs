@@ -2192,7 +2192,7 @@ impl Store {
 
 const TINY_CARD: u64 = 7 << 30;
 const TINY_CARD_KEPT_LIMIT: u64 = 192 << 20;
-const CARD_4GB_KEPT_LIMIT: u64 = 96 << 20;
+const CARD_4GB_KEPT_LIMIT: u64 = 144 << 20;
 
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
@@ -2246,9 +2246,9 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
-        // <= 4 GiB cards default to 96 MiB while LARP_KEPT_MIPS_MB still overrides.
+        // <= 4 GiB cards default to 144 MiB while LARP_KEPT_MIPS_MB still overrides.
         assert_eq!(kept_limit_for(Some(3190 << 20), None, 4 << 30), CARD_4GB_KEPT_LIMIT);
-        assert_eq!(CARD_4GB_KEPT_LIMIT, 96 << 20);
+        assert_eq!(CARD_4GB_KEPT_LIMIT, 144 << 20);
         assert_eq!(kept_limit_for(Some(3190 << 20), Some(64 << 20), 4 << 30), 64 << 20);
         // 6 GiB cards default to 192 MiB while LARP_KEPT_MIPS_MB still overrides.
         assert_eq!(kept_limit_for(Some(4830 << 20), None, 6 << 30), TINY_CARD_KEPT_LIMIT);
@@ -2400,9 +2400,9 @@ const COMPACT_MOST_REFUSED: u32 = 4;
 /// Submissions to cool down a source heap after a `no_room` refusal.
 const COMPACT_HEAP_COOLDOWN: u64 = 120;
 /// Submissions to pause compaction looks after a pass hits the refusal cap
-/// (`COMPACT_MOST_REFUSED`) or produces only refusals, preventing repeated
-/// futile copy churn while `over_target` keeps compaction hysteresis armed.
-const COMPACT_REFUSED_BACKOFF: u64 = 120;
+/// (`COMPACT_MOST_REFUSED`) or produces only refusals, keeping a brief pause
+/// without starving heap defragmentation under city streaming pressure.
+const COMPACT_REFUSED_BACKOFF: u64 = 30;
 
 static COMPACT_LOOKS: AtomicU64 = AtomicU64::new(0);
 static COMPACT_NEXT_ALLOWED: AtomicU64 = AtomicU64::new(0);

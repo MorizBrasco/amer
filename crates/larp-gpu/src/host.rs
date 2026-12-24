@@ -5439,8 +5439,8 @@ fn give_card_budget(buffer: ID3D12Resource) {
     drop(extra);
 }
 
-/// Pooled `HostList::indirect_args` scratch buffers (capped at 4 MiB idle
-/// spare) so inactive `HostList`s do not permanently pin `Pool::Bind`.
+/// Pooled `HostList::indirect_args` enhanced-barrier scratch buffers (capped at
+/// 4 MiB idle spare) so inactive `HostList`s do not permanently pin `Pool::Bind`.
 const INDIRECT_ARGS_SPARE_MOST: u64 = 4 << 20;
 
 static INDIRECT_ARGS_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
@@ -5453,7 +5453,7 @@ fn take_indirect_args(host: &Host, min_size: u64) -> Option<(ID3D12Resource, u64
     {
         return Some(hit);
     }
-    let buffer = host.uav_buffer(Pool::Bind, min_size)?;
+    let buffer = host.uav_buffer_enhanced(Pool::Bind, min_size)?;
     name(&buffer, || format!("indirect arguments {min_size:#x}"));
     Some((buffer, min_size))
 }
@@ -20398,6 +20398,29 @@ impl Host {
         Some([all(&own), all(&shared)])
     }
 
+    /// Local (dedicated card) video memory info for this process, in bytes:
+    /// `[Budget, CurrentUsage, AvailableForReservation, CurrentReservation]`.
+    pub(crate) fn local_video_memory_info(&self) -> Option<[u64; 4]> {
+        let adapter = self.adapter.as_ref()?;
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: plain query that fills our structure for node 0 local memory.
+        unsafe {
+            adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
+                .ok()?;
+        }
+        Some([own.Budget, own.CurrentUsage, own.AvailableForReservation, own.CurrentReservation])
+    }
+
+    /// Advises WDDM to reserve `bytes` of local (card) video memory for this
+    /// process so background apps or DWM cannot shrink its VRAM budget below
+    /// what the title needs. Returns `None` if no DXGI 1.4 adapter is present.
+    pub(crate) fn set_video_memory_reservation(&self, bytes: u64) -> Option<windows::core::Result<()>> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: node 0 local segment reservation is a process-scoped WDDM hint.
+        Some(unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) })
+    }
+
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
     pub(crate) fn log_video_memory(&self, when: &str) {
         let Some([own, shared]) = self.video_memory_groups() else {
@@ -20788,6 +20811,61 @@ impl Host {
             }),
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no unordered-access buffer");
+                None
+            }
+        }
+    }
+
+    /// A device-local UAV buffer created via `ID3D12Device10::CreateCommittedResource3`
+    /// (`D3D12_BARRIER_LAYOUT_UNDEFINED`) so Enhanced Buffer Barriers
+    /// (`D3D12_BARRIER_TYPE_BUFFER`) stay in the same barrier model without
+    /// mixing legacy `CreateCommittedResource` state tracking. Falls back to
+    /// [`Host::uav_buffer`] if `ID3D12Device10` is unavailable.
+    #[track_caller]
+    pub(crate) fn uav_buffer_enhanced(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        let Ok(device) = self.device.cast::<ID3D12Device10>() else {
+            return self.uav_buffer(pool, size);
+        };
+        crate::made::at("card buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of an Enhanced-Barriers device-local buffer.
+        let made = unsafe {
+            device.CreateCommittedResource3(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                None,
+                None,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer.inspect(|b| {
+                crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
+                note_buffer("unordered access (enhanced)", b, size);
+            }),
+            Err(e) => {
+                tracing::warn!(error = %e, size, "host buffers: no enhanced unordered-access buffer");
                 None
             }
         }

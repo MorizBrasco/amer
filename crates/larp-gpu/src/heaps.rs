@@ -71,9 +71,11 @@ const PC_HEAP: u64 = 64 << 20;
 /// Grace period before releasing an extra empty system-memory heap (`Upload`,
 /// `ReadBack`, `Shared`, ported from PR #3571).
 const PC_EMPTY_HOLD: Duration = Duration::from_secs(60);
-/// Grace period before releasing an idle empty spare VRAM heap (`Card`,
-/// `CardTiles`, `CardRtTiles`) when local VRAM usage exceeds 75% of budget.
-const CARD_SPARE_HOLD: Duration = Duration::from_secs(15);
+/// Grace period before releasing an extra idle empty spare VRAM heap (`Card`,
+/// `CardTiles`, `CardRtTiles`) when local VRAM usage exceeds 90% of budget.
+/// At least one warm empty spare heap is always kept so camera/area transitions
+/// never trigger synchronous WDDM `CreateHeap` stalls near the budget cliff.
+const CARD_SPARE_HOLD: Duration = Duration::from_secs(60);
 
 /// The piece a buffer of `size` bytes takes for `kind` on a card with
 /// `dedicated` bytes of local VRAM (whole 64 KiB steps); `None` where it is
@@ -690,11 +692,23 @@ fn reap_expired_pc_locked(pool: &mut Pool, now: Instant, force_immediate: bool, 
     }
 }
 
-/// Collects idle empty spare VRAM heaps (`Card`, `CardTiles`, `CardRtTiles`)
-/// that have remained empty for at least [`CARD_SPARE_HOLD`] under local VRAM
-/// pressure.
+/// Collects extra idle empty spare VRAM heaps (`Card`, `CardTiles`,
+/// `CardRtTiles`) that have remained empty for at least [`CARD_SPARE_HOLD`]
+/// under >90% local VRAM pressure, while always keeping 1 warm empty spare
+/// heap to avoid synchronous WDDM `CreateHeap` stalls near the VRAM cliff.
 fn reap_expired_card_locked(pool: &mut Pool, now: Instant, out: &mut Vec<Heap>) {
+    let mut empty_count = pool
+        .heaps
+        .iter()
+        .filter(|s| s.as_ref().is_some_and(Heap::empty))
+        .count();
+    if empty_count <= 1 {
+        return;
+    }
     for slot in &mut pool.heaps {
+        if empty_count <= 1 {
+            break;
+        }
         let expired = slot.as_ref().is_some_and(|h| {
             h.empty()
                 && h.empty_since
@@ -703,17 +717,19 @@ fn reap_expired_card_locked(pool: &mut Pool, now: Instant, out: &mut Vec<Heap>) 
         if expired {
             if let Some(gone) = slot.take() {
                 out.push(gone);
+                empty_count -= 1;
             }
         }
     }
 }
 
 /// Splits DXGI `[own_budget, own_used, shared_budget, shared_used]` into
-/// `(card_pressure, shared_pressure)` using a >75% budget threshold.
+/// `(card_pressure, shared_pressure)` using >90% for local VRAM (avoiding
+/// constant heap churn on 4–6 GB GPUs) and >75% for shared system RAM.
 fn memory_pressure(vm: [u64; 4]) -> (bool, bool) {
     let [own_budget, own_used, shared_budget, shared_used] = vm;
     (
-        own_budget > 0 && own_used > own_budget / 4 * 3,
+        own_budget > 0 && own_used > own_budget / 10 * 9,
         shared_budget > 0 && shared_used > shared_budget / 4 * 3,
     )
 }
@@ -1261,18 +1277,20 @@ mod tests {
         assert_eq!(piece_len_for(Kind::Upload, 16 << 20), Some(16 << 20));
         assert_eq!(piece_len_for(Kind::ReadBack, 16 << 20), Some(16 << 20));
         assert_eq!(PC_EMPTY_HOLD, Duration::from_secs(60));
-        assert_eq!(CARD_SPARE_HOLD, Duration::from_secs(15));
+        assert_eq!(CARD_SPARE_HOLD, Duration::from_secs(60));
         assert_eq!(PC_HEAP % (16 << 20), 0);
     }
 
     #[test]
     fn memory_pressure_separates_local_vram_from_shared_ram() {
-        // Local VRAM full (90%), PC shared RAM plenty (10%): only card_pressure is true.
-        assert_eq!(memory_pressure([5000, 4500, 16000, 1600]), (true, false));
+        // Local VRAM critical (92%), PC shared RAM plenty (10%): only card_pressure is true.
+        assert_eq!(memory_pressure([5000, 4600, 16000, 1600]), (true, false));
+        // Local VRAM typical 6 GB load (85%), PC shared RAM plenty (10%): no card_pressure churn.
+        assert_eq!(memory_pressure([5000, 4250, 16000, 1600]), (false, false));
         // Local VRAM plenty (50%), PC shared RAM full (80%): only shared_pressure is true.
         assert_eq!(memory_pressure([8000, 4000, 16000, 12800]), (false, true));
-        // Both healthy (<= 75%).
-        assert_eq!(memory_pressure([8000, 6000, 16000, 12000]), (false, false));
+        // Both healthy (<= 90% local, <= 75% shared).
+        assert_eq!(memory_pressure([8000, 7200, 16000, 12000]), (false, false));
         // Zero budgets never report pressure.
         assert_eq!(memory_pressure([0, 100, 0, 100]), (false, false));
     }

@@ -444,3 +444,20 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_owned_handles_empty_whitespace_and_case() {
+        assert!(parse_owned("").is_empty());
+        assert!(parse_owned(" , , ").is_empty());
+        let list = parse_owned(" 9pn4llbr8rch , 9PLVSSH8849X ");
+        assert_eq!(list, vec!["9PN4LLBR8RCH", "9PLVSSH8849X"]);
+        assert!(is_durable_owned(&list, "9PN4LLBR8RCH"));
+        assert!(is_durable_owned(&list, "9plvssh8849x"));
+        assert!(!is_durable_owned(&list, "9XXXXXXXXXXX"));
+        assert!(!is_durable_owned(&list, ""));
+    }
+}

@@ -47,14 +47,15 @@ const TINY_CARD: u64 = 7 << 30;
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
-/// What the heaps kept may hold past twice the copies alive.
+/// What the heaps kept may hold past twice the copies alive (`>= 6 GiB`).
 const SLACK: u64 = 64 << 20;
-/// Tighter slab slack on `<= 6 GiB` cards (`dedicated < 7 GiB`).
-const SLACK_TINY_CARD: u64 = 16 << 20;
+/// Moderate slab slack on `<= 4 GiB` cards (`dedicated < 5 GiB`) to avoid
+/// `chunks_moved` / `slab_heaps` thrashing while saving 32 MiB vs `>= 6 GiB`.
+const SLACK_4GB: u64 = 32 << 20;
 
 fn slack_for(dedicated: u64) -> u64 {
-    if dedicated != 0 && dedicated < TINY_CARD {
-        SLACK_TINY_CARD
+    if dedicated != 0 && dedicated < crate::cardmem::CARD_4GB_UNDER {
+        SLACK_4GB
     } else {
         SLACK
     }
@@ -637,9 +638,9 @@ mod tests {
     }
 
     #[test]
-    fn slack_for_tightens_on_6gb_and_under() {
-        assert_eq!(slack_for(4 << 30), SLACK_TINY_CARD);
-        assert_eq!(slack_for(6 << 30), SLACK_TINY_CARD);
+    fn slack_for_tightens_on_4gb_only() {
+        assert_eq!(slack_for(4 << 30), SLACK_4GB);
+        assert_eq!(slack_for(6 << 30), SLACK);
         assert_eq!(slack_for(8 << 30), SLACK);
         assert_eq!(slack_for(0), SLACK);
     }
