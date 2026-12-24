@@ -5,7 +5,7 @@
 # AMER
 
 Custom Windows compatibility layer and native launcher by Moriz Brasco.<br/>
-Latest release: [**AMER v6.0.3**](https://github.com/MorizBrasco/amer/releases/tag/v6.0.3) — fixes neon green/yellow car glass & headlight reflection artifacts and glowing red specular dot grids in **RT OFF / Legacy** mode (no shader recompile from v6.0.0–v6.0.2).<br/>
+Latest release: [**AMER v6.0.4**](https://github.com/MorizBrasco/amer/releases/tag/v6.0.4) — adds automatic Windows VRAM reservation (4/6/8 GB GPUs), adjusts 4 GB texture loading limits, and reduces background VRAM work in both **Ray Tracing ON** and **RT OFF / Legacy** modes (no shader recompile from v6.0.0–v6.0.3).<br/>
 Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 
 [English](#english) | [Bahasa Indonesia](#bahasa-indonesia) | [Performance](#performance) | [Build](#building-from-source) | [Fluxer](https://fluxer.gg/NloyFNpm) | [Credits](CREDITS.md) | [GPL-3.0](LICENSE)
@@ -39,6 +39,12 @@ Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 | **Disk** | SSD (~20 GB free for shader cache) | NVMe SSD |
 
 > **NVIDIA note:** drivers **616.92** and **617.42** are the most stable versions tested so far (**621.x** currently has known DXGI crash and Frame Generation issues).
+
+### What's New in v6.0.4
+
+- **Automatic Windows VRAM Reservation (4 GB / 6 GB / 8 GB GPUs):** Reserves dedicated GPU memory with Windows automatically so background apps do not shrink the game's VRAM budget during long sessions (both **Ray Tracing ON** and **RT OFF / Legacy**).
+- **4 GB Texture Loading Adjustment:** Raised 4 GB texture streaming and cache limits from `v6.0.3` to reduce low-detail or delayed textures.
+- **Reduced Background VRAM Work (All GPUs):** Cuts repeated texture compaction retries and GPU heap churn in busy areas, and gives 8 GB GPUs more room before trimming textures. **No shader recompile needed from v6.0.0–v6.0.3.**
 
 ### What's New in v6.0.3 (RT OFF / Legacy Hotfix)
 
@@ -156,6 +162,12 @@ Recommended on 12–16 GB RAM PCs before compiling shaders or playing to avoid o
 | **Disk** | SSD (sisa ~20 GB untuk cache shader) | NVMe SSD |
 
 > **Catatan NVIDIA:** driver **616.92** dan **617.42** paling stabil sejauh ini (**621.x** masih sering kena crash DXGI dan masalah Frame Generation).
+
+### Yang Baru di v6.0.4
+
+- **Reservasi VRAM Windows Otomatis (GPU 4 GB / 6 GB / 8 GB):** Meminta reservasi VRAM dedicated ke Windows secara otomatis agar aplikasi latar belakang tidak menyusutkan budget VRAM game saat sesi bermain panjang (berlaku di **Ray Tracing ON** maupun **RT OFF / Legacy**).
+- **Penyesuaian Load Tekstur 4 GB:** Menaikkan batas streaming dan cache tekstur 4 GB dari `v6.0.3` untuk mengurangi tekstur buram atau terlambat dimuat.
+- **Pengurangan Kerja VRAM Latar Belakang (Semua GPU):** Mengurangi percobaan ulang compaction tekstur dan bongkar-pasang heap GPU di area ramai, serta memberi ruang lebih lega pada GPU 8 GB sebelum memangkas tekstur. **Tidak perlu recompile shader dari v6.0.0–v6.0.3.**
 
 ### Yang Baru di v6.0.3 (Hotfix RT OFF / Legacy)
 

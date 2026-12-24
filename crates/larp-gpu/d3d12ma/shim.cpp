@@ -412,7 +412,9 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
     }
     // Check largest contiguous unused range per pool outside `heaps->lock`
     // so severely fragmented pools with no usable contiguous hole skip churn.
-    constexpr UINT64 MIN_HOLE[3] = {256ull << 10, 0, 16ull << 10};
+    // Pool 0 uses 64 KiB alignment (matching D3D12 placed textures) so
+    // medium-sized 64-256 KiB textures can still compact cleanly.
+    constexpr UINT64 MIN_HOLE[3] = {64ull << 10, 0, 16ull << 10};
     bool pool_viable[3] = {false, false, false};
     for (int p : {0, 2}) {
         if (elsewhere[p] == 0 || max_free[p] < MIN_HOLE[p] || !heaps->pools[p]) continue;

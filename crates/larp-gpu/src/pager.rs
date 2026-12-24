@@ -228,10 +228,9 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 const AUTO_FLOOR: u64 = 2880 << 20;
 /// The least pool budget [`auto_stream_budget`] lowers the title's to on
 /// `<= 4 GiB` cards (`physical < 5 GiB`, typical WDDM budget ~3.3 GiB):
-/// 2,200 MiB prevents WDDM spill while staying above the ~1.7 GiB refusal-storm
-/// crash threshold (`larp-image+0x2279daa`), and allows `elastic_tick` to shrink
-/// back to 2,200 MiB under VRAM pressure.
-const AUTO_FLOOR_4GB: u64 = 2200 << 20;
+/// 2,464 MiB avoids city pager refusal storms / slow texture pop-in while
+/// staying 416 MiB tighter than the 6–8 GiB floor (`2,880 MiB`).
+const AUTO_FLOOR_4GB: u64 = 2464 << 20;
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.

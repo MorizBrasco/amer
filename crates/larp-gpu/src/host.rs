@@ -20364,6 +20364,29 @@ impl Host {
         Some([all(&own), all(&shared)])
     }
 
+    /// Local (dedicated card) video memory info for this process, in bytes:
+    /// `[Budget, CurrentUsage, AvailableForReservation, CurrentReservation]`.
+    pub(crate) fn local_video_memory_info(&self) -> Option<[u64; 4]> {
+        let adapter = self.adapter.as_ref()?;
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: plain query that fills our structure for node 0 local memory.
+        unsafe {
+            adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
+                .ok()?;
+        }
+        Some([own.Budget, own.CurrentUsage, own.AvailableForReservation, own.CurrentReservation])
+    }
+
+    /// Advises WDDM to reserve `bytes` of local (card) video memory for this
+    /// process so background apps or DWM cannot shrink its VRAM budget below
+    /// what the title needs. Returns `None` if no DXGI 1.4 adapter is present.
+    pub(crate) fn set_video_memory_reservation(&self, bytes: u64) -> Option<windows::core::Result<()>> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: node 0 local segment reservation is a process-scoped WDDM hint.
+        Some(unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) })
+    }
+
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
     pub(crate) fn log_video_memory(&self, when: &str) {
         let Some([own, shared]) = self.video_memory_groups() else {
