@@ -40,6 +40,7 @@ pub mod population;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
+pub mod sceneguard;
 pub mod screenfx;
 pub mod mapmouse;
 pub mod settings;

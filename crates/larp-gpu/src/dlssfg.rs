@@ -1957,7 +1957,7 @@ fn clear_frame_fences() {
 /// frame (`<= 4-5` submissions), bounding input latency and keeping `texevents`
 /// sharp mip promotions unblocked while avoiding GPU idle bubbles.
 pub(crate) fn wait_previous_frame() {
-    if (generated_each() == 0 && !crate::xefg::presents()) || !fg_fence_cap_enabled() {
+    if (generated_each() == 0 && !crate::xefg::generating()) || !fg_fence_cap_enabled() {
         return;
     }
     let curr = {
@@ -3674,12 +3674,14 @@ fn finish_present(host: &Host, pending: PendingPresent) {
     PRESENTED.fetch_add(1, Relaxed);
 }
 
-/// Final spin-wait margin (`1.5 ms`) before a paced present deadline so Windows
-/// `Condvar::wait_timeout` timer overshoot does not jitter FG frame pacing.
-const PACER_SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// Hand-off window (`3 ms`) before a paced present deadline: waits longer than
+/// this block on `WAITING` so new frames or FG toggles wake the pacer at once;
+/// the final `<= 3 ms` uses `hiwait::sleep_until` (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`
+/// + tight 400 us spin tail) for sub-millisecond FG pacing precision.
+const PACER_HIWAIT_WINDOW: Duration = Duration::from_millis(3);
 
-/// Sleeps on `WAITING` up to `PACER_SPIN_MARGIN` before `at`, then drops the
-/// `PRESENTING` lock and spins the final tail to hit `at` cleanly.
+/// Sleeps on `WAITING` up to `PACER_HIWAIT_WINDOW` before `at`, then drops the
+/// `PRESENTING` lock and finishes the final window via high-resolution waitable timer.
 fn wait_for_deadline<'a>(
     guard: std::sync::MutexGuard<'a, Option<Presenting>>,
     at: Instant,
@@ -3689,16 +3691,14 @@ fn wait_for_deadline<'a>(
         return guard;
     }
     let remaining = at - now;
-    if remaining > PACER_SPIN_MARGIN {
+    if remaining > PACER_HIWAIT_WINDOW {
         return WAITING
-            .wait_timeout(guard, remaining - PACER_SPIN_MARGIN)
+            .wait_timeout(guard, remaining - PACER_HIWAIT_WINDOW)
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
     drop(guard);
-    while Instant::now() < at {
-        std::hint::spin_loop();
-    }
+    crate::hiwait::sleep_until(at);
     held(&PRESENTING)
 }
 

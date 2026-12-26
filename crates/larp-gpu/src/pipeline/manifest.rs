@@ -55,8 +55,26 @@ const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 107] = [
+const RUNTIME_ONLY: [&str; 125] = [
     "LARP_VRAM_RESERVE",
+    "LARP_KEPT_FLOOR_MB",
+    "LARP_TWIN_DEMOTE",
+    "LARP_CORE_POLICY",
+    "LARP_HIGH_RES_TIMER",
+    "LARP_MENU_FPS_CAP",
+    "LARP_DYNAMIC_GUARD",
+    "LARP_GUARD_FLOOR_FPS",
+    "LARP_SECONDARY_CULL",
+    "LARP_PLAY_LEAVES_OUT",
+    "LARP_RT_ICB_TUNE",
+    "LARP_RTGI_RAY_BUDGET",
+    "LARP_DEFER_BARRIERS",
+    "LARP_PSO_LRU",
+    "LARP_FG_BACKEND",
+    "LARP_RR",
+    "LARP_RR_PRESET",
+    "LARP_HDR",
+    "LARP_TRAINER",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -171,7 +189,7 @@ const RUNTIME_ONLY: [&str; 107] = [
     "LARP_ALLOW_PROXY_MODS",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 5] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_AUDIO_", "LARP_XMA_", "LARP_AMBIENT"];
+const RUNTIME_ONLY_PREFIXES: [&str; 6] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_AUDIO_", "LARP_XMA_", "LARP_AMBIENT", "LARP_PSO_LRU_"];
 /// Nor do these folders and files, which say where larp keeps or finds
 /// things outside the title's pipelines: its data, the blobs' folder (which
 /// is in the identity as the folder itself), captures, the input script,

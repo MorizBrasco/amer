@@ -5870,6 +5870,10 @@ public:
         UINT64 minTakenBytes,
         Allocation** pAllocation);
 
+    // larp: largest contiguous unused range across non-empty blocks whose
+    // currently taken bytes exceed `minTakenBytes`.
+    UINT64 MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes);
+
     void Free(Allocation* hAllocation);
 
     HRESULT CreateResource(
@@ -8788,6 +8792,36 @@ HRESULT BlockVector::AllocateDenser(
     return E_OUTOFMEMORY;
 }
 
+UINT64 BlockVector::MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    UINT64 maxUnused = 0;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        const NormalBlock* const pBlock = m_Blocks[i];
+        D3D12MA_ASSERT(pBlock);
+        if (pBlock->m_pMetadata->IsEmpty())
+        {
+            continue;
+        }
+        const UINT64 blockSize = pBlock->m_pMetadata->GetSize();
+        const UINT64 freeSize = pBlock->m_pMetadata->GetSumFreeSize();
+        const UINT64 blockTaken = blockSize >= freeSize ? (blockSize - freeSize) : 0;
+        if (blockTaken <= minTakenBytes)
+        {
+            continue;
+        }
+        DetailedStatistics blockStats;
+        ClearDetailedStatistics(blockStats);
+        pBlock->m_pMetadata->AddDetailedStatistics(blockStats);
+        if (blockStats.UnusedRangeSizeMax > maxUnused)
+        {
+            maxUnused = blockStats.UnusedRangeSizeMax;
+        }
+    }
+    return maxUnused;
+}
+
 void BlockVector::Free(Allocation* hAllocation)
 {
     NormalBlock* pBlockToDelete = NULL;
@@ -10276,6 +10310,17 @@ HRESULT Pool::AllocateDenser(
     const UINT64 alignment = pAllocInfo->Alignment ? pAllocInfo->Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     return bv->AllocateDenser(pAllocInfo->SizeInBytes, alignment, *pAllocDesc, excludeHeap, minTakenBytes, ppAllocation);
+}
+
+UINT64 Pool::MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes)
+{
+    BlockVector* const bv = m_Pimpl->GetBlockVector();
+    if (!bv)
+    {
+        return 0;
+    }
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return bv->MaxUnusedRangeInDenserBlocks(minTakenBytes);
 }
 
 void Pool::CalculateStatistics(DetailedStatistics* pStats)

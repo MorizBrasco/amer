@@ -1023,6 +1023,11 @@ public:
         UINT64 minTakenBytes,
         Allocation** ppAllocation);
 
+    // larp: largest contiguous unused range across non-empty blocks whose
+    // currently allocated bytes exceed `minTakenBytes` (destination blocks
+    // eligible for `AllocateDenser`).
+    UINT64 MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes);
+
     /** \brief Retrieves detailed statistics of the custom pool that are slower to calculate.
 
     \param[out] pStats %Statistics of the current pool.

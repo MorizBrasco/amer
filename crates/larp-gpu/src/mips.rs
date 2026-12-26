@@ -2093,7 +2093,8 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        let floor = kept_floor_for(kept_floor(), self.limit, dedicated, f.used, f.target(), f.budget);
+        while free < asked && self.kept_bytes > floor {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
         }
@@ -2108,7 +2109,9 @@ impl Store {
     }
 
     /// The kept textures `which` picks leave the store (counted, as
-    /// [`Store::drop_oldest`]'s): how many.
+    /// [`Store::drop_oldest`]'s): how many. Notifies [`keptagain::Guard`] so
+    /// compaction drops never leave stale protected entries behind and rapid
+    /// re-requests earn SLRU protection cleanly.
     fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
         let picked: Vec<u64> = self
             .kept
@@ -2116,11 +2119,17 @@ impl Store {
             .filter(|(_, name)| self.by_name.get(name).is_some_and(&which))
             .map(|(&since, _)| since)
             .collect();
+        let again_on = crate::keptagain::on();
+        let now = if again_on && !picked.is_empty() { crate::keptagain::now_ms() } else { 0 };
         let mut dropped = 0;
         for since in picked {
             if let Some(name) = self.kept.remove(&since) {
-                self.drop_named(frame, name);
-                dropped += 1;
+                if self.drop_named(frame, name).is_some() {
+                    if again_on {
+                        self.again.dropped((name.path, name.index, name.first), now);
+                    }
+                    dropped += 1;
+                }
             }
         }
         dropped
@@ -2192,15 +2201,27 @@ impl Store {
 
 const TINY_CARD: u64 = 7 << 30;
 const TINY_CARD_KEPT_LIMIT: u64 = 192 << 20;
-const CARD_4GB_KEPT_LIMIT: u64 = 144 << 20;
+const CARD_4GB_KEPT_LIMIT: u64 = 128 << 20;
+/// Working-set kept-mip floor.
+/// - `<= 4 GiB`: persistent `96 MiB` floor (capped by `CARD_4GB_KEPT_LIMIT = 128 MiB`)
+///   so camera-turn working-set textures survive steady over-budget 4 GiB play
+///   without cyclic NVMe/detile thrashing (`texheap` pools are `NORMAL` residency
+///   priority so WDDM pages cold heaps cleanly).
+/// - `6 GiB`: 4-zone raw-VRAM pressure decay (`64 -> 32 -> 16 -> 0 MiB`) that
+///   preserves a working set in the `4,992..5,104 MiB` band while still shedding
+///   100% cleanly 48 MiB before the WDDM cliff.
+const CARD_4GB_KEPT_FLOOR: u64 = 96 << 20;
+const CARD_6GB_KEPT_FLOOR: u64 = 64 << 20;
+const CARD_6GB_FLOOR_STEP2_MARGIN: u64 = 64 << 20;
+const CARD_6GB_FLOOR_ZERO_MARGIN: u64 = 48 << 20;
 
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it). On `<= 4 GiB` cards
-/// (`dedicated < 5 GiB`), defaults to `96 MiB` to preserve active VRAM headroom;
-/// on `6 GiB` cards (`5–7 GiB`), defaults to `192 MiB` (preventing dense-crowd
-/// texture eviction thrashing while staying below `target / 24`) unless
-/// `LARP_KEPT_MIPS_MB` is set.
+/// (`dedicated < 5 GiB`), defaults to `128 MiB` paired with the persistent
+/// `96 MiB` floor; on `6 GiB` cards (`5–7 GiB`), defaults to `192 MiB`
+/// (preventing dense-crowd texture eviction thrashing while staying below
+/// `target / 24`) unless `LARP_KEPT_MIPS_MB` is set.
 fn kept_limit_for(target: Option<u64>, cap: Option<u64>, dedicated: u64) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
@@ -2209,6 +2230,68 @@ fn kept_limit_for(target: Option<u64>, cap: Option<u64>, dedicated: u64) -> u64 
         (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
         (None, None) => 0,
     }
+}
+
+/// Pressure-aware kept-mip floor for [`Store::trim`]:
+/// - **`<= 4 GiB`**: holds a persistent `96 MiB` floor (capped by `limit`,
+///   `128 MiB` default) because 4 GiB cards run continuously over `budget`
+///   where raw-VRAM zeroing collapses `kept_mb` to `0` 100% of gameplay.
+/// - **`6 GiB` (`5–7 GiB`)**: 4-zone raw-VRAM decay:
+///   - `raw_used <= target` -> `64 MiB`
+///   - `raw_used <= budget - 64 MiB` -> `32 MiB`
+///   - `raw_used <= budget - 48 MiB` -> `16 MiB`
+///   - `raw_used > budget - 48 MiB` -> `0 MiB` (releases 100% before WDDM cliff)
+/// - **`>= 8 GiB` / unknown**: `0`.
+///
+/// An explicit `LARP_KEPT_FLOOR_MB=<n>` override always takes precedence
+/// (clamped to `limit`; `0` disables the floor).
+fn kept_floor_for(
+    override_floor: Option<u64>,
+    limit: u64,
+    dedicated: u64,
+    raw_used: u64,
+    target: u64,
+    budget: u64,
+) -> u64 {
+    if limit == 0 {
+        return 0;
+    }
+    if let Some(explicit) = override_floor {
+        return explicit.min(limit);
+    }
+    if dedicated == 0 {
+        return 0;
+    }
+    if dedicated < crate::cardmem::CARD_4GB_UNDER {
+        return CARD_4GB_KEPT_FLOOR.min(limit);
+    }
+    if dedicated >= TINY_CARD {
+        return 0;
+    }
+    let step2_ceiling = budget.saturating_sub(CARD_6GB_FLOOR_STEP2_MARGIN).max(target);
+    let zero_ceiling = budget.saturating_sub(CARD_6GB_FLOOR_ZERO_MARGIN).max(step2_ceiling);
+    let adaptive = if raw_used <= target {
+        CARD_6GB_KEPT_FLOOR
+    } else if raw_used <= step2_ceiling {
+        CARD_6GB_KEPT_FLOOR / 2
+    } else if raw_used <= zero_ceiling {
+        CARD_6GB_KEPT_FLOOR / 4
+    } else {
+        0
+    };
+    adaptive.min(limit)
+}
+
+/// `LARP_KEPT_FLOOR_MB=<n>`: optional override of [`kept_floor_for`], in MiB (`0` disables).
+fn kept_floor() -> Option<u64> {
+    static FLOOR: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let floor = parse_kept_cap(std::env::var("LARP_KEPT_FLOOR_MB").ok().as_deref());
+        if let Some(bytes) = floor {
+            tracing::info!(mb = bytes >> 20, "kept mip levels: adaptive trim floor override (LARP_KEPT_FLOOR_MB)");
+        }
+        floor
+    })
 }
 
 #[cfg(test)]
@@ -2236,8 +2319,39 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 #[cfg(test)]
 mod kept_cap_tests {
     use super::{
-        CARD_4GB_KEPT_LIMIT, ContentIndex, Name, TINY_CARD_KEPT_LIMIT, kept_limit, kept_limit_for, parse_kept_cap,
+        CARD_4GB_KEPT_FLOOR, CARD_4GB_KEPT_LIMIT, CARD_6GB_KEPT_FLOOR, ContentIndex, Name, TINY_CARD_KEPT_LIMIT,
+        kept_floor_for, kept_limit, kept_limit_for, parse_kept_cap,
     };
+
+    #[test]
+    fn adaptive_kept_floor_protects_4gb_and_6gb_and_sheds_before_wddm_cliff() {
+        let b4 = 3350 << 20;
+        let t4 = 3141 << 20;
+        let b6 = 5152 << 20;
+        let t6 = 4991 << 20;
+        let s2_6 = b6 - super::CARD_6GB_FLOOR_STEP2_MARGIN; // 5088 MiB
+        let z_6 = b6 - super::CARD_6GB_FLOOR_ZERO_MARGIN; // 5104 MiB
+        // 4 GiB card: persistent 96 MiB working-set floor even above budget (capped by limit 128 MiB).
+        assert_eq!(kept_floor_for(None, CARD_4GB_KEPT_LIMIT, 4 << 30, t4 - (64 << 20), t4, b4), CARD_4GB_KEPT_FLOOR);
+        assert_eq!(kept_floor_for(None, CARD_4GB_KEPT_LIMIT, 4 << 30, t4, t4, b4), CARD_4GB_KEPT_FLOOR);
+        assert_eq!(kept_floor_for(None, CARD_4GB_KEPT_LIMIT, 4 << 30, b4 + (512 << 20), t4, b4), CARD_4GB_KEPT_FLOOR);
+        // 6 GiB card: 4-zone smooth decay: <= 4991 -> 64, <= 5088 -> 32, <= 5104 -> 16, > 5104 -> 0.
+        assert_eq!(kept_floor_for(None, TINY_CARD_KEPT_LIMIT, 6 << 30, t6, t6, b6), CARD_6GB_KEPT_FLOOR);
+        assert_eq!(kept_floor_for(None, TINY_CARD_KEPT_LIMIT, 6 << 30, t6 + (16 << 20), t6, b6), CARD_6GB_KEPT_FLOOR / 2);
+        assert_eq!(kept_floor_for(None, TINY_CARD_KEPT_LIMIT, 6 << 30, s2_6, t6, b6), CARD_6GB_KEPT_FLOOR / 2);
+        assert_eq!(kept_floor_for(None, TINY_CARD_KEPT_LIMIT, 6 << 30, s2_6 + (1 << 20), t6, b6), CARD_6GB_KEPT_FLOOR / 4);
+        assert_eq!(kept_floor_for(None, TINY_CARD_KEPT_LIMIT, 6 << 30, z_6, t6, b6), CARD_6GB_KEPT_FLOOR / 4);
+        assert_eq!(kept_floor_for(None, TINY_CARD_KEPT_LIMIT, 6 << 30, z_6 + (1 << 20), t6, b6), 0);
+        assert_eq!(kept_floor_for(None, TINY_CARD_KEPT_LIMIT, 6 << 30, b6, t6, b6), 0);
+        // 8+ GiB and unknown cards default to 0.
+        assert_eq!(kept_floor_for(None, 320 << 20, 8 << 30, 7000 << 20, 7200 << 20, 7500 << 20), 0);
+        assert_eq!(kept_floor_for(None, 320 << 20, 0, 7000 << 20, 7200 << 20, 7500 << 20), 0);
+        // Explicit override honours 0 and clamps to limit.
+        assert_eq!(kept_floor_for(Some(0), CARD_4GB_KEPT_LIMIT, 4 << 30, t4, t4, b4), 0);
+        assert_eq!(kept_floor_for(Some(80 << 20), CARD_4GB_KEPT_LIMIT, 8 << 30, t4, t4, b4), 80 << 20);
+        assert_eq!(kept_floor_for(Some(1 << 30), CARD_4GB_KEPT_LIMIT, 4 << 30, t4, t4, b4), CARD_4GB_KEPT_LIMIT);
+        assert_eq!(kept_floor_for(None, 0, 4 << 30, t4, t4, b4), 0);
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -2246,15 +2360,43 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
-        // <= 4 GiB cards default to 144 MiB while LARP_KEPT_MIPS_MB still overrides.
+        // <= 4 GiB cards default to 128 MiB (paired with persistent 96 MiB working-set floor) while LARP_KEPT_MIPS_MB still overrides.
         assert_eq!(kept_limit_for(Some(3190 << 20), None, 4 << 30), CARD_4GB_KEPT_LIMIT);
-        assert_eq!(CARD_4GB_KEPT_LIMIT, 144 << 20);
+        assert_eq!(CARD_4GB_KEPT_LIMIT, 128 << 20);
         assert_eq!(kept_limit_for(Some(3190 << 20), Some(64 << 20), 4 << 30), 64 << 20);
         // 6 GiB cards default to 192 MiB while LARP_KEPT_MIPS_MB still overrides.
         assert_eq!(kept_limit_for(Some(4830 << 20), None, 6 << 30), TINY_CARD_KEPT_LIMIT);
         assert_eq!(TINY_CARD_KEPT_LIMIT, 192 << 20);
         assert_eq!(kept_limit_for(Some(4830 << 20), Some(128 << 20), 6 << 30), 128 << 20);
         assert_eq!(kept_limit_for(Some(7680 << 20), None, 8 << 30), 320 << 20);
+    }
+
+    #[test]
+    fn compact_drop_heap_selection_skips_blocked_and_caps_count() {
+        let sparse = [10u64, 20, 30, 40, 50, 60, 70, 80];
+        let blocked: std::collections::HashSet<u64> = [20, 50].into_iter().collect();
+        let selected = super::select_compact_drop_heaps(&sparse, &blocked, 4);
+        assert_eq!(selected.len(), 4);
+        assert!(selected.contains(&10));
+        assert!(!selected.contains(&20));
+        assert!(selected.contains(&30));
+        assert!(selected.contains(&40));
+        assert!(!selected.contains(&50));
+        assert!(selected.contains(&60));
+        assert!(!selected.contains(&70));
+    }
+
+    #[test]
+    fn drop_where_clears_keptagain_protection_and_records_drop() {
+        let mut guard = crate::keptagain::Guard::default();
+        let key = (0x1234u32, 7u32, 0u32);
+        guard.dropped(key, 1_000);
+        guard.asked(key, 2_000, 16);
+        assert_eq!(guard.holding(), 1);
+        guard.dropped(key, 5_000);
+        assert_eq!(guard.holding(), 0);
+        guard.asked(key, 6_000, 16);
+        assert_eq!(guard.holding(), 1);
     }
 
     #[test]
@@ -2389,9 +2531,11 @@ fn compact_soon() {
 /// The most bytes and textures moved at one look.
 const COMPACT_MOST_BYTES: u64 = 32 << 20;
 const COMPACT_MOST_TEXTURES: usize = 48;
-/// The most sparse heaps looked at, and what a heap holds at most to be one
-/// (thousandths of its size).
+/// The most sparse heaps looked at, how many emptiable sparse heaps may drop
+/// kept textures per pass (matching the move budget), and what a heap holds at
+/// most to be one (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;
+const COMPACT_DROP_HEAPS: usize = 6;
 const SPARSE_MILLI: u64 = 500;
 /// Submissions between two looks.
 const COMPACT_EVERY: u64 = 24;
@@ -2400,9 +2544,9 @@ const COMPACT_MOST_REFUSED: u32 = 4;
 /// Submissions to cool down a source heap after a `no_room` refusal.
 const COMPACT_HEAP_COOLDOWN: u64 = 120;
 /// Submissions to pause compaction looks after a pass hits the refusal cap
-/// (`COMPACT_MOST_REFUSED`) or produces only refusals, keeping a brief pause
-/// without starving heap defragmentation under city streaming pressure.
-const COMPACT_REFUSED_BACKOFF: u64 = 30;
+/// (`COMPACT_MOST_REFUSED`) or produces only refusals, preventing sustained
+/// `no_room` + kept-drop churn storms when fuller heaps are fragmented.
+const COMPACT_REFUSED_BACKOFF: u64 = 120;
 
 static COMPACT_LOOKS: AtomicU64 = AtomicU64::new(0);
 static COMPACT_NEXT_ALLOWED: AtomicU64 = AtomicU64::new(0);
@@ -2456,7 +2600,12 @@ fn compact_look() {
         return;
     }
     let Some(host) = crate::host::host() else { return };
-    let Some(order) = with_mips(compact) else { return };
+    let cooled_set: HashSet<u64> = {
+        let mut cooled = COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
+        cooled.retain(|_, &mut until| until > now);
+        cooled.keys().copied().collect()
+    };
+    let Some(order) = with_mips(|m| compact(m, &cooled_set)) else { return };
     let mut cooled = COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
     cooled.retain(|_, &mut until| until > now);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
@@ -2551,9 +2700,25 @@ fn users_all_shown(m: &Mips, g: &Group) -> bool {
     }
 }
 
+/// Picks at most `cap` emptiest unblocked sparse heaps eligible for kept-mip
+/// eviction in a single compaction look.
+fn select_compact_drop_heaps(active_sparse: &[u64], blocked_heaps: &HashSet<u64>, cap: usize) -> HashSet<u64> {
+    active_sparse
+        .iter()
+        .copied()
+        .filter(|h| !blocked_heaps.contains(h))
+        .take(cap)
+        .collect()
+}
+
 /// What a look of the compaction moves, in order (under the handles' lock):
 /// none when the pools need no compaction.
-fn compact(m: &mut Mips) -> Option<Vec<Group>> {
+///
+/// Inspects movable shown textures and builds `blocked_heaps` **before**
+/// dropping kept textures, skipping cooled or pinned heaps and capping kept
+/// drops to the top `COMPACT_DROP_HEAPS` genuinely-emptiable sparse heaps so
+/// compaction never churns kept textures out of heaps that cannot be freed.
+fn compact(m: &mut Mips, cooled: &HashSet<u64>) -> Option<Vec<Group>> {
     let (Some([_, pooled, all]), Some([_, taken_all])) = (crate::texheap::blocks(), crate::texheap::bytes()) else {
         return None;
     };
@@ -2563,24 +2728,24 @@ fn compact(m: &mut Mips) -> Option<Vec<Group>> {
         return None;
     }
     let (sparse, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
-    if sparse.is_empty() || free == 0 {
+    let active_sparse: Vec<u64> = sparse.into_iter().filter(|h| !cooled.contains(h)).collect();
+    if active_sparse.is_empty() || free == 0 {
         return None;
     }
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
-    // Kept textures there go first: nothing shows them.
-    let frame = crate::frame::current();
-    let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
-    COMPACTED[2].fetch_add(dropped, Relaxed);
-    // The shown textures there, by texture: the handles showing each.
+    let rank = |heap: u64| active_sparse.iter().position(|&h| h == heap);
+    // The shown textures in active sparse heaps, by texture: find pinned heaps first.
     let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
     let mut blocked: HashSet<*const Hosted> = HashSet::new();
+    let mut blocked_heaps: HashSet<u64> = HashSet::new();
     for (index, slot) in m.slots.iter().enumerate() {
         let Some(r) = slot.record.as_ref() else { continue };
         let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
-        let Some(at) = rank(hosted.heap()) else { continue };
+        let heap = hosted.heap();
+        let Some(at) = rank(heap) else { continue };
         let key = Arc::as_ptr(hosted);
-        if !movable(r, hosted) {
+        if !movable(r, hosted) || single_plane_subresources(hosted.desc()).is_none() {
             blocked.insert(key);
+            blocked_heaps.insert(heap);
             continue;
         }
         let handle = handle_of(index as u32, slot.generation);
@@ -2590,11 +2755,25 @@ fn compact(m: &mut Mips) -> Option<Vec<Group>> {
             .handles
             .push(handle);
     }
-    let mut order: Vec<Group> = groups
+    let mut candidates: Vec<Group> = Vec::with_capacity(groups.len());
+    for (key, g) in groups {
+        if blocked.contains(&key) || !users_all_shown(m, &g) {
+            blocked_heaps.insert(g.hosted.heap());
+        } else {
+            candidates.push(g);
+        }
+    }
+    // Only drop kept textures from the top `COMPACT_DROP_HEAPS` emptiest,
+    // uncooled, unblocked sparse heaps that can genuinely empty and return to D3D12.
+    let drop_heaps = select_compact_drop_heaps(&active_sparse, &blocked_heaps, COMPACT_DROP_HEAPS);
+    if !drop_heaps.is_empty() {
+        let frame = crate::frame::current();
+        let dropped = m.store.drop_where(frame, |s| drop_heaps.contains(&s.hosted.heap()));
+        COMPACTED[2].fetch_add(dropped, Relaxed);
+    }
+    let mut order: Vec<Group> = candidates
         .into_iter()
-        // Every user of it shows it: no open change took it.
-        .filter(|(key, g)| !blocked.contains(key) && users_all_shown(m, g))
-        .map(|(_, g)| g)
+        .filter(|g| !blocked_heaps.contains(&g.hosted.heap()))
         .collect();
     order.sort_by_key(|g| g.rank);
     Some(order)

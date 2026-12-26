@@ -3137,6 +3137,7 @@ pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
     }
+    crate::corepolicy::hint_frame_thread();
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
@@ -17369,6 +17370,7 @@ impl Meter {
         crate::hostmem::second();
         crate::placedrt::second();
         crate::keptagain::second();
+        crate::corepolicy::sweep_second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -19909,9 +19911,12 @@ impl Host {
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+            let result = Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
-            Some(false)
+            let result = Some(false);
+            drop(presenter);
+            crate::menucap::after_present();
+            result
         }
     }
 

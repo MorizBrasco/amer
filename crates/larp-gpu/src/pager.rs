@@ -228,9 +228,10 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 const AUTO_FLOOR: u64 = 2880 << 20;
 /// The least pool budget [`auto_stream_budget`] lowers the title's to on
 /// `<= 4 GiB` cards (`physical < 5 GiB`, typical WDDM budget ~3.3 GiB):
-/// 2,464 MiB avoids city pager refusal storms / slow texture pop-in while
-/// staying 416 MiB tighter than the 6–8 GiB floor (`2,880 MiB`).
-const AUTO_FLOOR_4GB: u64 = 2464 << 20;
+/// matches the proven v6.0.1 `2,880 MiB` floor so RAGE9 does not hit pager
+/// refusal storms or phone/map/autosave streaming stalls on 4 GB cards while
+/// `OVAT 1A`'s raw-VRAM brake protects against WDDM over-budget paging.
+const AUTO_FLOOR_4GB: u64 = 2880 << 20;
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
@@ -1469,9 +1470,27 @@ const ELASTIC_SHRINK_EVERY: u64 = 15;
 
 /// The elastic budget's next value: `budget` now, `base` and `most` its
 /// bounds, the pool's use `used`, refusals for the budget this frame,
-/// `calm` frames without any, and the card's use against its target.
-fn elastic_next(budget: u64, base: u64, most: u64, used: u64, refused: u64, calm: u64, card: u64, target: u64) -> u64 {
-    if refused > 0 && card + ELASTIC_STEP <= target && budget < most {
+/// `calm` frames without any, effective card use against `target`, and raw
+/// card use against `raw_cap` (hard brake preventing free-heap credit from
+/// pumping the streaming pool straight into the WDDM cliff).
+#[allow(clippy::too_many_arguments)]
+fn elastic_next_guarded(
+    budget: u64,
+    base: u64,
+    most: u64,
+    used: u64,
+    refused: u64,
+    calm: u64,
+    card: u64,
+    target: u64,
+    raw_card: u64,
+    raw_cap: u64,
+) -> u64 {
+    if refused > 0
+        && card + ELASTIC_STEP <= target
+        && raw_card + ELASTIC_STEP <= raw_cap
+        && budget < most
+    {
         return (budget + ELASTIC_STEP).min(most);
     }
     if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
@@ -1480,6 +1499,12 @@ fn elastic_next(budget: u64, base: u64, most: u64, used: u64, refused: u64, calm
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
     }
     budget
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn elastic_next(budget: u64, base: u64, most: u64, used: u64, refused: u64, calm: u64, card: u64, target: u64) -> u64 {
+    elastic_next_guarded(budget, base, most, used, refused, calm, card, target, card, target)
 }
 
 fn rescale_large_categories(dst: &mut [u64; CATEGORIES], orig: &[u64; CATEGORIES], target_pool: u64, own_pool: u64) {
@@ -1493,9 +1518,10 @@ fn rescale_large_categories(dst: &mut [u64; CATEGORIES], orig: &[u64; CATEGORIES
     }
 }
 
-/// One frame's step of the elastic budget (comment above), with the card's
-/// use and target: the new budget if it moved.
-pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
+/// One frame's step of the elastic budget (comment above), with effective
+/// card use against `target` and raw card use against `raw_cap`: the new
+/// budget if it moved.
+pub(crate) fn elastic_tick(card: u64, target: u64, raw_card: u64, raw_cap: u64) -> Option<u64> {
     let base = ELASTIC_BASE.load(Relaxed);
     if base == 0 || ARENA[1].load(Relaxed) == 0 {
         return None;
@@ -1509,7 +1535,8 @@ pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
     let (used, budget) = title_use();
-    let mut next = elastic_next(budget, base, ELASTIC_MOST.load(Relaxed), used, refused, calm, card, target);
+    let mut next =
+        elastic_next_guarded(budget, base, ELASTIC_MOST.load(Relaxed), used, refused, calm, card, target, raw_card, raw_cap);
     if next < budget {
         let cool = ELASTIC_SHRINK_COOL.fetch_add(1, Relaxed);
         if cool % ELASTIC_SHRINK_EVERY != 0 {
@@ -2018,6 +2045,23 @@ mod tests {
         assert_eq!(live[5], 16 * MIB);
         assert_eq!(live[6], 8 * MIB);
         assert_eq!(live[8], 1 * MIB);
+    }
+
+    #[test]
+    fn elastic_growth_stops_when_raw_vram_approaches_wddm_cliff() {
+        const MIB: u64 = 1 << 20;
+        let (base, most) = (2880 * MIB, 3968 * MIB);
+        let (budget, used) = (3136 * MIB, 3100 * MIB);
+        let elastic_cap = 5024 * MIB;
+        let raw_cap = 5056 * MIB;
+        assert_eq!(
+            elastic_next_guarded(budget, base, most, used, 10, 0, 4904 * MIB, elastic_cap, 4980 * MIB, raw_cap),
+            budget + ELASTIC_STEP
+        );
+        assert_eq!(
+            elastic_next_guarded(budget, base, most, used, 10, 0, 4950 * MIB, elastic_cap, 5030 * MIB, raw_cap),
+            budget
+        );
     }
 
     #[test]

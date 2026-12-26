@@ -150,20 +150,38 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
     }
 }
 
+/// Sets the WDDM residency priority of a batch of `ID3D12Heap`s in a single
+/// `ID3D12Device1::SetResidencyPriority` kernel call.
+pub(crate) fn set_heaps_batch(device: &ID3D12Device, heaps: &[ID3D12Heap], priority: Priority) {
+    if heaps.is_empty() || !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let pageables: Vec<ID3D12Pageable> = heaps.iter().filter_map(|h| h.cast::<ID3D12Pageable>().ok()).collect();
+    set_pageables_batch(device, &pageables, priority);
+}
+
 fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
+    set_pageables_batch(device, std::slice::from_ref(pageable), priority);
+}
+
+fn set_pageables_batch(device: &ID3D12Device, pageables: &[ID3D12Pageable], priority: Priority) {
+    if pageables.is_empty() {
+        return;
+    }
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
             tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
         }
         return;
     };
-    let objects = [Some(pageable.clone())];
-    let priorities = [priority.raw()];
-    // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.
-    let result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    let objects: Vec<Option<ID3D12Pageable>> = pageables.iter().map(|p| Some(p.clone())).collect();
+    let priorities = vec![priority.raw(); objects.len()];
+    let count = u32::try_from(objects.len()).unwrap_or(u32::MAX);
+    // SAFETY: `objects` and `priorities` have identical length `count` backed by live pageables.
+    let result = unsafe { device1.SetResidencyPriority(count, objects.as_ptr(), priorities.as_ptr()) };
     match result {
         Ok(()) => {
-            COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
+            COUNTS[priority.bucket()].fetch_add(u64::from(count), Ordering::Relaxed);
         }
         Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
             if SUPPORTED.swap(false, Ordering::Relaxed) {
@@ -174,7 +192,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
             COUNTS[3].fetch_add(1, Ordering::Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::debug!(error = %e, ?priority, "residency: SetResidencyPriority failed (said once)");
+                tracing::debug!(error = %e, ?priority, count, "residency: SetResidencyPriority failed (said once)");
             }
         }
     }

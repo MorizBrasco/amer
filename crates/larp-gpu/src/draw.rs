@@ -8306,7 +8306,13 @@ impl State {
         // Zero-GS rectangle pipelines expand counts `3 -> 6` directly into a
         // triangle list without VB expansion; GS rectangle pipelines draw the
         // title's 3 vertices as they are; others fall back to CPU VB expansion.
-        let rect_mode = self.rect_mode();
+        // Only query `rect_mode()` when `ready && self.topology == RECTANGLES`
+        // so non-rectangle draws never invoke `make::ready()` twice on one draw.
+        let rect_mode = if ready && self.topology == RECTANGLES {
+            self.rect_mode()
+        } else {
+            crate::pipeline::host::RectMode::None
+        };
         let cpu_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
         let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
         let ran = ready && (!cpu_rects || self.rectangles(list, vertices, first));
@@ -8644,7 +8650,13 @@ impl State {
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage or
         // expanded directly for zero-GS vertex replacements (which take no VB/IB).
-        let rect_mode = self.rect_mode();
+        // Guard `rect_mode()` to `self.topology == RECTANGLES` so non-rectangle
+        // draws never trigger a duplicate `make::ready()` call before `prepare()`.
+        let rect_mode = if self.topology == RECTANGLES {
+            self.rect_mode()
+        } else {
+            crate::pipeline::host::RectMode::None
+        };
         let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
         let lost = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
         if lost {

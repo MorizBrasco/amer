@@ -919,14 +919,31 @@ fn lod_say(said: &AtomicU8) -> bool {
 /// the next frame; from a thread's loop when that condition is not watched
 /// (no hook of it in this build).
 pub fn lod_scale_once() {
-    let want = LOD_WANT.load(Ordering::Relaxed);
-    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+    let guard = crate::sceneguard::tick_frame();
+    let base_want = LOD_WANT.load(Ordering::Relaxed);
+    let effective_want = if guard.lod_mult < 1.0 {
+        let base = if base_want != 0 {
+            f32::from_bits(base_want)
+        } else {
+            1.0
+        };
+        (base * guard.lod_mult)
+            .clamp(crate::sceneguard::MIN_SAFE_LOD_SCALE, 4.0)
+            .to_bits()
+    } else if base_want != 0 {
+        base_want
+    } else if guard.restore_default {
+        1.0_f32.to_bits()
+    } else {
+        0
+    };
+    let Some(was) = lod_hold(effective_want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
         return;
     };
-    if lod_say(&LOD_SAID) {
+    if base_want != 0 && guard.lod_mult >= 1.0 && lod_say(&LOD_SAID) {
         tracing::info!(
             "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
-            f32::from_bits(want),
+            f32::from_bits(effective_want),
             f32::from_bits(was)
         );
     }

@@ -416,11 +416,14 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
     // medium-sized 64-256 KiB textures can still compact cleanly.
     constexpr UINT64 MIN_HOLE[3] = {64ull << 10, 0, 16ull << 10};
     bool pool_viable[3] = {false, false, false};
+    const UINT64 min_dest_taken = (heaps->block * most) / 1000;
     for (int p : {0, 2}) {
         if (elsewhere[p] == 0 || max_free[p] < MIN_HOLE[p] || !heaps->pools[p]) continue;
-        D3D12MA::DetailedStatistics stats = {};
-        heaps->pools[p]->CalculateStatistics(&stats);
-        pool_viable[p] = stats.UnusedRangeSizeMax >= MIN_HOLE[p];
+        // Measure the largest contiguous unused range strictly inside denser
+        // destination blocks (`taken > block * most / 1000`) so large holes in
+        // sparse source heaps never masquerade as usable destination space.
+        const UINT64 max_hole = heaps->pools[p]->MaxUnusedRangeInDenserBlocks(min_dest_taken);
+        pool_viable[p] = max_hole >= MIN_HOLE[p];
     }
     std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) {
         return a.taken < b.taken;

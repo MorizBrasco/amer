@@ -1044,6 +1044,7 @@ pub(crate) fn sweep_lru(frame: u64) {
             p.queue_state.store(NOT_QUEUED, Ordering::Release);
             p.warmed.store(true, Ordering::Relaxed);
             p.world.store(false, Ordering::Relaxed);
+            p.dropped_once.store(false, Ordering::Relaxed);
             evicted_ptrs.push(Arc::as_ptr(&p) as usize);
             evicted_hps.push(hp);
         }
@@ -1143,6 +1144,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
             p.dropped_once.load(Ordering::Relaxed),
             pipeline_wait_budget(),
             quad_variant_waits(),
+            play_leaves_out(),
+            in_play(),
         ) {
             BudgetedWait::SkipQuadVariant => {
                 // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
@@ -1150,12 +1153,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
                 // this variant in the background. Spend 0 ms of the frame's wait
                 // budget so normal pipelines keep the full budget.
             }
+            BudgetedWait::LeaveOut => {
+                // Active gameplay past the post-phase grace window (`PLAY_AFTER_MS`):
+                // this non-lasting graphics pipeline already spent its budgeted wait
+                // on an earlier frame. Let background workers finish it without
+                // stalling the draw thread for multi-second cutscene/driver compiles.
+            }
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
                 if !p.made.is_resolved() {
                     // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
+                    // during world startup/reload the next ask waits in full so
+                    // one-time init draws never drop forever, while in steady
+                    // play (`play_leaves_out && in_play`) later frames leave it
+                    // out until workers finish.
                     p.dropped_once.store(true, Ordering::Relaxed);
                 }
             }
@@ -1177,6 +1188,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BudgetedWait {
     SkipQuadVariant,
+    LeaveOut,
     Wait(Duration),
     DefaultPath,
 }
@@ -1193,6 +1205,8 @@ fn budgeted_wait(
     dropped_once: bool,
     budget: Option<Duration>,
     quad_variant_waits: bool,
+    play_leaves_out: bool,
+    in_play: bool,
 ) -> BudgetedWait {
     if lasting {
         return BudgetedWait::DefaultPath;
@@ -1203,8 +1217,33 @@ fn budgeted_wait(
     match budget {
         Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
         Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(_) if !lasting && dropped_once && play_leaves_out && in_play => BudgetedWait::LeaveOut,
         _ => BudgetedWait::DefaultPath,
     }
+}
+
+/// `LARP_PLAY_LEAVES_OUT=1|0` (default ON): after the post-phase startup grace
+/// window ([`PLAY_AFTER_MS`]), non-lasting graphics pipelines that miss their
+/// first-frame wait budget are left out while workers finish them instead of
+/// stalling the draw thread for multi-second cutscene/material compiles.
+fn parse_play_leaves_out(raw: Option<&str>) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        _ => true,
+    }
+}
+
+fn play_leaves_out() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_play_leaves_out(std::env::var("LARP_PLAY_LEAVES_OUT").ok().as_deref());
+        tracing::info!(
+            on,
+            grace_s = PLAY_AFTER_MS / 1000,
+            "pipelines: non-lasting graphics pipelines leave out after budget miss in play (LARP_PLAY_LEAVES_OUT)"
+        );
+        on
+    })
 }
 
 /// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
@@ -2114,6 +2153,23 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
+/// Host ms when [`wait_until_all_made`] last finished (0 while not finished or
+/// while a reload is currently waiting in `wait_until_all_made`).
+static PHASES_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Grace period after render phases finish before non-lasting graphics draws
+/// stop falling back to unbounded `wait_for` after a budgeted-wait miss,
+/// preserving one-time startup/reload bakes (sky, lights, hair caches).
+const PLAY_AFTER_MS: u64 = 60_000;
+
+fn in_play_past_grace(phases_at_ms: u64, now_ms: u64) -> bool {
+    phases_at_ms != 0 && now_ms.saturating_sub(phases_at_ms) >= PLAY_AFTER_MS
+}
+
+fn in_play() -> bool {
+    in_play_past_grace(PHASES_AT_MS.load(Ordering::Relaxed), crate::host::now_ms())
+}
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -2134,12 +2190,14 @@ pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
+    PHASES_AT_MS.store(0, Ordering::Relaxed);
     AT_PHASES.store(true, Ordering::Relaxed);
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Relaxed);
+    PHASES_AT_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     crate::drivercache::world_ready();
     tracing::info!(
         queued_at_its_start = waiting,
@@ -2782,7 +2840,11 @@ fn workers() -> bool {
                             // Cleared however `make` ends: no stale maker
                             // for a waiter to raise.
                             let _making = Making::new(&p.maker, worker_id(i));
-                            p.make();
+                            if p.asked.load(Ordering::Relaxed) != u64::MAX {
+                                super::blobs::in_play(|| p.make());
+                            } else {
+                                p.make();
+                            }
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // Raised by a waiter: only the worker sets itself
@@ -3553,22 +3615,55 @@ mod tests {
         for lasting in [false, true] {
             for is_quad in [false, true] {
                 for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
+                    assert_eq!(
+                        budgeted_wait(lasting, is_quad, dropped_once, None, true, true, true),
+                        BudgetedWait::DefaultPath
+                    );
                 }
             }
         }
-        // Lasting pipelines keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
+        // Lasting pipelines keep the default wait path even in play.
+        assert_eq!(budgeted_wait(true, false, false, b, true, true, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, true, b, true, true, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, true, false, b, true, true, true), BudgetedWait::DefaultPath);
         // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
+        assert_eq!(budgeted_wait(false, true, false, b, true, true, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, true, b, true, true, true), BudgetedWait::SkipQuadVariant);
+        // During world startup/reload (`in_play == false`), normal non-lasting
+        // pipelines spend budget once, then fall back to DefaultPath.
         assert_eq!(
-            budgeted_wait(false, false, false, b, true),
+            budgeted_wait(false, false, false, b, true, true, false),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, true, b, true, true, false), BudgetedWait::DefaultPath);
+        // Past the post-phase grace window (`in_play == true`), a second ask
+        // leaves the draw out while workers finish instead of hard-freezing,
+        // unless LARP_PLAY_LEAVES_OUT=0 opts out.
+        assert_eq!(
+            budgeted_wait(false, false, false, b, true, true, true),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(budgeted_wait(false, false, true, b, true, true, true), BudgetedWait::LeaveOut);
+        assert_eq!(budgeted_wait(false, false, true, b, true, false, true), BudgetedWait::DefaultPath);
+    }
+
+    #[test]
+    fn play_leaves_out_env_and_grace_window_reset_cleanly() {
+        assert!(parse_play_leaves_out(None));
+        assert!(parse_play_leaves_out(Some("")));
+        assert!(parse_play_leaves_out(Some("1")));
+        assert!(parse_play_leaves_out(Some("on")));
+        assert!(!parse_play_leaves_out(Some("0")));
+        assert!(!parse_play_leaves_out(Some("off")));
+        assert!(!parse_play_leaves_out(Some("FALSE")));
+        assert!(!parse_play_leaves_out(Some(" no ")));
+
+        assert!(!in_play_past_grace(0, 1_000_000));
+        assert!(!in_play_past_grace(10_000, 10_000 + PLAY_AFTER_MS - 1));
+        assert!(in_play_past_grace(10_000, 10_000 + PLAY_AFTER_MS));
+        // Reload resets `phases_at_ms` to a newer timestamp; grace applies again.
+        assert!(!in_play_past_grace(500_000, 500_000 + PLAY_AFTER_MS - 1));
+        assert!(in_play_past_grace(500_000, 500_000 + PLAY_AFTER_MS));
     }
 
     #[test]
@@ -3585,16 +3680,22 @@ mod tests {
         let b = Some(Duration::from_millis(8));
         for budget in [None, b] {
             for dropped_once in [false, true] {
-                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
+                assert_eq!(
+                    budgeted_wait(false, true, dropped_once, budget, false, true, true),
+                    BudgetedWait::SkipQuadVariant
+                );
                 // A lasting variant (a bake target) keeps the default wait.
-                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
+                assert_eq!(
+                    budgeted_wait(true, true, dropped_once, budget, false, true, true),
+                    BudgetedWait::DefaultPath
+                );
             }
         }
         // Other pipelines are unchanged by it.
-        assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, false, false, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, false, None, false, true, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, false, None, false, true, true), BudgetedWait::DefaultPath);
         assert_eq!(
-            budgeted_wait(false, false, false, b, false),
+            budgeted_wait(false, false, false, b, false, true, true),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
     }
