@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
+// Per GNU GPL v3.0 (Sections 4, 5 & 7b), copies and forks must preserve this notice.
+//! Two-way hybrid CPU core policy (`LARP_CORE_POLICY`, default on).
+//!
+//! 1. **Background driver isolation**: discovers `"D3D Background Thread*"`
+//!    threads owned by this process using an exponential-backoff sweep, applies
+//!    Win11 EcoQoS (best-effort) + `THREAD_PRIORITY_BELOW_NORMAL` (Win 10 & 11),
+//!    and pins them to efficiency cores on hybrid CPUs so driver shader-compile
+//!    bursts do not preempt render threads on performance cores.
+//! 2. **Hot frame-thread protection**: explicitly clears EcoQoS throttling on
+//!    AMER's frame/pacer threads (`hint_frame_thread`) without overriding
+//!    `larp-hle`'s existing affinity placement.
+
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::SystemInformation::{
+    GetLogicalProcessorInformationEx, PROCESSOR_RELATIONSHIP, RelationProcessorCore,
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, GetCurrentThread, OpenThread, SetThreadAffinityMask, SetThreadInformation,
+    SetThreadPriority, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+    THREAD_PRIORITY_BELOW_NORMAL, THREAD_SET_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    ThreadPowerThrottling,
+};
+
+const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+const MAX_BACKOFF_SECS: u64 = 30;
+const INITIAL_BACKOFF_SECS: u64 = 1;
+const REDISCOVERY_BACKOFF_SECS: u64 = 2;
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct THREADENTRY32 {
+    dwSize: u32,
+    cntUsage: u32,
+    th32ThreadID: u32,
+    th32OwnerProcessID: u32,
+    tpBasePri: i32,
+    tpDeltaPri: i32,
+    dwFlags: u32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> HANDLE;
+    fn Thread32First(snapshot: HANDLE, entry: *mut THREADENTRY32) -> i32;
+    fn Thread32Next(snapshot: HANDLE, entry: *mut THREADENTRY32) -> i32;
+}
+
+/// RAII Win32 handle wrapper guaranteeing `CloseHandle` on every exit path.
+struct OwnedHandle(HANDLE);
+
+impl OwnedHandle {
+    fn new(raw: HANDLE) -> Option<Self> {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: valid handle owned exclusively by this guard.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// CPU core topology summary for group 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Topology {
+    is_hybrid: bool,
+    p_mask: usize,
+    e_mask: usize,
+}
+
+/// Classifies `(efficiency_class, logical_mask)` pairs into P-core and E-core
+/// masks. Homogeneous CPUs (single efficiency class) yield `is_hybrid = false`
+/// and zero masks so affinity is never restricted on uniform architectures.
+fn classify_cores(cores: &[(u8, usize)]) -> Topology {
+    if cores.is_empty() {
+        return Topology {
+            is_hybrid: false,
+            p_mask: 0,
+            e_mask: 0,
+        };
+    }
+    let min_class = cores.iter().map(|&(c, _)| c).min().unwrap_or(0);
+    let max_class = cores.iter().map(|&(c, _)| c).max().unwrap_or(0);
+    if min_class == max_class {
+        return Topology {
+            is_hybrid: false,
+            p_mask: 0,
+            e_mask: 0,
+        };
+    }
+    let mut p_mask = 0usize;
+    let mut e_mask = 0usize;
+    for &(class, mask) in cores {
+        if class == max_class {
+            p_mask |= mask;
+        } else if class == min_class {
+            e_mask |= mask;
+        }
+    }
+    Topology {
+        is_hybrid: p_mask != 0 && e_mask != 0,
+        p_mask,
+        e_mask,
+    }
+}
+
+/// Parses variable-length `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` records
+/// using each record's 8-byte header (`Relationship` + `Size`) rather than the
+/// full union size, so trailing 48-byte `RelationProcessorCore` entries are
+/// never dropped or read past the buffer end.
+fn parse_processor_core_records(buf: &[u8]) -> Vec<(u8, usize)> {
+    const HEADER_SIZE: usize = 8;
+    let proc_min = HEADER_SIZE + std::mem::size_of::<PROCESSOR_RELATIONSHIP>();
+    let mut cores = Vec::new();
+    let mut offset = 0usize;
+    while offset + HEADER_SIZE <= buf.len() {
+        let rel = i32::from_ne_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]]);
+        let step = u32::from_ne_bytes([
+            buf[offset + 4],
+            buf[offset + 5],
+            buf[offset + 6],
+            buf[offset + 7],
+        ]) as usize;
+        if step < HEADER_SIZE || offset + step > buf.len() {
+            break;
+        }
+        if rel == RelationProcessorCore && step >= proc_min {
+            // SAFETY: `offset + HEADER_SIZE + size_of::<PROCESSOR_RELATIONSHIP>() <= offset + step <= buf.len()`.
+            let proc = unsafe {
+                std::ptr::read_unaligned(
+                    buf.as_ptr()
+                        .add(offset + HEADER_SIZE)
+                        .cast::<PROCESSOR_RELATIONSHIP>(),
+                )
+            };
+            if proc.GroupCount >= 1 && proc.GroupMask[0].Group == 0 {
+                cores.push((proc.EfficiencyClass, proc.GroupMask[0].Mask));
+            }
+        }
+        offset += step;
+    }
+    cores
+}
+
+fn query_topology() -> Topology {
+    let mut len: u32 = 0;
+    // SAFETY: size query with null buffer and valid length pointer.
+    unsafe {
+        GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut len);
+    }
+    if len == 0 {
+        return Topology {
+            is_hybrid: false,
+            p_mask: 0,
+            e_mask: 0,
+        };
+    }
+    let mut buf = vec![0u8; len as usize];
+    // SAFETY: buffer is sized to `len` bytes as requested by the first call.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            buf.as_mut_ptr().cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+            &mut len,
+        )
+    };
+    if ok == 0 {
+        return Topology {
+            is_hybrid: false,
+            p_mask: 0,
+            e_mask: 0,
+        };
+    }
+    let total = (len as usize).min(buf.len());
+    let cores = parse_processor_core_records(&buf[..total]);
+    classify_cores(&cores)
+}
+
+fn topology() -> Topology {
+    static TOPO: OnceLock<Topology> = OnceLock::new();
+    *TOPO.get_or_init(|| {
+        let topo = query_topology();
+        tracing::info!(
+            hybrid = topo.is_hybrid,
+            p_mask = format_args!("{:#x}", topo.p_mask),
+            e_mask = format_args!("{:#x}", topo.e_mask),
+            "corepolicy: detected CPU topology"
+        );
+        topo
+    })
+}
+
+fn parse_enabled(value: Option<&str>) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        _ => true,
+    }
+}
+
+fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("LARP_CORE_POLICY").ok();
+        parse_enabled(val.as_deref())
+    })
+}
+
+fn is_d3d_background_thread(name: &str) -> bool {
+    name.len() >= 21 && name[..21].eq_ignore_ascii_case("D3D Background Thread")
+}
+
+fn next_backoff_secs(current: u64, found_new: bool) -> u64 {
+    if found_new {
+        REDISCOVERY_BACKOFF_SECS
+    } else {
+        current.saturating_mul(2).clamp(INITIAL_BACKOFF_SECS, MAX_BACKOFF_SECS)
+    }
+}
+
+/// Applies Win11 EcoQoS (when supported), below-normal priority, and optional
+/// E-core affinity pinning to a single background driver thread.
+fn demote_background_thread(tid: u32, e_mask: usize) -> bool {
+    // SAFETY: opens target thread with minimal set-information rights; RAII closes it.
+    let Some(handle) = OwnedHandle::new(unsafe {
+        OpenThread(THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, tid)
+    }) else {
+        return false;
+    };
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    // SAFETY: valid handle and initialized `THREAD_POWER_THROTTLING_STATE`;
+    // gracefully ignored on Windows 10 where EcoQoS is unsupported.
+    unsafe {
+        let _ = SetThreadInformation(
+            handle.raw(),
+            ThreadPowerThrottling,
+            (&raw const state).cast::<c_void>(),
+            std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        );
+        let _ = SetThreadPriority(handle.raw(), THREAD_PRIORITY_BELOW_NORMAL);
+        if e_mask != 0 {
+            let _ = SetThreadAffinityMask(handle.raw(), e_mask);
+        }
+    }
+    true
+}
+
+/// Disables EcoQoS throttling on the current hot frame/pacer thread so Windows 11
+/// Thread Director keeps it on performance cores without altering affinity.
+pub(crate) fn hint_frame_thread() {
+    if !enabled() {
+        return;
+    }
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: pseudo-handle for current thread and valid state struct.
+    unsafe {
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast::<c_void>(),
+            std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+struct SweepState {
+    configured: HashSet<u32>,
+    backoff_secs: u64,
+}
+
+static SWEEP: OnceLock<Mutex<SweepState>> = OnceLock::new();
+static NEXT_SWEEP_TICK: AtomicU64 = AtomicU64::new(0);
+static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Called once per second from the host's 1-second housekeeping tick.
+/// Uses exponential backoff so steady-state gameplay incurs zero snapshot syscalls.
+pub(crate) fn sweep_second() {
+    if !enabled() {
+        return;
+    }
+    let tick = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
+    let next = NEXT_SWEEP_TICK.load(Ordering::Relaxed);
+    if tick < next {
+        return;
+    }
+    let topo = topology();
+    let e_mask = if topo.is_hybrid { topo.e_mask } else { 0 };
+    // SAFETY: process ID query + toolhelp snapshot guarded by RAII `OwnedHandle`.
+    let pid = unsafe { GetCurrentProcessId() };
+    let Some(snap) = OwnedHandle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else {
+        NEXT_SWEEP_TICK.store(tick + MAX_BACKOFF_SECS, Ordering::Relaxed);
+        return;
+    };
+    let mut live = Vec::new();
+    let mut entry = THREADENTRY32 {
+        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+        cntUsage: 0,
+        th32ThreadID: 0,
+        th32OwnerProcessID: 0,
+        tpBasePri: 0,
+        tpDeltaPri: 0,
+        dwFlags: 0,
+    };
+    // SAFETY: `entry.dwSize` is initialized and `snap` is a valid snapshot handle.
+    if unsafe { Thread32First(snap.raw(), &mut entry) } != 0 {
+        loop {
+            if entry.th32OwnerProcessID == pid {
+                live.push(entry.th32ThreadID);
+            }
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            if unsafe { Thread32Next(snap.raw(), &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    drop(snap);
+
+    let mutex = SWEEP.get_or_init(|| {
+        Mutex::new(SweepState {
+            configured: HashSet::new(),
+            backoff_secs: INITIAL_BACKOFF_SECS,
+        })
+    });
+    let mut state = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let live_set: HashSet<u32> = live.iter().copied().collect();
+    state.configured.retain(|tid| live_set.contains(tid));
+
+    let mut newly_isolated = 0u32;
+    for tid in live {
+        if state.configured.contains(&tid) {
+            continue;
+        }
+        let name = crate::stall::name_of(tid);
+        if is_d3d_background_thread(&name) && demote_background_thread(tid, e_mask) {
+            state.configured.insert(tid);
+            newly_isolated += 1;
+        }
+    }
+    if newly_isolated > 0 {
+        tracing::info!(
+            newly_isolated,
+            total = state.configured.len(),
+            e_core_pin = e_mask != 0,
+            "corepolicy: isolated D3D background driver threads"
+        );
+    }
+    state.backoff_secs = next_backoff_secs(state.backoff_secs, newly_isolated > 0);
+    NEXT_SWEEP_TICK.store(tick + state.backoff_secs, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_cores_detects_hybrid_and_homogeneous() {
+        // 6 P-cores (class 1, HT pairs) + 4 E-cores (class 0) like i7-13620H.
+        let hybrid = [
+            (1, 0b0000_0000_0000_0011),
+            (1, 0b0000_0000_0000_1100),
+            (0, 0b0001_0000_0000_0000),
+            (0, 0b0010_0000_0000_0000),
+        ];
+        let t = classify_cores(&hybrid);
+        assert!(t.is_hybrid);
+        assert_eq!(t.p_mask, 0b0000_0000_0000_1111);
+        assert_eq!(t.e_mask, 0b0011_0000_0000_0000);
+
+        // Uniform 4-core CPU (all class 0): must NOT pin affinity.
+        let uniform = [(0, 0b0001), (0, 0b0010), (0, 0b0100), (0, 0b1000)];
+        let u = classify_cores(&uniform);
+        assert!(!u.is_hybrid);
+        assert_eq!(u.p_mask, 0);
+        assert_eq!(u.e_mask, 0);
+    }
+
+    #[test]
+    fn background_thread_matcher_is_precise() {
+        assert!(is_d3d_background_thread("D3D Background Thread 0"));
+        assert!(is_d3d_background_thread("d3d background thread"));
+        assert!(!is_d3d_background_thread("D3D12 Render Thread"));
+        assert!(!is_d3d_background_thread(""));
+    }
+
+    #[test]
+    fn backoff_schedule_grows_and_resets_cleanly() {
+        assert_eq!(next_backoff_secs(1, false), 2);
+        assert_eq!(next_backoff_secs(2, false), 4);
+        assert_eq!(next_backoff_secs(16, false), 30);
+        assert_eq!(next_backoff_secs(30, false), 30);
+        assert_eq!(next_backoff_secs(30, true), 2);
+    }
+
+    #[test]
+    fn env_policy_parsing() {
+        assert!(parse_enabled(None));
+        assert!(parse_enabled(Some("1")));
+        assert!(parse_enabled(Some("on")));
+        assert!(!parse_enabled(Some("0")));
+        assert!(!parse_enabled(Some("off")));
+        assert!(!parse_enabled(Some("FALSE")));
+    }
+
+    #[test]
+    fn parse_processor_core_records_keeps_trailing_48_byte_ecore() {
+        let rec_size = 8 + std::mem::size_of::<PROCESSOR_RELATIONSHIP>();
+        let mut buf = Vec::new();
+        // 6 P-cores (bits 0..11 = 0xfff) + 4 E-cores (bits 12..15 = 0xf000)
+        let specs: &[(u8, usize)] = &[
+            (1, 0b0000_0000_0000_0011),
+            (1, 0b0000_0000_0000_1100),
+            (1, 0b0000_0000_0011_0000),
+            (1, 0b0000_0000_1100_0000),
+            (1, 0b0000_0011_0000_0000),
+            (1, 0b0000_1100_0000_0000),
+            (0, 0x1000),
+            (0, 0x2000),
+            (0, 0x4000),
+            (0, 0x8000),
+        ];
+        for &(eff, mask) in specs {
+            buf.extend_from_slice(&RelationProcessorCore.to_ne_bytes());
+            buf.extend_from_slice(&(rec_size as u32).to_ne_bytes());
+            let mut proc: PROCESSOR_RELATIONSHIP = unsafe { std::mem::zeroed() };
+            proc.EfficiencyClass = eff;
+            proc.GroupCount = 1;
+            proc.GroupMask[0].Group = 0;
+            proc.GroupMask[0].Mask = mask;
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&raw const proc).cast::<u8>(),
+                    std::mem::size_of::<PROCESSOR_RELATIONSHIP>(),
+                )
+            };
+            buf.extend_from_slice(bytes);
+        }
+        let cores = parse_processor_core_records(&buf);
+        let topo = classify_cores(&cores);
+        assert!(topo.is_hybrid);
+        assert_eq!(topo.p_mask, 0x0fff);
+        assert_eq!(topo.e_mask, 0xf000);
+    }
+
+    #[test]
+    fn live_host_topology_has_non_zero_cores_when_hybrid() {
+        let topo = query_topology();
+        if topo.is_hybrid {
+            assert_ne!(topo.p_mask, 0);
+            assert_ne!(topo.e_mask, 0);
+            // On hybrid CPUs with 4+ E-cores, all trailing E-cores must be present.
+            assert_eq!(topo.p_mask & topo.e_mask, 0);
+        }
+    }
+}

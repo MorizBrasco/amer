@@ -328,7 +328,7 @@ fn stacks(why: &str) {
 }
 
 /// The name a thread was given (`SetThreadDescription`), if any.
-fn name_of(thread: u32) -> String {
+pub(crate) fn name_of(thread: u32) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
     // SAFETY: a handle opened and closed here; the description is the

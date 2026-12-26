@@ -3137,6 +3137,7 @@ pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
     }
+    crate::corepolicy::hint_frame_thread();
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
@@ -5041,25 +5042,62 @@ fn record_twin_copy(
             PlacedFootprint: *row,
         },
     };
-    let (common, source, dest) = (
-        D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_STATE_COPY_SOURCE,
-        D3D12_RESOURCE_STATE_COPY_DEST,
-    );
-    // SAFETY: an open list and live resources; the buffer was made as big
-    // as these footprints, and rests in the common state between copies.
-    unsafe {
-        list.ResourceBarrier(&[transition(through, common, dest)]);
-        for (i, row) in rows.iter().enumerate() {
-            let index = first_from + i as u32;
-            list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
+    // `through` is created in COMMON and never touched by legacy transitions
+    // elsewhere: under Enhanced Barriers (ID3D12GraphicsCommandList7) it only
+    // needs narrow SYNC_COPY buffer barriers (zero COMMON/SYNC_ALL drains).
+    let enhanced_copy = twin.enhanced && list.cast::<ID3D12GraphicsCommandList7>().is_ok();
+    if enhanced_copy {
+        // SAFETY: an open list and live resources; `through` holds all footprints.
+        unsafe {
+            for (i, row) in rows.iter().enumerate() {
+                let index = first_from + i as u32;
+                list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
+            }
         }
-        list.ResourceBarrier(&[transition(through, dest, source)]);
-        for (i, row) in rows.iter().enumerate() {
-            let index = first_to + i as u32;
-            list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
+        crate::barriers::record_buffers(
+            list,
+            &[crate::barriers::Buffer::of(
+                through,
+                [crate::barriers::SYNC_COPY, crate::barriers::SYNC_COPY],
+                [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COPY_SOURCE],
+            )],
+        );
+        // SAFETY: as above.
+        unsafe {
+            for (i, row) in rows.iter().enumerate() {
+                let index = first_to + i as u32;
+                list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
+            }
         }
-        list.ResourceBarrier(&[transition(through, source, common)]);
+        crate::barriers::record_buffers(
+            list,
+            &[crate::barriers::Buffer::of(
+                through,
+                [crate::barriers::SYNC_COPY, crate::barriers::SYNC_COPY],
+                [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COPY_DEST],
+            )],
+        );
+    } else {
+        let (common, source, dest) = (
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        // SAFETY: an open list and live resources; the buffer was made as big
+        // as these footprints, and rests in the common state between copies.
+        unsafe {
+            list.ResourceBarrier(&[transition(through, common, dest)]);
+            for (i, row) in rows.iter().enumerate() {
+                let index = first_from + i as u32;
+                list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
+            }
+            list.ResourceBarrier(&[transition(through, dest, source)]);
+            for (i, row) in rows.iter().enumerate() {
+                let index = first_to + i as u32;
+                list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
+            }
+            list.ResourceBarrier(&[transition(through, source, common)]);
+        }
     }
 }
 
@@ -14418,7 +14456,7 @@ impl HostList {
     /// Behind a barrier of the title's that takes the subresources `sub`
     /// of depth texture `depth` into UNORDERED_ACCESS: its twin, which the
     /// shaders write and read from here, is given what the texture holds.
-    pub(crate) fn twin_in(
+    fn twin_in_checked(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
@@ -14432,28 +14470,48 @@ impl HostList {
 
     /// Ahead of a barrier of the title's that takes the subresources `sub`
     /// of depth texture `depth` out of UNORDERED_ACCESS: the texture is
-    /// given what the shaders wrote to its twin. A depth plane's twin is
-    /// drawn into the plane by a pass ([`record_plane_pass`]), outside the
-    /// title's occlusion queries, the whole texture taken to
-    /// DEPTH_STENCIL_WRITE for it and back; the pass leaves the list with
-    /// its own state, which the next draw or dispatch replaces with the
-    /// title's before it sets anything ([`HostList::pass_state_left`]).
+    /// given what the shaders wrote to its twin (skipping planes that never
+    /// had a shader UAV created). A depth plane's twin is drawn into the plane
+    /// by a pass ([`record_plane_pass`]), outside the title's occlusion
+    /// queries, transitioning directly to `fused_after` when provided.
     pub(crate) fn twin_out(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
+        fused_after: Option<(u32, u32, u32)>,
     ) {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        if !self.twin_copy(depth, twin, sub, false) {
+        let do_colour = twin.has_colour_uav();
+        let do_plane = twin.has_plane_uav();
+        if !do_colour && !do_plane {
             return;
         }
-        #[cfg(feature = "diagnostics")]
-        crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+        if do_colour {
+            if !self.twin_copy(depth, twin, sub, false) {
+                return;
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+        } else {
+            if twin.through.is_some() && sub != crate::barriers::WHOLE {
+                return;
+            }
+            self.holds_twin(twin);
+            self.mark_dirty(DIRTY_NAMED);
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            crate::cardzones::own(self, "layer: depth textures and their twins");
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+        }
+        if !do_plane {
+            return;
+        }
         let Some(plane) = &twin.plane else { return };
         crate::query::outside(self, || {
-            let [write, back] = crate::barriers::depth_written(depth);
+            let [write, back] = crate::barriers::depth_written_to(depth, fused_after);
             if twin.enhanced {
                 let [plane_to, plane_back] = crate::barriers::around(
                     &plane.texture,
@@ -14477,29 +14535,35 @@ impl HostList {
 
     /// Batched variant of [`HostList::twin_in`] for a single title `Barrier()`
     /// call containing multiple depth->UAV transitions: when >1 distinct enhanced
-    /// twins are present, emits one `to` barrier call -> all copies -> one `back`
+    /// twins need a copy, emits one `to` barrier call -> all copies -> one `back`
     /// barrier call so the GPU can overlap them without serializing between copies.
     pub(crate) fn twins_in(
         &self,
         copies: &[std::sync::Arc<crate::resource::HostTexture>],
         twins: &[(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])],
     ) {
-        let count = twins.iter().filter(|t| t.0).count();
-        if count <= 1 {
-            for (_, at, twin, sub) in twins.iter().filter(|t| t.0) {
-                self.twin_in(&copies[*at], twin, *sub);
-            }
+        let active: Vec<(usize, &std::sync::Arc<crate::resource::Twin>, [u32; 6])> = twins
+            .iter()
+            .filter(|t| t.0 && t.2.should_copy_in())
+            .map(|&(_, at, ref twin, sub)| (at, twin, sub))
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        if active.len() == 1 {
+            let (at, twin, sub) = active[0];
+            self.twin_in_checked(&copies[at], twin, sub);
             return;
         }
         let mut can_batch = true;
-        let mut seen_twins: Vec<usize> = Vec::with_capacity(count);
-        let mut seen_depths: Vec<usize> = Vec::with_capacity(count);
-        for (_, at, twin, sub) in twins.iter().filter(|t| t.0) {
-            let depth = &copies[*at];
+        let mut seen_twins: Vec<usize> = Vec::with_capacity(active.len());
+        let mut seen_depths: Vec<usize> = Vec::with_capacity(active.len());
+        for &(at, twin, sub) in &active {
+            let depth = &copies[at];
             let t_ptr = std::sync::Arc::as_ptr(twin) as usize;
             let d_ptr = std::sync::Arc::as_ptr(depth) as usize;
             if !twin.enhanced
-                || (twin.through.is_some() && *sub != crate::barriers::WHOLE)
+                || (twin.through.is_some() && sub != crate::barriers::WHOLE)
                 || seen_twins.contains(&t_ptr)
                 || seen_depths.contains(&d_ptr)
             {
@@ -14510,14 +14574,17 @@ impl HostList {
             seen_depths.push(d_ptr);
         }
         if !can_batch {
-            for (_, at, twin, sub) in twins.iter().filter(|t| t.0) {
-                self.twin_in(&copies[*at], twin, *sub);
+            for &(at, twin, sub) in &active {
+                if self.twin_copy(&copies[at], twin, sub, true) {
+                    #[cfg(feature = "diagnostics")]
+                    crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
+                }
             }
             return;
         }
-        let mut to_barriers = Vec::with_capacity(count);
-        let mut back_barriers = Vec::with_capacity(count);
-        for (_, _, twin, _) in twins.iter().filter(|t| t.0) {
+        let mut to_barriers = Vec::with_capacity(active.len());
+        let mut back_barriers = Vec::with_capacity(active.len());
+        for &(_, twin, _) in &active {
             self.holds_twin(twin);
             let [to, back] = crate::barriers::around(
                 &twin.colour.texture,
@@ -14530,38 +14597,54 @@ impl HostList {
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         crate::barriers::record_textures(&self.list, &to_barriers);
-        for (_, at, twin, sub) in twins.iter().filter(|t| t.0) {
-            record_twin_copy(&self.list, &copies[*at], twin, *sub, true);
+        for &(at, twin, sub) in &active {
+            record_twin_copy(&self.list, &copies[at], twin, sub, true);
         }
         crate::barriers::record_textures(&self.list, &back_barriers);
         #[cfg(feature = "diagnostics")]
-        crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, count as u64);
+        crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, active.len() as u64);
     }
 
     /// Batched variant of [`HostList::twin_out`] for a single title `Barrier()`
-    /// call containing multiple UAV->depth transitions: batches enhanced `to`/`back`
-    /// copy barriers and any trailing `record_plane_pass` barriers across distinct twins.
+    /// call containing multiple UAV->depth transitions: skips unused planes,
+    /// batches enhanced `to`/`back` copy barriers and any trailing
+    /// `record_plane_pass` barriers across distinct twins, and fuses post-pass
+    /// depth transitions directly into `fused_after`.
     pub(crate) fn twins_out(
         &self,
         copies: &[std::sync::Arc<crate::resource::HostTexture>],
         twins: &[(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])],
+        fused_after: &[Option<(u32, u32, u32)>],
     ) {
-        let count = twins.iter().filter(|t| !t.0).count();
-        if count <= 1 {
-            for (_, at, twin, sub) in twins.iter().filter(|t| !t.0) {
-                self.twin_out(&copies[*at], twin, *sub);
-            }
+        let active: Vec<(usize, usize, &std::sync::Arc<crate::resource::Twin>, [u32; 6], bool, bool)> = twins
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &(is_in, at, ref twin, sub))| {
+                if is_in {
+                    return None;
+                }
+                let do_colour = twin.has_colour_uav();
+                let do_plane = twin.has_plane_uav();
+                (do_colour || do_plane).then_some((idx, at, twin, sub, do_colour, do_plane))
+            })
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        if active.len() == 1 {
+            let (idx, at, twin, sub, _, _) = active[0];
+            self.twin_out(&copies[at], twin, sub, fused_after.get(idx).copied().flatten());
             return;
         }
         let mut can_batch = true;
-        let mut seen_twins: Vec<usize> = Vec::with_capacity(count);
-        let mut seen_depths: Vec<usize> = Vec::with_capacity(count);
-        for (_, at, twin, sub) in twins.iter().filter(|t| !t.0) {
-            let depth = &copies[*at];
+        let mut seen_twins: Vec<usize> = Vec::with_capacity(active.len());
+        let mut seen_depths: Vec<usize> = Vec::with_capacity(active.len());
+        for &(_, at, twin, sub, _, _) in &active {
+            let depth = &copies[at];
             let t_ptr = std::sync::Arc::as_ptr(twin) as usize;
             let d_ptr = std::sync::Arc::as_ptr(depth) as usize;
             if !twin.enhanced
-                || (twin.through.is_some() && *sub != crate::barriers::WHOLE)
+                || (twin.through.is_some() && sub != crate::barriers::WHOLE)
                 || seen_twins.contains(&t_ptr)
                 || seen_depths.contains(&d_ptr)
             {
@@ -14572,51 +14655,63 @@ impl HostList {
             seen_depths.push(d_ptr);
         }
         if !can_batch {
-            for (_, at, twin, sub) in twins.iter().filter(|t| !t.0) {
-                self.twin_out(&copies[*at], twin, *sub);
+            for &(idx, at, twin, sub, _, _) in &active {
+                self.twin_out(&copies[at], twin, sub, fused_after.get(idx).copied().flatten());
             }
             return;
         }
         self.mark_dirty(DIRTY_NAMED);
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            for (_, at, twin, _) in twins.iter().filter(|t| !t.0) {
-                let depth = &copies[*at];
+            for &(_, at, twin, _, _, _) in &active {
+                let depth = &copies[at];
                 self.holds_twin(twin);
                 named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
             }
         }
-        let mut to_barriers = Vec::with_capacity(count);
-        let mut back_barriers = Vec::with_capacity(count);
+        let mut to_barriers = Vec::with_capacity(active.len());
+        let mut back_barriers = Vec::with_capacity(active.len());
         let mut has_plane = false;
-        for (_, _, twin, _) in twins.iter().filter(|t| !t.0) {
-            if twin.plane.is_some() {
+        for &(_, _, twin, _, do_colour, do_plane) in &active {
+            if do_plane && twin.plane.is_some() {
                 has_plane = true;
             }
-            let [to, back] = crate::barriers::around(
-                &twin.colour.texture,
-                crate::barriers::WHOLE,
-                crate::barriers::LAYOUT_UNORDERED_ACCESS,
-                crate::barriers::ACCESS_COPY_SOURCE,
-            );
-            to_barriers.push(to);
-            back_barriers.push(back);
+            if do_colour {
+                let [to, back] = crate::barriers::around(
+                    &twin.colour.texture,
+                    crate::barriers::WHOLE,
+                    crate::barriers::LAYOUT_UNORDERED_ACCESS,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                );
+                to_barriers.push(to);
+                back_barriers.push(back);
+            }
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
-        crate::barriers::record_textures(&self.list, &to_barriers);
-        for (_, at, twin, sub) in twins.iter().filter(|t| !t.0) {
-            record_twin_copy(&self.list, &copies[*at], twin, *sub, false);
+        if !to_barriers.is_empty() {
+            crate::barriers::record_textures(&self.list, &to_barriers);
+            for &(_, at, twin, sub, do_colour, _) in &active {
+                if do_colour {
+                    record_twin_copy(&self.list, &copies[at], twin, sub, false);
+                }
+            }
+            crate::barriers::record_textures(&self.list, &back_barriers);
         }
-        crate::barriers::record_textures(&self.list, &back_barriers);
         #[cfg(feature = "diagnostics")]
-        crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, count as u64);
+        crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, active.len() as u64);
         if has_plane {
             crate::query::outside(self, || {
-                let mut plane_before = Vec::with_capacity(count * 2);
-                let mut plane_after = Vec::with_capacity(count * 2);
-                for (_, at, twin, _) in twins.iter().filter(|t| !t.0) {
+                let mut plane_before = Vec::with_capacity(active.len() * 2);
+                let mut plane_after = Vec::with_capacity(active.len() * 2);
+                for &(idx, at, twin, _, _, do_plane) in &active {
+                    if !do_plane {
+                        continue;
+                    }
                     let Some(plane) = &twin.plane else { continue };
-                    let [write, back] = crate::barriers::depth_written(&copies[*at]);
+                    let [write, back] = crate::barriers::depth_written_to(
+                        &copies[at],
+                        fused_after.get(idx).copied().flatten(),
+                    );
                     let [plane_to, plane_back] = crate::barriers::around(
                         &plane.texture,
                         crate::barriers::WHOLE,
@@ -14629,9 +14724,12 @@ impl HostList {
                     plane_after.push(back);
                 }
                 crate::barriers::record_textures(&self.list, &plane_before);
-                for (_, at, twin, sub) in twins.iter().filter(|t| !t.0) {
+                for &(_, at, twin, sub, _, do_plane) in &active {
+                    if !do_plane {
+                        continue;
+                    }
                     let Some(plane) = &twin.plane else { continue };
-                    record_plane_pass(&self.list, &copies[*at].texture, &plane.texture, *sub);
+                    record_plane_pass(&self.list, &copies[at].texture, &plane.texture, sub);
                 }
                 crate::barriers::record_textures(&self.list, &plane_after);
             });
@@ -17335,6 +17433,8 @@ impl Meter {
         crate::hostmem::second();
         crate::placedrt::second();
         crate::keptagain::second();
+        crate::resource::twins_second();
+        crate::corepolicy::sweep_second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -19875,9 +19975,12 @@ impl Host {
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+            let result = Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
-            Some(false)
+            let result = Some(false);
+            drop(presenter);
+            crate::menucap::after_present();
+            result
         }
     }
 

@@ -269,6 +269,13 @@ pub(crate) fn status() -> Option<(String, u32)> {
     (each > 1).then(|| (VERSION.get().cloned().unwrap_or_default(), each))
 }
 
+/// True only while XeSS FG is actively interpolating (`> 1` frame shown per title frame).
+/// False on menus/maps/cutscenes where generation is paused, so `dlssfg::wait_previous_frame`
+/// does not stall CPU ticks on the `V_K` GPU fence when no interpolated frames are being produced.
+pub(crate) fn generating() -> bool {
+    SHOWN_EACH.load(Relaxed) > 1
+}
+
 /// If XeSS FG was clamped below the requested multiplier (Intel caps non-Intel
 /// GPUs at 2x), returns `(requested, active)`.
 pub(crate) fn capped() -> Option<(u32, u32)> {
@@ -557,6 +564,14 @@ pub(crate) fn swap_chain(
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     unsafe { (api.properties)(fg, &mut props) };
+    tracing::info!(
+        required_descriptors = props.required_descriptor_count,
+        temp_buffer_heap_mb = props.temp_buffer_heap_size >> 20,
+        temp_texture_heap_mb = props.temp_texture_heap_size >> 20,
+        constant_buffer_kb = props.constant_buffer_size >> 10,
+        max_supported_interpolations = props.max_supported_interpolations,
+        "XeSS frame generation: SDK memory properties"
+    );
     let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
     let most = props.max_supported_interpolations.saturating_add(1);
     let actual = interpolated.saturating_add(1);

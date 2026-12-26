@@ -391,6 +391,21 @@ pub(crate) struct Twin {
     /// must therefore use purely Enhanced Texture barriers instead of legacy
     /// `ResourceBarrier`.
     pub(crate) enhanced: bool,
+    /// Last 1-second tick ([`TWIN_TICK`]) when this twin was accessed by the
+    /// renderer; cold twins untouched for [`TWIN_IDLE_SECS`] are demoted to
+    /// `Priority::Low` while hot twins stay `Priority::Critical`.
+    last_tick: std::sync::atomic::AtomicU64,
+    /// True while this twin's WDDM residency priority is demoted to `Low`.
+    demoted: std::sync::atomic::AtomicBool,
+    /// Per-plane UAV creation latches (`[0]` = `colour`, `[1]` = `plane`),
+    /// set strictly after a valid host UAV is created on that plane
+    /// (`descriptor/host.rs`). Avoids copying or running `record_plane_pass`
+    /// for planes that no shader ever bound as a UAV.
+    uav_used: [std::sync::atomic::AtomicBool; 2],
+    /// Conservative one-shot latch for `twin_in`: lets the very first
+    /// `DEPTH -> UAV` copy run when neither plane has a UAV yet (in case a
+    /// title creates a UAV lazily on frame 0), then skips unused copies.
+    in_checked: std::sync::atomic::AtomicBool,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -400,10 +415,40 @@ pub(crate) struct Twin {
     asked: [std::sync::atomic::AtomicBool; 2],
 }
 
+/// Monotonic 1-second tick counter driving active-set depth-twin demotion.
+static TWIN_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Seconds a depth twin must sit untouched before demotion to `Priority::Low`.
+const TWIN_IDLE_SECS: u64 = 3;
+/// Weak registry of live depth twins for periodic cold-twin residency sweep.
+static LIVE_TWINS: std::sync::Mutex<Vec<std::sync::Weak<Twin>>> = std::sync::Mutex::new(Vec::new());
+
 impl Twin {
+    /// Records active use of this twin and promotes it back to `Priority::Critical`
+    /// if it was previously demoted while cold.
+    #[inline]
+    pub(crate) fn touch(&self) {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        self.last_tick.store(TWIN_TICK.load(Relaxed), Relaxed);
+        if self.demoted.load(Relaxed) && self.demoted.swap(false, AcqRel) {
+            if let Some(host) = crate::host::host_if_initialized() {
+                if let Some(plane) = self.plane.as_ref() {
+                    let pair = [self.colour.texture.clone(), plane.texture.clone()];
+                    crate::residency::set_resources_batch(&host.device, &pair, crate::residency::Priority::Critical);
+                } else {
+                    crate::residency::set_resource(
+                        &host.device,
+                        &self.colour.texture,
+                        crate::residency::Priority::Critical,
+                    );
+                }
+            }
+        }
+    }
+
     /// Marks this twin's colour (and optional plane) textures as referenced by
     /// a UAV barrier for diagnostics census reporting.
     pub(crate) fn note_uav(&self) {
+        self.touch();
         #[cfg(feature = "diagnostics")]
         {
             self.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -411,6 +456,90 @@ impl Twin {
                 self.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
+    }
+
+    /// Records that a real host UAV was created on `self.colour`.
+    #[inline]
+    pub(crate) fn note_colour_uav(&self) {
+        self.touch();
+        self.uav_used[0].store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(feature = "diagnostics")]
+        self.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Records that a real host UAV was created on `self.plane`.
+    #[inline]
+    pub(crate) fn note_plane_uav(&self) {
+        self.touch();
+        if self.plane.is_some() {
+            self.uav_used[1].store(true, std::sync::atomic::Ordering::Release);
+            #[cfg(feature = "diagnostics")]
+            self.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Whether any shader UAV has been created on `self.colour`.
+    #[inline]
+    pub(crate) fn has_colour_uav(&self) -> bool {
+        self.uav_used[0].load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether any shader UAV has been created on `self.plane`.
+    #[inline]
+    pub(crate) fn has_plane_uav(&self) -> bool {
+        self.plane.is_some() && self.uav_used[1].load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether `twin_in` should copy `depth -> colour`: always true once a
+    /// colour UAV exists, skipped immediately if only `plane` has a UAV, and
+    /// conservatively allowed once on frame 0 before skipping unused twins.
+    #[inline]
+    pub(crate) fn should_copy_in(&self) -> bool {
+        if self.has_colour_uav() {
+            return true;
+        }
+        if self.has_plane_uav() {
+            return false;
+        }
+        !self.in_checked.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
+/// Periodic 1-second sweep (called from `host.rs`): prunes dropped twins and
+/// demotes cold depth twins idle for `>= TWIN_IDLE_SECS` to `Priority::Low`
+/// when `residency::should_demote_cold_twins()` is active.
+pub(crate) fn twins_second() {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    let now = TWIN_TICK.fetch_add(1, Relaxed) + 1;
+    let demote = crate::residency::should_demote_cold_twins();
+    let to_demote: Vec<std::sync::Arc<Twin>> = {
+        let Ok(mut list) = LIVE_TWINS.try_lock() else { return };
+        let mut cold = Vec::new();
+        list.retain(|weak| {
+            let Some(twin) = weak.upgrade() else { return false };
+            if demote
+                && now.saturating_sub(twin.last_tick.load(Relaxed)) >= TWIN_IDLE_SECS
+                && !twin.demoted.load(Relaxed)
+                && !twin.demoted.swap(true, AcqRel)
+            {
+                cold.push(twin);
+            }
+            true
+        });
+        cold
+    };
+    if to_demote.is_empty() {
+        return;
+    }
+    if let Some(host) = crate::host::host_if_initialized() {
+        let mut resources = Vec::with_capacity(to_demote.len() * 2);
+        for twin in &to_demote {
+            resources.push(twin.colour.texture.clone());
+            if let Some(plane) = twin.plane.as_ref() {
+                resources.push(plane.texture.clone());
+            }
+        }
+        crate::residency::set_resources_batch(&host.device, &resources, crate::residency::Priority::Low);
     }
 }
 
@@ -450,12 +579,14 @@ pub(crate) fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
         return None;
     }
     if let Some(twin) = r.host.twin.get() {
+        twin.touch();
         return Some(twin.clone());
     }
     // Ensure the host depth texture itself exists first.
     let (host, _) = hosted(this, true)?;
     let _guard = r.host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(twin) = r.host.twin.get() {
+        twin.touch();
         return Some(twin.clone());
     }
     if r.host.twin_refused.load(Relaxed) {
@@ -481,8 +612,6 @@ pub(crate) fn twin_resource<'a>(
         return None;
     }
     let twin = ensure_twin(this)?;
-    #[cfg(feature = "diagnostics")]
-    twin.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: as in `host_resource`: the twin lives as long as the host
     // copy, which a depth texture keeps until the title releases it.
     Some(unsafe { &*std::ptr::from_ref(&twin.colour.texture) })
@@ -497,14 +626,26 @@ pub(crate) fn twin_plane_resource<'a>(
         return None;
     }
     let twin = ensure_twin(this)?;
-    #[cfg(feature = "diagnostics")]
-    if twin.plane.is_some() {
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
-    }
     // SAFETY: as in `twin_resource`.
     twin.plane
         .as_ref()
         .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+}
+
+/// Marks the colour or depth-plane twin of `this` as having a real host UAV
+/// created on it (called strictly after `twin_uav`, `fits`, and `in_texture`
+/// validate the view in `descriptor/host.rs`).
+pub(crate) fn note_twin_uav_created(this: This, plane: bool) {
+    if this.is_null() {
+        return;
+    }
+    if let Some((_, Some(twin))) = host_side(this) {
+        if plane {
+            twin.note_plane_uav();
+        } else {
+            twin.note_colour_uav();
+        }
+    }
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -675,15 +816,23 @@ fn twin_texture(
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
-    Some(std::sync::Arc::new(Twin {
+    let twin = std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         through_rows,
         plane,
         enhanced,
+        last_tick: std::sync::atomic::AtomicU64::new(TWIN_TICK.load(Relaxed)),
+        demoted: std::sync::atomic::AtomicBool::new(false),
+        uav_used: Default::default(),
+        in_checked: std::sync::atomic::AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
-    }))
+    });
+    if let Ok(mut list) = LIVE_TWINS.lock() {
+        list.push(std::sync::Arc::downgrade(&twin));
+    }
+    Some(twin)
 }
 
 /// The typeless format of a format's family (itself if it has none).

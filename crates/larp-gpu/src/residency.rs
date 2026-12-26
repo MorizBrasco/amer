@@ -126,6 +126,70 @@ pub(crate) const fn for_texture_flags(flags: u32) -> Option<Priority> {
     }
 }
 
+/// Whether idle depth/shadow colour twins (`resource::Twin`) should be demoted
+/// from `Priority::Critical` to `Priority::Low` after sitting untouched.
+///
+/// Active twins touched recently stay `Priority::Critical` in local VRAM, while
+/// cold twins (e.g. ~300 unused shadow-map twins out of 312) yield WDDM
+/// residency priority under memory pressure instead of evicting visible textures.
+///
+/// `LARP_TWIN_DEMOTE=0|off` disables; `1|on|force` enables on every card;
+/// unset (default) enables automatically on `<= 4 GiB` GPUs and on larger GPUs
+/// whenever `cardmem::over_target()` is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TwinDemotePolicy {
+    Off,
+    Auto,
+    Force,
+}
+
+pub(crate) fn twin_demote_policy_from(raw: Option<&str>) -> TwinDemotePolicy {
+    match raw.map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            TwinDemotePolicy::Off
+        }
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes")
+                || v.eq_ignore_ascii_case("force") =>
+        {
+            TwinDemotePolicy::Force
+        }
+        _ => TwinDemotePolicy::Auto,
+    }
+}
+
+pub(crate) fn should_demote_cold_twins_for(policy: TwinDemotePolicy, dedicated: u64, over_target: bool) -> bool {
+    match policy {
+        TwinDemotePolicy::Off => false,
+        TwinDemotePolicy::Force => true,
+        TwinDemotePolicy::Auto => {
+            (dedicated > 0 && dedicated < crate::cardmem::CARD_4GB_UNDER) || over_target
+        }
+    }
+}
+
+pub(crate) fn should_demote_cold_twins() -> bool {
+    static POLICY: OnceLock<TwinDemotePolicy> = OnceLock::new();
+    let policy = *POLICY.get_or_init(|| {
+        let p = twin_demote_policy_from(std::env::var("LARP_TWIN_DEMOTE").ok().as_deref());
+        tracing::info!(policy = ?p, "residency: active-set cold depth-twin demotion (LARP_TWIN_DEMOTE)");
+        p
+    });
+    should_demote_cold_twins_for(
+        policy,
+        crate::cardmem::dedicated_memory_bytes(),
+        crate::cardmem::near_budget(),
+    )
+}
+
 /// Sets the WDDM residency priority of a **committed** `ID3D12Resource`.
 ///
 /// Must not be called on placed resources (call [`set_heap`] on their owning
@@ -139,6 +203,16 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
     }
 }
 
+/// Sets the WDDM residency priority of a batch of **committed** `ID3D12Resource`s
+/// in a single `ID3D12Device1::SetResidencyPriority` kernel call.
+pub(crate) fn set_resources_batch(device: &ID3D12Device, resources: &[ID3D12Resource], priority: Priority) {
+    if resources.is_empty() || !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let pageables: Vec<ID3D12Pageable> = resources.iter().filter_map(|r| r.cast::<ID3D12Pageable>().ok()).collect();
+    set_pageables_batch(device, &pageables, priority);
+}
+
 /// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
 /// placed inside it).
 pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
@@ -150,20 +224,38 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
     }
 }
 
+/// Sets the WDDM residency priority of a batch of `ID3D12Heap`s in a single
+/// `ID3D12Device1::SetResidencyPriority` kernel call.
+pub(crate) fn set_heaps_batch(device: &ID3D12Device, heaps: &[ID3D12Heap], priority: Priority) {
+    if heaps.is_empty() || !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let pageables: Vec<ID3D12Pageable> = heaps.iter().filter_map(|h| h.cast::<ID3D12Pageable>().ok()).collect();
+    set_pageables_batch(device, &pageables, priority);
+}
+
 fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
+    set_pageables_batch(device, std::slice::from_ref(pageable), priority);
+}
+
+fn set_pageables_batch(device: &ID3D12Device, pageables: &[ID3D12Pageable], priority: Priority) {
+    if pageables.is_empty() {
+        return;
+    }
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
             tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
         }
         return;
     };
-    let objects = [Some(pageable.clone())];
-    let priorities = [priority.raw()];
-    // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.
-    let result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    let objects: Vec<Option<ID3D12Pageable>> = pageables.iter().map(|p| Some(p.clone())).collect();
+    let priorities = vec![priority.raw(); objects.len()];
+    let count = u32::try_from(objects.len()).unwrap_or(u32::MAX);
+    // SAFETY: `objects` and `priorities` have identical length `count` backed by live pageables.
+    let result = unsafe { device1.SetResidencyPriority(count, objects.as_ptr(), priorities.as_ptr()) };
     match result {
         Ok(()) => {
-            COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
+            COUNTS[priority.bucket()].fetch_add(u64::from(count), Ordering::Relaxed);
         }
         Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
             if SUPPORTED.swap(false, Ordering::Relaxed) {
@@ -174,7 +266,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
             COUNTS[3].fetch_add(1, Ordering::Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::debug!(error = %e, ?priority, "residency: SetResidencyPriority failed (said once)");
+                tracing::debug!(error = %e, ?priority, count, "residency: SetResidencyPriority failed (said once)");
             }
         }
     }
@@ -327,5 +419,24 @@ mod tests {
         assert_eq!(after[1] - before[1], 1, "Elevated resource priority should succeed");
         assert_eq!(after[2] - before[2], 1, "Low resource priority should succeed");
         assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");
+    }
+
+    #[test]
+    fn active_set_twin_demotion_policy_triggers_on_4gb_and_over_target_6gb() {
+        use super::{TwinDemotePolicy, should_demote_cold_twins_for, twin_demote_policy_from};
+        assert_eq!(twin_demote_policy_from(None), TwinDemotePolicy::Auto);
+        assert_eq!(twin_demote_policy_from(Some("0")), TwinDemotePolicy::Off);
+        assert_eq!(twin_demote_policy_from(Some("off")), TwinDemotePolicy::Off);
+        assert_eq!(twin_demote_policy_from(Some("1")), TwinDemotePolicy::Force);
+        assert_eq!(twin_demote_policy_from(Some("force")), TwinDemotePolicy::Force);
+
+        // Auto: always active on <= 4 GiB; on 6+ GiB active only when over_target.
+        assert!(should_demote_cold_twins_for(TwinDemotePolicy::Auto, 4 << 30, false));
+        assert!(!should_demote_cold_twins_for(TwinDemotePolicy::Auto, 6 << 30, false));
+        assert!(should_demote_cold_twins_for(TwinDemotePolicy::Auto, 6 << 30, true));
+        assert!(!should_demote_cold_twins_for(TwinDemotePolicy::Auto, 8 << 30, false));
+        assert!(should_demote_cold_twins_for(TwinDemotePolicy::Auto, 8 << 30, true));
+        assert!(!should_demote_cold_twins_for(TwinDemotePolicy::Off, 4 << 30, true));
+        assert!(should_demote_cold_twins_for(TwinDemotePolicy::Force, 8 << 30, false));
     }
 }

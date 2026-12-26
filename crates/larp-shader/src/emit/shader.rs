@@ -1027,7 +1027,13 @@ impl Shader {
                 None
             };
             self.m
-                .optimise_with_stage_and_group(passes, sv_pos_mask, self.pixel, compute_group);
+                .optimise_with_stage_mesh_and_group(
+                    passes,
+                    sv_pos_mask,
+                    self.pixel,
+                    self.mesh.is_some(),
+                    compute_group,
+                );
             // Tighten `AlwaysReadsMask` on pixel arbitrary inputs (`kind == 0`) to
             // surviving `loadInput`/`attributeAtVertex` calls after DCE, exposing
             // newly-dead varyings (e.g. after dead-RTV pruning) to MS/VS pruning.
@@ -1041,6 +1047,9 @@ impl Shader {
                 }
             }
             let used = self.m.usage();
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
+            }
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
@@ -1060,6 +1069,7 @@ impl Shader {
         // After the clean-up passes and before the metadata and PSV0, which
         // name the group size the fold may change.
         self.try_fold_mesh_wave32();
+        self.m.strip_mesh_counts_hint();
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1771,17 +1781,20 @@ mod mesh_fold_tests {
         assert_eq!(unfolded.m.mesh_rows_of_lane(5), five);
         validate(unfolded.finish(), "unfolded");
 
-        let early_return = |read_first: bool| {
+        let early_return = |read_first_after_branch: bool, read_first_in_entry: bool| {
             let mut s = make_mesh(1, false, false, false, false);
             let i32t = s.t.i32;
             let entry = s.entry;
             let tid = s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
-            if read_first {
+            if read_first_in_entry {
                 let _ = s.op(entry, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[tid]);
             }
             assert!(matches!(s.m.term(entry), Some(Term::Ret)), "the fixture ends in Ret");
             let rest = s.m.new_block();
             let early = s.m.new_block();
+            if read_first_after_branch {
+                let _ = s.op(rest, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[tid]);
+            }
             let k64 = s.m.i32(64);
             let low = s.m.cmp(entry, super::super::bitcode::pred::IULT, tid, k64);
             s.m.terminate(entry, Term::CondBr(low, early, rest));
@@ -1789,11 +1802,79 @@ mod mesh_fold_tests {
             s.m.terminate(rest, Term::Ret);
             s
         };
-        let mut refused = early_return(true);
-        assert!(!refused.try_fold_mesh_wave32(), "early return + waveReadLaneFirst: no fold");
+        let mut refused = early_return(true, false);
+        assert!(
+            !refused.try_fold_mesh_wave32(),
+            "waveReadLaneFirst after an early return (non-dominating) must not fold"
+        );
         assert_eq!(refused.threads, Some([128, 1, 1]));
-        let mut folds = early_return(false);
+        let mut dom_rfl = early_return(false, true);
+        assert!(
+            dom_rfl.try_fold_mesh_wave32(),
+            "waveReadLaneFirst strictly dominating all Rets outside loops folds cleanly (forest foliage pattern)"
+        );
+        assert_eq!(dom_rfl.threads, Some([32, 1, 1]));
+        validate(dom_rfl.finish(), "folded-dom-rfl");
+        let mut folds = early_return(false, false);
         assert!(folds.try_fold_mesh_wave32(), "an early return alone still folds");
+
+        // Uniform read-only meshlet-header load in entry block hoists into block 0
+        // when live-out pressure stays within budget (`<= 12` dwords) and validates.
+        {
+            let mut s = make_mesh(1, false, false, false, false);
+            let b = s.entry;
+            let srv = s.root_srv_handle(0);
+            let k0 = s.m.i32(0);
+            let k4 = s.m.i32(4);
+            let undef = s.m.undef(s.t.i32);
+            let mask = s.m.i8(1);
+            let hdr = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[srv, k0, undef, mask, k4]);
+            let val = s.m.extract(b, hdr, 0);
+            let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+            let idx = s.m.bin(b, super::super::bitcode::Bin::Add, tid, val);
+            let _ = idx;
+            assert!(s.try_fold_mesh_wave32(), "mesh with uniform entry rawBufferLoad must fold");
+            assert_eq!(s.threads, Some([32, 1, 1]));
+            validate(s.finish(), "folded-uniform-hdr-hoist");
+        }
+
+        // OVAT 2B-2: Single-warp `[32,1,1]` dynamic `SetMeshOutputCounts(v_dyn, p_dyn)`
+        // + early culled exit + dynamic loop trip count + guarded exports.
+        {
+            let mut s = make_mesh(1, false, false, false, false);
+            let b = s.entry;
+            let i32t = s.t.i32;
+            let srv = s.root_srv_handle(0);
+            let k0 = s.m.i32(0);
+            let k4 = s.m.i32(4);
+            let k127 = s.m.i32(127);
+            let k1 = s.m.i32(1);
+            let undef = s.m.undef(i32t);
+            let mask = s.m.i8(1);
+            let hdr = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[srv, k0, undef, mask, k4]);
+            let raw_f = s.m.extract(b, hdr, 0);
+            let raw = s.m.cast(b, super::super::bitcode::Cast::Bitcast, raw_f, i32t);
+            let m = s.m.bin(b, super::super::bitcode::Bin::And, raw, k127);
+            let v_dyn = s.m.bin(b, super::super::bitcode::Bin::Add, m, k1);
+            let p_dyn = s.m.bin(b, super::super::bitcode::Bin::Add, m, k1);
+            let fty = s.m.func_ty(s.t.void, vec![i32t, i32t]);
+            s.m.ptr(fty);
+            let hint_fn = s.m.function("__amer.meshCountsHint", fty, Some(Attr::NoUnwind), false);
+            s.m.call(b, hint_fn, vec![v_dyn, p_dyn]);
+            assert!(s.try_fold_mesh_wave32(), "mesh with __amer.meshCountsHint must fold to dynamic [32,1,1]");
+            assert_eq!(s.threads, Some([32, 1, 1]));
+            let (counts_b0, counts_all, flat_calls, _reached) = s.m.mesh_fold_summary();
+            assert_eq!((counts_b0, counts_all), (1, 1), "dynamic setMeshOutputCounts once, in entry preamble");
+            assert_eq!(flat_calls, 1, "flattenedThreadIdInGroup once, after preamble");
+            assert_eq!(
+                s.m.count_dx_op(139),
+                1,
+                "OVAT 6 (Exp 6G-v2): tid-independent preamble rawBufferLoad must execute once (reused), not 2x..5x"
+            );
+            s.m.strip_mesh_counts_hint();
+            s.m.verify().expect("OVAT 6 folded mesh IR must verify cleanly");
+            validate(s.finish(), "folded-dynamic-counts-2b2");
+        }
 
         let mut bad_rayquery = make_mesh(1, false, false, false, false);
         {

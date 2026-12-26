@@ -68,14 +68,27 @@ const MOST: u64 = 32 << 20;
 /// staging arenas fit cleanly in pooled heaps even on <=6 GiB cards without
 /// falling back to committed buffers (which trigger OS page-zeroing stutters).
 const PC_HEAP: u64 = 64 << 20;
-/// Grace period before releasing an extra empty system-memory heap (`Upload`,
-/// `ReadBack`, `Shared`, ported from PR #3571).
+/// Grace period before releasing an extra empty system-memory heap (`ReadBack`,
+/// `Shared`, ported from PR #3571).
 const PC_EMPTY_HOLD: Duration = Duration::from_secs(60);
+/// Longer hold window for `Kind::Upload` heaps while shared system RAM is not
+/// under pressure (`<= 75%`), paired with [`PC_UPLOAD_WARM_SPARES`] so cyclic
+/// streaming bursts avoid synchronous `CreateHeap(64 MiB, UPLOAD)` stalls
+/// (OS page-zeroing + GART mapping).
+const PC_UPLOAD_EMPTY_HOLD: Duration = Duration::from_secs(300);
+/// Warm empty `Kind::Upload` heaps retained while shared RAM is healthy (at
+/// most 3 × 64 MiB = 192 MiB system RAM, 0 MiB VRAM). Drops back to 1 spare
+/// immediately under >75% shared-RAM pressure.
+const PC_UPLOAD_WARM_SPARES: usize = 3;
 /// Grace period before releasing an extra idle empty spare VRAM heap (`Card`,
 /// `CardTiles`, `CardRtTiles`) when local VRAM usage exceeds 90% of budget.
-/// At least one warm empty spare heap is always kept so camera/area transitions
-/// never trigger synchronous WDDM `CreateHeap` stalls near the budget cliff.
+/// At least one warm empty spare heap is always kept below `cardmem::target()`,
+/// avoiding synchronous WDDM `CreateHeap` stalls during normal play.
 const CARD_SPARE_HOLD: Duration = Duration::from_secs(60);
+/// Hold window before reclaiming the final empty spare VRAM heap (`32–48 MiB`)
+/// once local VRAM crosses `cardmem::target()` (near the WDDM cliff): only
+/// heaps that have sat completely empty for 15 continuous seconds are released.
+const CARD_CRITICAL_SPARE_HOLD: Duration = Duration::from_secs(15);
 
 /// The piece a buffer of `size` bytes takes for `kind` on a card with
 /// `dedicated` bytes of local VRAM (whole 64 KiB steps); `None` where it is
@@ -652,9 +665,11 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
             } else {
                 let now = Instant::now();
                 h.empty_since = Some(now);
-                let retain = kind != Kind::Upload as usize || crate::perf_flags::upload_heap_retain();
-                let pressure = kind == Kind::Upload as usize && PRESSURE.load(Ordering::Relaxed);
-                reap_expired_pc_locked(pool, now, !retain || pressure, &mut released);
+                let is_upload = kind == Kind::Upload as usize;
+                let retain = !is_upload || crate::perf_flags::upload_heap_retain();
+                let pressure = is_upload && PRESSURE.load(Ordering::Relaxed);
+                let (min_spares, hold) = pc_retention_policy(is_upload, retain, pressure);
+                reap_expired_pc_locked(pool, now, !retain || pressure, min_spares, hold, &mut released);
             }
         }
     }
@@ -667,21 +682,55 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     }
 }
 
-/// Collects expired empty PC heaps (older than [`PC_EMPTY_HOLD`], or immediately
-/// when `force_immediate` is true due to VRAM pressure or opt-out) while always
-/// keeping at least 1 empty spare heap in `pool`.
-fn reap_expired_pc_locked(pool: &mut Pool, now: Instant, force_immediate: bool, out: &mut Vec<Heap>) {
+/// Returns `(min_spares, hold)` for a PC heap pool: `Upload` retains up to
+/// [`PC_UPLOAD_WARM_SPARES`] warm empty heaps for [`PC_UPLOAD_EMPTY_HOLD`]
+/// while shared RAM is healthy, collapsing back to `1` spare immediately under
+/// pressure or opt-out (`!retain`).
+const fn pc_retention_policy(is_upload: bool, retain: bool, shared_pressure: bool) -> (usize, Duration) {
+    if is_upload && retain && !shared_pressure {
+        (PC_UPLOAD_WARM_SPARES, PC_UPLOAD_EMPTY_HOLD)
+    } else {
+        (1, PC_EMPTY_HOLD)
+    }
+}
+
+/// Returns `Some((min_spares, hold))` for card-local empty spare heap reaping:
+/// above `cardmem::target()` (`card_over_target`), permits reaping even the last
+/// idle empty spare (`min_spares = 0`) after [`CARD_CRITICAL_SPARE_HOLD`] (15 s)
+/// so `32–48 MiB` of permanently empty spare heaps are reclaimed near the cliff;
+/// below `target()` at >90% VRAM, keeps 1 warm spare (`min_spares = 1`).
+const fn card_reap_policy(card_over_target: bool, card_pressure: bool) -> Option<(usize, Duration)> {
+    if card_over_target {
+        Some((0, CARD_CRITICAL_SPARE_HOLD))
+    } else if card_pressure {
+        Some((1, CARD_SPARE_HOLD))
+    } else {
+        None
+    }
+}
+
+/// Collects expired empty PC heaps (older than `hold`, or immediately when
+/// `force_immediate` is true due to shared-RAM pressure or opt-out) while
+/// always keeping at least `min_spares` empty spare heap(s) in `pool`.
+fn reap_expired_pc_locked(
+    pool: &mut Pool,
+    now: Instant,
+    force_immediate: bool,
+    min_spares: usize,
+    hold: Duration,
+    out: &mut Vec<Heap>,
+) {
+    let min_keep = min_spares.max(1);
     let mut empty_count = pool.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count();
-    if empty_count <= 1 {
+    if empty_count <= min_keep {
         return;
     }
     for slot in &mut pool.heaps {
-        if empty_count <= 1 {
+        if empty_count <= min_keep {
             break;
         }
         let expired = slot.as_ref().is_some_and(|h| {
-            h.empty()
-                && (force_immediate || h.empty_since.is_some_and(|t| now.saturating_duration_since(t) >= PC_EMPTY_HOLD))
+            h.empty() && (force_immediate || h.empty_since.is_some_and(|t| now.saturating_duration_since(t) >= hold))
         });
         if expired {
             if let Some(gone) = slot.take() {
@@ -692,27 +741,24 @@ fn reap_expired_pc_locked(pool: &mut Pool, now: Instant, force_immediate: bool, 
     }
 }
 
-/// Collects extra idle empty spare VRAM heaps (`Card`, `CardTiles`,
-/// `CardRtTiles`) that have remained empty for at least [`CARD_SPARE_HOLD`]
-/// under >90% local VRAM pressure, while always keeping 1 warm empty spare
-/// heap to avoid synchronous WDDM `CreateHeap` stalls near the VRAM cliff.
-fn reap_expired_card_locked(pool: &mut Pool, now: Instant, out: &mut Vec<Heap>) {
+/// Collects cold-idle empty spare VRAM heaps (`Card`, `CardTiles`,
+/// `CardRtTiles`) older than `hold`, keeping at least `min_spares` warm empty
+/// spare(s).
+fn reap_expired_card_locked(pool: &mut Pool, now: Instant, min_spares: usize, hold: Duration, out: &mut Vec<Heap>) {
     let mut empty_count = pool
         .heaps
         .iter()
         .filter(|s| s.as_ref().is_some_and(Heap::empty))
         .count();
-    if empty_count <= 1 {
+    if empty_count <= min_spares {
         return;
     }
     for slot in &mut pool.heaps {
-        if empty_count <= 1 {
+        if empty_count <= min_spares {
             break;
         }
         let expired = slot.as_ref().is_some_and(|h| {
-            h.empty()
-                && h.empty_since
-                    .is_some_and(|t| now.saturating_duration_since(t) >= CARD_SPARE_HOLD)
+            h.empty() && h.empty_since.is_some_and(|t| now.saturating_duration_since(t) >= hold)
         });
         if expired {
             if let Some(gone) = slot.take() {
@@ -746,18 +792,21 @@ pub(crate) fn trim_idle() {
         .unwrap_or((false, false));
     PRESSURE.store(shared_pressure, Ordering::Relaxed);
     let retain_upload = crate::perf_flags::upload_heap_retain();
+    let card_over_target = crate::cardmem::over_target();
     let now = Instant::now();
     let mut released_pc: Vec<Heap> = Vec::new();
     let mut released_card: Vec<Heap> = Vec::new();
     {
         let mut pools = pools();
         for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
-            let force = kind == Kind::Upload && (!retain_upload || shared_pressure);
-            reap_expired_pc_locked(&mut pools[kind as usize], now, force, &mut released_pc);
+            let is_upload = kind == Kind::Upload;
+            let force = is_upload && (!retain_upload || shared_pressure);
+            let (min_spares, hold) = pc_retention_policy(is_upload, retain_upload, shared_pressure);
+            reap_expired_pc_locked(&mut pools[kind as usize], now, force, min_spares, hold, &mut released_pc);
         }
-        if card_pressure {
+        if let Some((min_spares, hold)) = card_reap_policy(card_over_target, card_pressure) {
             for kind in [Kind::Card, Kind::CardTiles, Kind::CardRtTiles] {
-                reap_expired_card_locked(&mut pools[kind as usize], now, &mut released_card);
+                reap_expired_card_locked(&mut pools[kind as usize], now, min_spares, hold, &mut released_card);
             }
         }
     }
@@ -979,6 +1028,7 @@ pub(crate) fn tiles_fuller(pool: crate::hostmem::Pool, len: u64, than_free: u64)
             .min_by_key(|&(free, ..)| free)?;
         let h = p.heaps[i].as_mut()?;
         h.free.take(at, n, len);
+        h.empty_since = None;
         (h.heap.clone(), i, at)
     };
     crate::hostmem::piece(pool, kind.place(), len);
@@ -1030,9 +1080,7 @@ pub(crate) fn repromote_card_heaps(device: &ID3D12Device) {
             .flat_map(|k| pools[k as usize].heaps.iter().flatten().map(|h| h.heap.clone()))
             .collect()
     };
-    for heap in &to_promote {
-        crate::residency::set_heap(device, heap, crate::residency::Priority::Critical);
-    }
+    crate::residency::set_heaps_batch(device, &to_promote, crate::residency::Priority::Critical);
 }
 
 /// For the card memory summary (`crate::cardmem`): of the card's buffer
@@ -1268,12 +1316,23 @@ mod tests {
     }
 
     #[test]
-    fn pc_upload_heaps_accept_16mib_staging_arenas_and_hold_empty_60s() {
+    fn pc_upload_heaps_accept_16mib_staging_arenas_and_hold_warm_spares() {
         assert_eq!(piece_len_for(Kind::Upload, 16 << 20), Some(16 << 20));
         assert_eq!(piece_len_for(Kind::ReadBack, 16 << 20), Some(16 << 20));
         assert_eq!(PC_EMPTY_HOLD, Duration::from_secs(60));
+        assert_eq!(PC_UPLOAD_EMPTY_HOLD, Duration::from_secs(300));
+        assert_eq!(PC_UPLOAD_WARM_SPARES, 3);
         assert_eq!(CARD_SPARE_HOLD, Duration::from_secs(60));
+        assert_eq!(CARD_CRITICAL_SPARE_HOLD, Duration::from_secs(15));
         assert_eq!(PC_HEAP % (16 << 20), 0);
+        assert_eq!(pc_retention_policy(true, true, false), (3, Duration::from_secs(300)));
+        assert_eq!(pc_retention_policy(true, true, true), (1, Duration::from_secs(60)));
+        assert_eq!(pc_retention_policy(true, false, false), (1, Duration::from_secs(60)));
+        assert_eq!(pc_retention_policy(false, true, false), (1, Duration::from_secs(60)));
+        assert_eq!(card_reap_policy(true, true), Some((0, Duration::from_secs(15))));
+        assert_eq!(card_reap_policy(true, false), Some((0, Duration::from_secs(15))));
+        assert_eq!(card_reap_policy(false, true), Some((1, Duration::from_secs(60))));
+        assert_eq!(card_reap_policy(false, false), None);
     }
 
     #[test]

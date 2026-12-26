@@ -653,6 +653,8 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(trace, Term::Br(join));
         self.cur = join;
+        let init_prog = self.s.m.cast(join, Cast::ZExt, traced, i32t);
+        self.write_placed(inst, s.proceed(), init_prog, None);
         self.ray_queries.insert(s.site, OpenQuery { rq, traced, ray });
         Ok(())
     }
@@ -667,11 +669,15 @@ impl<'a> Lower<'a> {
     /// At the loop head: the proceed flag, 1 where the query has a candidate (in the lanes
     /// that traced), else 0, in every lane; diagnostics builds count the candidates.
     fn ray_proceed(&mut self, inst: &Inst, s: Synthetic) -> Result<(), Why> {
-        let (rq, traced, _) = self.open_query(s)?;
+        let (rq, _traced, _) = self.open_query(s)?;
         let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
         let c = self.cur;
+        let prev = inst.read(s.proceed()).ok_or("an unread proceed register")?;
+        let prev = self.i32_of(prev)?;
+        let zero = self.s.m.i32(0);
+        let in_progress = self.s.m.cmp(c, pred::NE, prev, zero);
         let (step, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::CondBr(traced, step, join));
+        self.s.m.terminate(c, Term::CondBr(in_progress, step, join));
         let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
         let fls = self.s.m.bool(false);
         let mut into = vec![(fls, c), (more, step)];
@@ -1261,5 +1267,34 @@ mod tests {
         }
         assert!(saw_no_matrix_no_corners_extended > 0, "expected extended opaque sites without matrix/corners");
         assert!(saw_both_matrix_and_corners > 0, "expected V-buffer sites with both matrix and corners");
+    }
+
+    /// OVAT 6 (Exp 6A): `Kind::Trace` must write `s.proceed()` (initial `in_progress = zext(traced)`)
+    /// and `Kind::Proceed` must read+write `s.proceed()` so finished lanes never re-call `RayQuery_Proceed()`.
+    #[test]
+    fn exp6a_trace_initializes_and_proceed_tracks_in_progress_state() {
+        use super::super::super::sites::{self, Kind, Synthetic};
+        let total = sites::sites_listed();
+        let mut checked_body_sites = 0usize;
+        for n in 0..total as u32 {
+            let site = sites::site(n).expect("listed site");
+            if site.body.is_none() {
+                continue;
+            }
+            let trace = Synthetic { site: n, kind: Kind::Trace, spare: 100, fields: 0 };
+            let proceed = Synthetic { site: n, kind: Kind::Proceed, spare: 100, fields: 0 };
+            let (_t_reads, t_writes) = trace.effects(1);
+            let (p_reads, p_writes) = proceed.effects(1);
+            assert!(
+                t_writes.contains(&trace.proceed()),
+                "site {n}: Kind::Trace must initialize proceed() register"
+            );
+            assert!(
+                p_reads.contains(&proceed.proceed()) && p_writes.contains(&proceed.proceed()),
+                "site {n}: Kind::Proceed must read and update proceed() register"
+            );
+            checked_body_sites += 1;
+        }
+        assert!(checked_body_sites > 0, "expected at least one RT site with candidate body");
     }
 }

@@ -315,6 +315,7 @@ pub fn run(
     crate::hooks::console_insn_fast_paths(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::pongo_rt_tune(&hash, image.base());
+    crate::hooks::secondary_cull(&hash, image.base());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

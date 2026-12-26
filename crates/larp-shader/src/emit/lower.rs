@@ -361,6 +361,17 @@ struct DynamicMesh {
     lds_slot: u32,
 }
 
+/// Zero-LDS single-warp `[32,1,1]` dynamic `SetMeshOutputCounts(v, p)` hint plan
+/// consumed by `Module::fold_mesh_wave32` (OVAT 2B-2): emits no LDS and no barriers,
+/// allowing `fold_mesh_wave32` to clone the tiny acyclic meshlet-header preamble at
+/// `tid = 0`, invoke `SetMeshOutputCounts(v_dyn, p_dyn)` once before the loop, exit
+/// culled meshlets immediately (0 passes), and bound the loop to `(max(v,p)+31)>>5`.
+#[derive(Clone, Copy)]
+struct MeshCountsHint {
+    alloc_site: (usize, usize),
+    drain_zero: Option<(usize, usize)>,
+}
+
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
 fn inline_f16(c: u8) -> u32 {
@@ -1047,6 +1058,8 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// Mesh: dynamic `SetMeshOutputCounts` plan when all structural invariants hold.
     dynamic_mesh: Option<DynamicMesh>,
+    /// Mesh: zero-LDS hint for single-warp `[32,1,1]` dynamic `SetMeshOutputCounts` (OVAT 2B-2).
+    mesh_counts_hint: Option<MeshCountsHint>,
     /// Mesh: single-lane `alloc_blk`-dominated fallback drain exports skipped when `dynamic_mesh` is active.
     dynamic_mesh_skip_exports: HashSet<(usize, usize)>,
     /// Mesh: subset of skipped drain exports (`en == 0`) that cleanly write `0` to `gs_alloc_m0`
@@ -3913,6 +3926,7 @@ impl<'a> Lower<'a> {
         }
         let mut no_barrier = HashSet::new();
         let mut dynamic_mesh: Option<DynamicMesh> = None;
+        let mut mesh_counts_hint: Option<MeshCountsHint> = None;
         let mut dynamic_mesh_skip_exports: HashSet<(usize, usize)> = HashSet::new();
         let mut dynamic_mesh_drain_zero: HashSet<(usize, usize)> = HashSet::new();
         let mut dynamic_mesh_pre_merge_exits: HashMap<usize, usize> = HashMap::new();
@@ -3990,8 +4004,14 @@ impl<'a> Lower<'a> {
                     }
                 })
             });
+            let want_dm_full = dynamic_mesh_enabled();
+            let want_dm_hint = !want_dm_full
+                && super::host_uses_wave32()
+                && ms.threads > 32
+                && ms.threads <= 128
+                && ms.threads % 32 == 0;
             if allow_dynamic_mesh
-                && dynamic_mesh_enabled()
+                && (want_dm_full || want_dm_hint)
                 && let &[(alloc_blk, alloc_idx)] = alloc_sites.as_slice()
                 && ms.topology == 2
                 && ms.threads > 0
@@ -4004,15 +4024,9 @@ impl<'a> Lower<'a> {
                 && !fixed.exports.is_empty()
                 && let Some(m0_val) = p.blocks[alloc_blk].insts[alloc_idx].read(Reg::S(crate::ir::M0))
                 && !bad.contains_key(&m0_val)
-                && let Some(regions) = branch_regions(x.st, true)
+                && !x.st.exits.iter().any(|e| matches!(e, LaneExit::Indirect))
             {
                 let n = p.blocks.len().min(x.st.exits.len());
-                let mut group_uniform = vec![true; n];
-                for (_, region) in &regions {
-                    for b in (0..n).filter(|&b| region.get(b).copied().unwrap_or(false)) {
-                        group_uniform[b] = false;
-                    }
-                }
                 let succs_st = |b: usize| -> Vec<usize> {
                     match x.st.exits.get(b).copied().unwrap_or(LaneExit::End) {
                         LaneExit::Jump(t) if t < n => vec![t],
@@ -4124,11 +4138,39 @@ impl<'a> Lower<'a> {
                     }
                     false
                 };
+                // O(N) post-dominance of entry `order[0]` on `x.st.exits`: equivalent to
+                // `group_uniform[u]` under `branch_regions(x.st, true)` for any acyclic `u`
+                // without the O(B * N^2) blowup on large mesh shaders.
+                let post_dom_entry_st = |target: usize| -> bool {
+                    if target >= n || order[0] >= n {
+                        return false;
+                    }
+                    if target == order[0] {
+                        return true;
+                    }
+                    let mut seen = vec![false; n];
+                    let mut stack = vec![order[0]];
+                    seen[order[0]] = true;
+                    while let Some(u) = stack.pop() {
+                        let s_list = succs_st(u);
+                        if s_list.is_empty() {
+                            return false;
+                        }
+                        for s in s_list {
+                            if s != target && s < n && !seen[s] {
+                                seen[s] = true;
+                                stack.push(s);
+                            }
+                        }
+                    }
+                    true
+                };
                 let is_good_merge = |u: usize| -> bool {
                     u < n
                         && st_idx[u] != usize::MAX
-                        && group_uniform[u]
                         && x.st.reach.get(u).copied() != Some(Bool::FALSE)
+                        && !in_cycle_st(u)
+                        && post_dom_entry_st(u)
                 };
                 // Find the first threadgroup-uniform merge block at or right after `alloc_blk`.
                 let merge_cand = if is_good_merge(alloc_blk) {
@@ -4306,16 +4348,39 @@ impl<'a> Lower<'a> {
                         }
                     }
                     if exports_ok && real_exports > 0 && prim_exports <= 1 {
-                        let lds_slot = s.lds_dwords;
-                        s.lds_dwords += 1;
-                        dynamic_mesh_skip_exports.extend(skip_cands);
-                        dynamic_mesh_drain_zero.extend(drain_zero_cands);
-                        dynamic_mesh_pre_merge_exits = pre_merge_exits;
-                        dynamic_mesh = Some(DynamicMesh {
-                            alloc_site: (alloc_blk, alloc_idx),
-                            merge_block,
-                            lds_slot,
-                        });
+                        if want_dm_full {
+                            let lds_slot = s.lds_dwords;
+                            s.lds_dwords += 1;
+                            dynamic_mesh_skip_exports.extend(skip_cands);
+                            dynamic_mesh_drain_zero.extend(drain_zero_cands);
+                            dynamic_mesh_pre_merge_exits = pre_merge_exits;
+                            dynamic_mesh = Some(DynamicMesh {
+                                alloc_site: (alloc_blk, alloc_idx),
+                                merge_block,
+                                lds_slot,
+                            });
+                        } else if want_dm_hint && drain_zero_cands.len() <= 1 {
+                            let drain_ok = match drain_zero_cands.as_slice() {
+                                [] => true,
+                                &[(db, _)] => {
+                                    db == alloc_blk
+                                        || (st_preds[db].as_slice() == [alloc_blk]
+                                            && matches!(
+                                                x.st.exits.get(alloc_blk).copied(),
+                                                Some(LaneExit::Branch { taken, not_taken, .. })
+                                                    if taken == db || not_taken == db
+                                            ))
+                                }
+                                _ => false,
+                            };
+                            if drain_ok {
+                                dynamic_mesh_pre_merge_exits = pre_merge_exits;
+                                mesh_counts_hint = Some(MeshCountsHint {
+                                    alloc_site: (alloc_blk, alloc_idx),
+                                    drain_zero: drain_zero_cands.first().copied(),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -4454,6 +4519,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             dynamic_mesh,
+            mesh_counts_hint,
             dynamic_mesh_skip_exports,
             dynamic_mesh_drain_zero,
             dynamic_mesh_pre_merge_exits,
@@ -8683,6 +8749,69 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// OVAT 2B-2: Emits an internal zero-LDS `@__amer.meshCountsHint(v_out, p_out)` marker at
+    /// `GS_ALLOC_REQ` so `Module::fold_mesh_wave32` can hoist exact dynamic counts to the
+    /// single-warp `[32,1,1]` preamble. Stripped unconditionally before DXIL emission.
+    fn emit_mesh_counts_hint(
+        &mut self,
+        inst: &Inst,
+        b: usize,
+        _i: usize,
+        hint: MeshCountsHint,
+    ) -> Result<(), Why> {
+        let mesh = self.s.mesh.expect("mesh");
+        let threads = self.s.threads.expect("mesh")[0];
+        let cap_v = mesh.max_vertices.min(threads);
+        let cap_p = mesh.max_primitives.min(threads);
+        let m0 = self.i32_of(inst.read(Reg::S(crate::ir::M0)).ok_or("M0")?)?;
+        let c = self.cur;
+        let z = self.s.m.i32(0);
+        let drain_cond = match hint.drain_zero {
+            None => None,
+            Some((db, di)) if db == b => self.guard(db, di)?,
+            Some((db, _)) => match self.x.st.exits.get(b).copied() {
+                Some(LaneExit::Branch { when, taken, not_taken }) if taken == db || not_taken == db => {
+                    let cond = self.boolean(when, c)?;
+                    Some(if taken == db {
+                        cond
+                    } else {
+                        let t = self.s.m.bool(true);
+                        self.s.m.bin(c, Bin::Xor, cond, t)
+                    })
+                }
+                _ => return Ok(()),
+            },
+        };
+        let m0_eff = if let Some(dc) = drain_cond {
+            self.s.m.select(c, dc, z, m0)
+        } else {
+            m0
+        };
+        let mask11 = self.s.m.i32(0x7FF);
+        let sh12 = self.s.m.i32(12);
+        let raw_v = self.s.m.bin(c, Bin::And, m0_eff, mask11);
+        let shifted = self.s.m.bin(c, Bin::LShr, m0_eff, sh12);
+        let raw_p = self.s.m.bin(c, Bin::And, shifted, mask11);
+        let i32t = self.s.t.i32;
+        let kv = self.s.m.i32(cap_v);
+        let kp = self.s.m.i32(cap_p);
+        let v_c = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_v, kv]);
+        let p_c = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_p, kp]);
+        let has_v = self.s.m.cmp(c, pred::NE, v_c, z);
+        let has_p = self.s.m.cmp(c, pred::NE, p_c, z);
+        let nonzero = self.s.m.bin(c, Bin::And, has_v, has_p);
+        let v_out = self.s.m.select(c, nonzero, v_c, z);
+        let p_out = self.s.m.select(c, nonzero, p_c, z);
+        let fty = self.s.m.func_ty(self.s.t.void, vec![i32t, i32t]);
+        self.s.m.ptr(fty);
+        let hint_fn = self
+            .s
+            .m
+            .function("__amer.meshCountsHint", fty, Some(Attr::NoUnwind), false);
+        self.s.m.call(c, hint_fn, vec![v_out, p_out]);
+        Ok(())
+    }
+
     /// Mesh: the thread's index in the group, which is its vertex and
     /// primitive index.
     fn mesh_thread(&mut self) -> V {
@@ -9790,6 +9919,10 @@ impl<'a> Lower<'a> {
             Fields::Sopp { .. } if self.dynamic_mesh.is_some_and(|dm| dm.alloc_site == (b, i)) => {
                 let dm = self.dynamic_mesh.expect("dynamic_mesh");
                 self.mesh_alloc_req(inst, b, i, dm)
+            }
+            Fields::Sopp { .. } if self.mesh_counts_hint.is_some_and(|h| h.alloc_site == (b, i)) => {
+                let h = self.mesh_counts_hint.expect("mesh_counts_hint");
+                self.emit_mesh_counts_hint(inst, b, i, h)
             }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),

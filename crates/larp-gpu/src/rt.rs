@@ -2655,19 +2655,69 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         let dispatched_copy = !share_copy && from_range.is_some() && range.is_some();
-        let (pre_targets, pre_len) = pre_copy_uav_targets(
-            &from_resource,
-            &resource,
-            dispatched_copy.then_some(&ready.copies._pool),
-        );
-        let pre_barriers = pre_targets.map(uav_barrier_for);
         crate::barriers::flush(l);
         l.noted_barrier();
         l.note_rt_write();
-        // SAFETY: an open list; both structures (and the process-lifetime positions pool)
-        // live while the list holds them.
+        let mut pre_eb: Vec<crate::barriers::Buffer> = Vec::with_capacity(3);
+        if from_resource.as_raw() == resource.as_raw() {
+            pre_eb.push(crate::barriers::Buffer::of(
+                &resource,
+                [
+                    crate::barriers::SYNC_ALL_SHADING
+                        | crate::barriers::SYNC_BUILD_RTAS
+                        | crate::barriers::SYNC_COPY_RTAS,
+                    crate::barriers::SYNC_COPY_RTAS,
+                ],
+                [
+                    crate::barriers::ACCESS_RTAS_READ | crate::barriers::ACCESS_RTAS_WRITE,
+                    crate::barriers::ACCESS_RTAS_READ | crate::barriers::ACCESS_RTAS_WRITE,
+                ],
+            ));
+        } else {
+            pre_eb.push(crate::barriers::Buffer::of(
+                &from_resource,
+                [
+                    crate::barriers::SYNC_BUILD_RTAS | crate::barriers::SYNC_COPY_RTAS,
+                    crate::barriers::SYNC_COPY_RTAS,
+                ],
+                [crate::barriers::ACCESS_RTAS_WRITE, crate::barriers::ACCESS_RTAS_READ],
+            ));
+            pre_eb.push(crate::barriers::Buffer::of(
+                &resource,
+                [
+                    crate::barriers::SYNC_ALL_SHADING
+                        | crate::barriers::SYNC_BUILD_RTAS
+                        | crate::barriers::SYNC_COPY_RTAS,
+                    crate::barriers::SYNC_COPY_RTAS,
+                ],
+                [
+                    crate::barriers::ACCESS_RTAS_READ | crate::barriers::ACCESS_RTAS_WRITE,
+                    crate::barriers::ACCESS_RTAS_WRITE,
+                ],
+            ));
+        }
+        if dispatched_copy {
+            pre_eb.push(crate::barriers::Buffer::of(
+                &ready.copies._pool,
+                [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_COMPUTE_SHADING],
+                [
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                ],
+            ));
+        }
+        if !crate::barriers::record_buffers(&l.list, &pre_eb) {
+            let (pre_targets, pre_len) = pre_copy_uav_targets(
+                &from_resource,
+                &resource,
+                dispatched_copy.then_some(&ready.copies._pool),
+            );
+            let pre_barriers = pre_targets.map(uav_barrier_for);
+            // SAFETY: fallback when list7 is unavailable.
+            unsafe { l4.ResourceBarrier(&pre_barriers[..pre_len]) };
+        }
+        // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
-            l4.ResourceBarrier(&pre_barriers[..pre_len]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if !share_copy && let (Some(f), Some(r)) = (&from_range, &range) {
@@ -2687,12 +2737,38 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
-        // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
-        unsafe {
-            if dispatched_copy {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
-            } else {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
+        let mut post_eb: Vec<crate::barriers::Buffer> = Vec::with_capacity(2);
+        post_eb.push(crate::barriers::Buffer::of(
+            &resource,
+            [
+                crate::barriers::SYNC_COPY_RTAS,
+                crate::barriers::SYNC_ALL_SHADING
+                    | crate::barriers::SYNC_BUILD_RTAS
+                    | crate::barriers::SYNC_COPY_RTAS,
+            ],
+            [
+                crate::barriers::ACCESS_RTAS_WRITE,
+                crate::barriers::ACCESS_RTAS_READ | crate::barriers::ACCESS_RTAS_WRITE,
+            ],
+        ));
+        if dispatched_copy {
+            post_eb.push(crate::barriers::Buffer::of(
+                &ready.copies._pool,
+                [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_ALL_SHADING],
+                [
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                ],
+            ));
+        }
+        if !crate::barriers::record_buffers(&l.list, &post_eb) {
+            // SAFETY: fallback when list7 is unavailable.
+            unsafe {
+                if dispatched_copy {
+                    l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
+                } else {
+                    l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
+                }
             }
         }
         l.keep(&from_resource);
@@ -3662,6 +3738,12 @@ fn record_jobs(
 ) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    let use_enhanced = l.list.cast::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7>().is_ok();
+    let scratch_init = if use_enhanced {
+        D3D12_RESOURCE_STATE_COMMON
+    } else {
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+    };
     // Flush any deferred title Enhanced Barriers before RT helper dispatches,
     // position copies, or BLAS/TLAS builds read title vertex/instance buffers
     // (critical when LARP_CARD_TIMES=0 disables EndQuery serialization).
@@ -3683,7 +3765,7 @@ fn record_jobs(
     let mut decoded_span: Option<(u64, u64)> = None;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0
-        && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
+        && let Some(out) = buffer(decoded, scratch_init, "ray tracing decoded inputs")
     {
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
@@ -3757,7 +3839,7 @@ fn record_jobs(
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
+        let Some(out) = buffer(u64::from(job.count) * 64, scratch_init, "ray tracing instances")
         else {
             continue;
         };
@@ -3815,7 +3897,17 @@ fn record_jobs(
             // The array may be written again in place: after any dispatch on this list that
             // read it. Distinct top levels in this batch write disjoint slices of `_pool`.
             if need_barrier {
-                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+                let b = [crate::barriers::Buffer::of(
+                    &ready.copies._pool,
+                    [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_COMPUTE_SHADING],
+                    [
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    ],
+                )];
+                if !use_enhanced || !crate::barriers::record_buffers(&l.list, &b) {
+                    l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+                }
             }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
@@ -3825,16 +3917,52 @@ fn record_jobs(
         written.push(out);
     }
     if !written.is_empty() {
-        let mut barriers = Vec::with_capacity(written.len() + if tables.is_empty() { 0 } else { 2 });
-        if !tables.is_empty() {
-            barriers.push(uav_barrier_for(&ready.counts));
-            barriers.push(uav_barrier_for(&ready.copies._pool));
+        if use_enhanced {
+            let mut eb = Vec::with_capacity(written.len() + if tables.is_empty() { 0 } else { 2 });
+            if !tables.is_empty() {
+                eb.push(crate::barriers::Buffer::of(
+                    &ready.counts,
+                    [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_ALL_SHADING],
+                    [
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    ],
+                ));
+                eb.push(crate::barriers::Buffer::of(
+                    &ready.copies._pool,
+                    [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_ALL_SHADING],
+                    [
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    ],
+                ));
+            }
+            for w in &written {
+                eb.push(crate::barriers::Buffer::of(
+                    w,
+                    [
+                        crate::barriers::SYNC_COMPUTE_SHADING,
+                        crate::barriers::SYNC_BUILD_RTAS | crate::barriers::SYNC_COMPUTE_SHADING,
+                    ],
+                    [
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        crate::barriers::ACCESS_SHADER_RESOURCE,
+                    ],
+                ));
+            }
+            crate::barriers::record_buffers(&l.list, &eb);
+        } else {
+            let mut barriers = Vec::with_capacity(written.len() + if tables.is_empty() { 0 } else { 2 });
+            if !tables.is_empty() {
+                barriers.push(uav_barrier_for(&ready.counts));
+                barriers.push(uav_barrier_for(&ready.copies._pool));
+            }
+            barriers.extend(written.iter().map(|w| {
+                transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            }));
+            // SAFETY: an open list, live buffers in unordered access.
+            unsafe { l.list.ResourceBarrier(&barriers) };
         }
-        barriers.extend(written.iter().map(|w| {
-            transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-        }));
-        // SAFETY: an open list, live buffers in unordered access.
-        unsafe { l.list.ResourceBarrier(&barriers) };
         for w in &written {
             l.keep(w);
         }
@@ -4183,16 +4311,37 @@ fn record_jobs(
     // scratch / prior BLASes are not in `copies`. Static rehydrates read CPU-uploaded
     // vertex/index streams (ordered before this list via the copy queue) and need no
     // pre-build UAV barrier.
-    let mut before = Vec::with_capacity(2);
     if !rehydrate {
-        before.push(uav_barrier());
+        crate::barriers::wait_before_rt_build(l);
     }
     if let Some(p) = &post {
-        before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-    }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    if !before.is_empty() {
-        unsafe { l4.ResourceBarrier(&before) };
+        if use_enhanced {
+            // Buffers have no layout under Enhanced Barriers; declare zero-wait UAV
+            // write access for post-build compacted-size writes from a fresh COMMON buffer.
+            crate::barriers::record_buffers(
+                &l.list,
+                &[crate::barriers::Buffer::of(
+                    &p.resource,
+                    [
+                        crate::barriers::SYNC_NONE,
+                        crate::barriers::SYNC_BUILD_RTAS | crate::barriers::SYNC_EMIT_RTAS_POSTBUILD_INFO,
+                    ],
+                    [
+                        crate::barriers::ACCESS_NO_ACCESS,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    ],
+                )],
+            );
+        } else {
+            // SAFETY: an open list; the post-build buffer is new, in the common state.
+            unsafe {
+                l4.ResourceBarrier(&[transition(
+                    &p.resource,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+        }
     }
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
@@ -4230,7 +4379,8 @@ fn record_jobs(
         // flushing the entire GPU with a NULL UAV barrier.
         let mut active_scratch: Vec<(u64, u64)> = Vec::new();
         let mut active_dest: Vec<(u64, u64)> = Vec::new();
-        let mut active_resources: Vec<ID3D12Resource> = Vec::new();
+        // (resource, role_bits): bit 0 = RTAS dest, bit 1 = scratch UAV
+        let mut active_resources: Vec<(ID3D12Resource, u8)> = Vec::new();
         let mut active_ptrs: Vec<usize> = Vec::new();
         for ((desc, k, slot), (at, need, dest_size, dest_res)) in descs.iter_mut().zip(&scratch_at) {
             let (s_addr, s_res) = match at {
@@ -4241,9 +4391,51 @@ fn record_jobs(
             let d_addr = desc.DestAccelerationStructureData;
             let d_range = (d_addr, d_addr.saturating_add(*dest_size));
             if batch_needs_barrier(&mut active_scratch, &mut active_dest, s_range, d_range) {
-                if !active_resources.is_empty() {
+                if use_enhanced {
+                    if !active_resources.is_empty() {
+                        let eb: Vec<crate::barriers::Buffer> = active_resources
+                            .iter()
+                            .map(|(res, roles)| {
+                                let (a_before, a_after) = match *roles {
+                                    1 => (
+                                        crate::barriers::ACCESS_RTAS_WRITE,
+                                        crate::barriers::ACCESS_RTAS_READ | crate::barriers::ACCESS_RTAS_WRITE,
+                                    ),
+                                    2 => (
+                                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                                    ),
+                                    _ => (
+                                        crate::barriers::ACCESS_RTAS_WRITE
+                                            | crate::barriers::ACCESS_UNORDERED_ACCESS,
+                                        crate::barriers::ACCESS_RTAS_READ
+                                            | crate::barriers::ACCESS_RTAS_WRITE
+                                            | crate::barriers::ACCESS_UNORDERED_ACCESS,
+                                    ),
+                                };
+                                crate::barriers::Buffer::of(
+                                    res,
+                                    [crate::barriers::SYNC_BUILD_RTAS, crate::barriers::SYNC_BUILD_RTAS],
+                                    [a_before, a_after],
+                                )
+                            })
+                            .collect();
+                        crate::barriers::record_buffers(&l.list, &eb);
+                    } else {
+                        let g = [crate::barriers::Global {
+                            sync: [crate::barriers::SYNC_BUILD_RTAS, crate::barriers::SYNC_BUILD_RTAS],
+                            access: [
+                                crate::barriers::ACCESS_RTAS_WRITE | crate::barriers::ACCESS_UNORDERED_ACCESS,
+                                crate::barriers::ACCESS_RTAS_READ
+                                    | crate::barriers::ACCESS_RTAS_WRITE
+                                    | crate::barriers::ACCESS_UNORDERED_ACCESS,
+                            ],
+                        }];
+                        crate::barriers::record_mixed(&l.list, &g, &[], &[]);
+                    }
+                } else if !active_resources.is_empty() {
                     let scoped: Vec<D3D12_RESOURCE_BARRIER> =
-                        active_resources.iter().map(uav_barrier_for).collect();
+                        active_resources.iter().map(|(r, _)| uav_barrier_for(r)).collect();
                     l4.ResourceBarrier(&scoped);
                 } else {
                     l4.ResourceBarrier(&[uav_barrier()]);
@@ -4254,15 +4446,19 @@ fn record_jobs(
             {
                 use windows::core::Interface;
                 let d_ptr = dest_res.as_raw() as usize;
-                if !active_ptrs.contains(&d_ptr) {
+                if let Some(pos) = active_ptrs.iter().position(|&p| p == d_ptr) {
+                    active_resources[pos].1 |= 1;
+                } else {
                     active_ptrs.push(d_ptr);
-                    active_resources.push(dest_res.clone());
+                    active_resources.push((dest_res.clone(), 1));
                 }
                 if let Some(sr) = s_res {
                     let s_ptr = sr.as_raw() as usize;
-                    if !active_ptrs.contains(&s_ptr) {
+                    if let Some(pos) = active_ptrs.iter().position(|&p| p == s_ptr) {
+                        active_resources[pos].1 |= 2;
+                    } else {
                         active_ptrs.push(s_ptr);
-                        active_resources.push(sr.clone());
+                        active_resources.push((sr.clone(), 2));
                     }
                 }
             }
@@ -4280,27 +4476,70 @@ fn record_jobs(
                 l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
             }
         }
-        // Single post-build barrier: flush acceleration-structure UAV writes for
+        // Single post-build barrier: flush acceleration-structure writes for
         // the buffers built in this batch (plus `_pool` if `write_copies` ran)
-        // and (when present) transition the compacted-size post-build buffer to
-        // COPY_SOURCE in the same call.
-        let mut after: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(built_resources.len() + 2);
-        if !writes.is_empty() {
-            after.push(uav_barrier_for(&ready.copies._pool));
-        }
-        for res in &built_resources {
-            after.push(uav_barrier_for(res));
-        }
-        if let Some(post) = &post {
-            after.push(transition(
-                &post.resource,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            ));
-            l.keep(&post.resource);
-        }
-        if !after.is_empty() {
-            l4.ResourceBarrier(&after);
+        // and order the compacted-size post-build buffer for COPY_SOURCE reads.
+        if use_enhanced {
+            let mut after_eb: Vec<crate::barriers::Buffer> = Vec::with_capacity(built_resources.len() + 2);
+            if !writes.is_empty() {
+                after_eb.push(crate::barriers::Buffer::of(
+                    &ready.copies._pool,
+                    [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_ALL_SHADING],
+                    [
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    ],
+                ));
+            }
+            for res in &built_resources {
+                after_eb.push(crate::barriers::Buffer::of(
+                    res,
+                    [
+                        crate::barriers::SYNC_BUILD_RTAS,
+                        crate::barriers::SYNC_ALL_SHADING
+                            | crate::barriers::SYNC_BUILD_RTAS
+                            | crate::barriers::SYNC_COPY_RTAS,
+                    ],
+                    [
+                        crate::barriers::ACCESS_RTAS_WRITE,
+                        crate::barriers::ACCESS_RTAS_READ | crate::barriers::ACCESS_RTAS_WRITE,
+                    ],
+                ));
+            }
+            if let Some(post) = &post {
+                after_eb.push(crate::barriers::Buffer::of(
+                    &post.resource,
+                    [
+                        crate::barriers::SYNC_BUILD_RTAS | crate::barriers::SYNC_EMIT_RTAS_POSTBUILD_INFO,
+                        crate::barriers::SYNC_COPY,
+                    ],
+                    [
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        crate::barriers::ACCESS_COPY_SOURCE,
+                    ],
+                ));
+                l.keep(&post.resource);
+            }
+            crate::barriers::record_buffers(&l.list, &after_eb);
+        } else {
+            let mut after: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(built_resources.len() + 2);
+            if !writes.is_empty() {
+                after.push(uav_barrier_for(&ready.copies._pool));
+            }
+            for res in &built_resources {
+                after.push(uav_barrier_for(res));
+            }
+            if let Some(post) = &post {
+                after.push(transition(
+                    &post.resource,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ));
+                l.keep(&post.resource);
+            }
+            if !after.is_empty() {
+                l4.ResourceBarrier(&after);
+            }
         }
     }
     for (dest, resource, gpu, span, holds) in &tops {
@@ -4422,7 +4661,7 @@ impl StaticCompactions {
         use windows::core::Interface;
         let Ok(l4) = list.cast::<ID3D12GraphicsCommandList4>() else { return false };
         let mut dst_ptrs: Vec<usize> = Vec::with_capacity(self.items.len());
-        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(self.items.len());
+        let mut dst_resources: Vec<ID3D12Resource> = Vec::with_capacity(self.items.len());
         for item in &self.items {
             // SAFETY: open list, source BLAS build already completed (`built_at <= finished`),
             // destination `new_lease` has `len >= compacted_size`.
@@ -4436,12 +4675,31 @@ impl StaticCompactions {
             let ptr = item.new_lease.resource.as_raw() as usize;
             if !dst_ptrs.contains(&ptr) {
                 dst_ptrs.push(ptr);
-                barriers.push(uav_barrier_for(&item.new_lease.resource));
+                dst_resources.push(item.new_lease.resource.clone());
             }
         }
-        if !barriers.is_empty() {
-            // SAFETY: open list, live destination slab buffers.
-            unsafe { l4.ResourceBarrier(&barriers) };
+        if !dst_resources.is_empty() {
+            let eb: Vec<crate::barriers::Buffer> = dst_resources
+                .iter()
+                .map(|r| {
+                    crate::barriers::Buffer::of(
+                        r,
+                        [
+                            crate::barriers::SYNC_COPY_RTAS,
+                            crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_BUILD_RTAS,
+                        ],
+                        [
+                            crate::barriers::ACCESS_RTAS_WRITE,
+                            crate::barriers::ACCESS_RTAS_READ,
+                        ],
+                    )
+                })
+                .collect();
+            if !crate::barriers::record_buffers(list, &eb) {
+                let legacy: Vec<D3D12_RESOURCE_BARRIER> = dst_resources.iter().map(uav_barrier_for).collect();
+                // SAFETY: open list, live destination slab buffers.
+                unsafe { l4.ResourceBarrier(&legacy) };
+            }
         }
         true
     }
@@ -4599,9 +4857,21 @@ fn give_sizes(
         }
     }
     if !copied_buffers.is_empty() {
-        let barriers: Vec<D3D12_RESOURCE_BARRIER> = copied_buffers.iter().map(uav_barrier_for).collect();
-        // SAFETY: an open list; live destination buffers.
-        unsafe { l.list.ResourceBarrier(&barriers) };
+        let eb: Vec<crate::barriers::Buffer> = copied_buffers
+            .iter()
+            .map(|r| {
+                crate::barriers::Buffer::of(
+                    r,
+                    [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+                    [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
+                )
+            })
+            .collect();
+        if !crate::barriers::record_buffers(&l.list, &eb) {
+            let barriers: Vec<D3D12_RESOURCE_BARRIER> = copied_buffers.iter().map(uav_barrier_for).collect();
+            // SAFETY: an open list; live destination buffers.
+            unsafe { l.list.ResourceBarrier(&barriers) };
+        }
     }
 }
 

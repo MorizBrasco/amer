@@ -100,17 +100,17 @@ const SYNC_INDEX_INPUT: u32 = 0x4;
 const SYNC_VERTEX_SHADING: u32 = 0x8;
 const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
-const SYNC_COMPUTE_SHADING: u32 = 0x80;
+pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 const SYNC_RAYTRACING: u32 = 0x100;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 const SYNC_RESOLVE: u32 = 0x400;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
-const SYNC_EMIT_RTAS_POSTBUILD_INFO: u32 = 0x4000;
+pub(crate) const SYNC_EMIT_RTAS_POSTBUILD_INFO: u32 = 0x4000;
 pub(crate) const SYNC_CLEAR_UAV: u32 = 0x8000;
-const SYNC_BUILD_RTAS: u32 = 0x80_0000;
-const SYNC_COPY_RTAS: u32 = 0x100_0000;
+pub(crate) const SYNC_BUILD_RTAS: u32 = 0x80_0000;
+pub(crate) const SYNC_COPY_RTAS: u32 = 0x100_0000;
 const SYNC_ANY_SHADING: u32 = SYNC_VERTEX_SHADING
     | SYNC_PIXEL_SHADING
     | SYNC_COMPUTE_SHADING
@@ -144,10 +144,10 @@ pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
 const ACCESS_RESOLVE_DEST: u32 = 0x1000;
 const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
-const ACCESS_RTAS_READ: u32 = 0x4000;
-const ACCESS_RTAS_WRITE: u32 = 0x8000;
+pub(crate) const ACCESS_RTAS_READ: u32 = 0x4000;
+pub(crate) const ACCESS_RTAS_WRITE: u32 = 0x8000;
 const ACCESS_SHADING_RATE_SOURCE: u32 = 0x1_0000;
-const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+pub(crate) const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 /// Access bits legal only on textures (never on `D3D12_BUFFER_BARRIER`).
 const TEXTURE_ONLY_ACCESS: u32 = ACCESS_RENDER_TARGET
     | ACCESS_DEPTH_STENCIL_WRITE
@@ -266,7 +266,7 @@ pub(crate) struct Buffer {
 }
 
 impl Buffer {
-    fn of(resource: &ID3D12Resource, sync: [u32; 2], access: [u32; 2]) -> Self {
+    pub(crate) fn of(resource: &ID3D12Resource, sync: [u32; 2], access: [u32; 2]) -> Self {
         Self { sync, access, resource: resource.as_raw(), offset: 0, size: u64::MAX }
     }
 }
@@ -655,6 +655,43 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     }
 }
 
+/// One `Barrier` call of Enhanced Buffer barriers into `list`. Returns `true`
+/// when recorded (or when `barriers` is empty), or `false` if `list` does not
+/// support `ID3D12GraphicsCommandList7` so callers can fall back to legacy barriers.
+pub(crate) fn record_buffers(list: &ID3D12GraphicsCommandList, barriers: &[Buffer]) -> bool {
+    if barriers.is_empty() {
+        return true;
+    }
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => {
+            record(&list7, &[], barriers, &[]);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// One fused `Barrier` call combining optional global, buffer, and texture
+/// Enhanced Barrier groups into `list`. Returns `false` only when `list` lacks
+/// `ID3D12GraphicsCommandList7`.
+pub(crate) fn record_mixed(
+    list: &ID3D12GraphicsCommandList,
+    globals: &[Global],
+    buffers: &[Buffer],
+    textures: &[Texture],
+) -> bool {
+    if globals.is_empty() && buffers.is_empty() && textures.is_empty() {
+        return true;
+    }
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => {
+            record(&list7, globals, buffers, textures);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// Records a scoped Enhanced Texture UAV barrier on an enhanced-barrier twin
 /// texture (`LAYOUT_UNORDERED_ACCESS -> LAYOUT_UNORDERED_ACCESS`).
 pub(crate) fn record_twin_uav(list: &HostList, texture: &ID3D12Resource) {
@@ -676,13 +713,21 @@ pub(crate) fn record_twin_uav(list: &HostList, texture: &ID3D12Resource) {
 
 /// Maps one side `(sync, access)` of a title depth+UAV barrier to a legal
 /// `(sync, access)` pair for the depth texture's colour/plane twin resting in
-/// `LAYOUT_UNORDERED_ACCESS`.
+/// `LAYOUT_UNORDERED_ACCESS`. Strips non-UAV sync bits (such as `SYNC_DEPTH_STENCIL`)
+/// and falls back to `SYNC_ALL_SHADING | SYNC_CLEAR_UAV` instead of `SYNC_ALL`,
+/// since twins in `LAYOUT_UNORDERED_ACCESS` are only accessed by shaders or UAV clears.
 fn twin_side(sync: u32, _access: u32) -> (u32, u32) {
-    if sync != SYNC_NONE && (sync & SYNC_ALL) == 0 && (sync & !UAV_SYNC_MASK) == 0 {
-        (sync, ACCESS_UNORDERED_ACCESS)
-    } else {
-        (SYNC_ALL, ACCESS_UNORDERED_ACCESS)
+    const NARROW_UAV_SYNC: u32 = UAV_SYNC_MASK & !SYNC_ALL;
+    if sync == SYNC_NONE {
+        return (SYNC_NONE, ACCESS_NO_ACCESS);
     }
+    if (sync & SYNC_ALL) == 0 {
+        let uav = sync & NARROW_UAV_SYNC;
+        if uav != 0 {
+            return (uav, ACCESS_UNORDERED_ACCESS);
+        }
+    }
+    (SYNC_ALL_SHADING | SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS)
 }
 
 /// Merges two already-sanitized [`twin_side`] sync scopes when a single title
@@ -696,13 +741,17 @@ fn merge_twin_sync(a: u32, b: u32) -> u32 {
 }
 
 /// The barriers that take the whole of a depth texture from the common
-/// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
-/// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
-/// where an entry takes the whole texture out of UNORDERED_ACCESS.
-pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture; 2] {
+/// layout to DEPTH_STENCIL_WRITE and on to either `after` (fused final
+/// `(layout, access, sync)`, avoiding a redundant `DEPTH_STENCIL_WRITE -> COMMON -> after`
+/// round-trip and forced HTILE decompression) or back to `LAYOUT_COMMON`.
+pub(crate) fn depth_written_to(
+    texture: &crate::resource::HostTexture,
+    after: Option<(u32, u32, u32)>,
+) -> [Texture; 2] {
     use windows::core::Interface;
     let resource = texture.texture.as_raw();
     let (common, write) = (LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE);
+    let (after_layout, after_access, after_sync) = after.unwrap_or((common, ACCESS_COMMON, SYNC_ALL));
     [
         Texture {
             sync: [SYNC_ALL, SYNC_DEPTH_STENCIL],
@@ -713,9 +762,9 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
             flags: 0,
         },
         Texture {
-            sync: [SYNC_DEPTH_STENCIL, SYNC_ALL],
-            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
-            layout: [write, common],
+            sync: [SYNC_DEPTH_STENCIL, after_sync],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, after_access],
+            layout: [write, after_layout],
             resource,
             sub: WHOLE,
             flags: 0,
@@ -1174,6 +1223,7 @@ impl Read {
     /// COMPUTE_SHADING, AccessAfter INDIRECT_ARGUMENT gets SHADER_RESOURCE.
     /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
     /// promise it.)
+    #[allow(dead_code)]
     fn widen(&mut self) {
         for g in &mut self.kept {
             let before = *g;
@@ -1239,22 +1289,33 @@ impl Read {
         if depth_unordered && (from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS)
             && let Some(twin) = twin.or_else(|| crate::resource::ensure_twin(resource))
         {
+            let will_twin_in = to == LAYOUT_UNORDERED_ACCESS
+                && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+                && r.flags & 1 == 0;
+            // Honour D3D12_TEXTURE_BARRIER_FLAG_DISCARD (bit 0) on twin_out too:
+            // copying or drawing a discarded depth texture back from its twin is dead work.
+            let will_twin_out = !will_twin_in
+                && from == LAYOUT_UNORDERED_ACCESS
+                && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+                && r.flags & 1 == 0;
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: emit scoped Enhanced Texture barriers on
             // the twin resource(s) directly whenever the twin was created with
-            // Enhanced Barriers (`twin.enhanced`), instead of degrading to a
-            // global pipeline barrier.
+            // Enhanced Barriers (`twin.enhanced`), skipping planes that `twins_in` /
+            // `twins_out` already bracket with `around()` or that have no created UAV.
             if twin.enhanced {
-                self.take_twin(&twin, r.sync, r.access);
+                let can_copy = !(twin.through.is_some() && r.sub != WHOLE);
+                let need_colour = twin.has_colour_uav() && !(can_copy && (will_twin_in || will_twin_out));
+                let need_plane = twin.has_plane_uav() && !(can_copy && will_twin_out);
+                if need_colour || need_plane {
+                    self.take_twin_planes(&twin, r.sync, r.access, need_colour, need_plane);
+                }
             } else {
                 self.take(Global { sync: r.sync, access: r.access });
             }
-            if to == LAYOUT_UNORDERED_ACCESS
-                && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
-                && r.flags & 1 == 0
-            {
+            if will_twin_in {
                 self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            } else if will_twin_out {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
@@ -1339,9 +1400,16 @@ impl Read {
         });
     }
 
-    /// Scoped Enhanced Texture barrier on `twin.colour` (and `twin.plane` if
-    /// present) replacing the legacy global barrier for `depth_and_unordered`.
-    fn take_twin(&mut self, twin: &std::sync::Arc<crate::resource::Twin>, sync: [u32; 2], access: [u32; 2]) {
+    /// Scoped Enhanced Texture barrier on the requested plane(s) of `twin`
+    /// replacing the legacy global barrier for `depth_and_unordered`.
+    fn take_twin_planes(
+        &mut self,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        sync: [u32; 2],
+        access: [u32; 2],
+        need_colour: bool,
+        need_plane: bool,
+    ) {
         let g = Global { sync, access };
         if !g.known() {
             #[cfg(feature = "diagnostics")]
@@ -1362,8 +1430,10 @@ impl Read {
         if !self.twin_holds.iter().any(|held| std::sync::Arc::ptr_eq(held, twin)) {
             self.twin_holds.push(twin.clone());
         }
-        self.push_twin_barrier(twin.colour.texture.as_raw(), [s0, s1], [a0, a1]);
-        if let Some(plane) = &twin.plane {
+        if need_colour {
+            self.push_twin_barrier(twin.colour.texture.as_raw(), [s0, s1], [a0, a1]);
+        }
+        if need_plane && let Some(plane) = &twin.plane {
             self.push_twin_barrier(plane.texture.as_raw(), [s0, s1], [a0, a1]);
         }
     }
@@ -1680,6 +1750,31 @@ pub(crate) fn wait_copy_buffer_after(list: &HostList, resource: &ID3D12Resource,
     }
     let b = Buffer::of(resource, [SYNC_COPY, SYNC_ALL], [access_before, ACCESS_COMMON]);
     record(&list.list7, &[], &[b], &[]);
+}
+
+/// Narrow Enhanced `D3D12_GLOBAL_BARRIER` emitted before dynamic ray-tracing
+/// acceleration-structure builds and position-copy dispatches (`crate::rt::built`).
+/// Replaces a legacy NULL `D3D12_RESOURCE_BARRIER_TYPE_UAV` (which stalls every
+/// graphics/pixel/RT/depth stage across the GPU) with an exact producer->RTAS/CS
+/// dependency so unrelated render-target/depth/pixel work is not drained.
+pub(crate) const PRE_RT_BUILD_GLOBAL: Global = Global {
+    sync: [
+        SYNC_ALL_SHADING | SYNC_BUILD_RTAS | SYNC_COPY,
+        SYNC_COMPUTE_SHADING | SYNC_BUILD_RTAS,
+    ],
+    access: [
+        ACCESS_UNORDERED_ACCESS | ACCESS_RTAS_WRITE | ACCESS_COPY_DEST,
+        ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_RTAS_READ | ACCESS_RTAS_WRITE,
+    ],
+};
+
+/// Records [`PRE_RT_BUILD_GLOBAL`] on `list` before dynamic RTAS builds/copies.
+pub(crate) fn wait_before_rt_build(list: &HostList) {
+    flush(list);
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| "wait (ours, before dynamic RTAS build): narrow global barrier".to_owned());
+    record(&list.list7, &[PRE_RT_BUILD_GLOBAL], &[], &[]);
 }
 
 /// Whether `shadow` may be placed in the aliased pool heap (`crate::poolheap`),
@@ -2245,9 +2340,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.direct = unsafe { list.list7.GetType() }
             == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
         self::read(count, groups, read);
-        if !defer {
-            read.widen();
-        }
+        // Never widen every EXECUTE_INDIRECT barrier globally to stall COMPUTE_SHADING:
+        // `note_indirect_producer` below tracks producer sync/access lazily so
+        // `flush_for_clamp` emits a scoped buffer barrier only for clamped indirect draws.
         read.host_access();
         read.compact_kept();
         #[cfg(feature = "diagnostics")]
@@ -2274,22 +2369,69 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for twin in &read.twin_holds {
             list.holds_twin(twin);
         }
+        // Fuse post-record_plane_pass depth transitions directly from
+        // DEPTH_STENCIL_WRITE to the title's target layout when the whole
+        // texture leaves UNORDERED_ACCESS cleanly, skipping the intermediate
+        // DEPTH_STENCIL_WRITE -> COMMON -> after round-trip & HTILE decompress.
+        let mut fused_after: Vec<Option<(u32, u32, u32)>> = Vec::new();
+        if !read.twins.is_empty() && read.zeroed.is_empty() {
+            fused_after.resize(read.twins.len(), None);
+            let mut suppressed: Vec<usize> = Vec::new();
+            for (idx, &(is_in, at, ref twin, sub)) in read.twins.iter().enumerate() {
+                if is_in || sub != WHOLE || !twin.enhanced || !twin.has_plane_uav() {
+                    continue;
+                }
+                if read.twins.iter().filter(|t| t.1 == at).count() != 1 {
+                    continue;
+                }
+                let res_raw = read.copies[at].texture.as_raw();
+                let mut found: Option<usize> = None;
+                let mut multi = false;
+                for (ti, tex) in read.textures.iter().enumerate() {
+                    if tex.resource == res_raw {
+                        if found.is_some() {
+                            multi = true;
+                            break;
+                        }
+                        found = Some(ti);
+                    }
+                }
+                if multi {
+                    continue;
+                }
+                if let Some(ti) = found {
+                    let tex = &read.textures[ti];
+                    if tex.sub == WHOLE
+                        && tex.layout[0] == LAYOUT_COMMON
+                        && tex.layout[1] != LAYOUT_COMMON
+                        && tex.flags == 0
+                    {
+                        fused_after[idx] = Some((tex.layout[1], tex.access[1], tex.sync[1]));
+                        suppressed.push(ti);
+                    }
+                }
+            }
+            if !suppressed.is_empty() {
+                suppressed.sort_unstable();
+                for ti in suppressed.into_iter().rev() {
+                    read.textures.remove(ti);
+                }
+            }
+        }
         read.textures.append(&mut read.twin_barriers);
         if !defer || !read.twins.is_empty() || !read.zeroed.is_empty() {
             if defer {
                 flush(list);
             }
             if !read.twins.is_empty() {
-                list.twins_out(&read.copies, &read.twins);
+                list.twins_out(&read.copies, &read.twins, &fused_after);
             }
             if !(read.kept.is_empty() && read.textures.is_empty()) {
                 if !read.kept.is_empty() {
                     list.noted_barrier();
-                    if defer {
-                        let mut pending = list.pending_barriers();
-                        for &g in &read.kept {
-                            pending.note_indirect_producer(g);
-                        }
+                    let mut pending = list.pending_barriers();
+                    for &g in &read.kept {
+                        pending.note_indirect_producer(g);
                     }
                 }
                 #[cfg(feature = "diagnostics")]
@@ -3111,6 +3253,22 @@ mod tests {
             side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
             (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
         );
+    }
+
+    #[test]
+    fn pre_rt_build_global_barrier_is_narrow_and_spec_legal() {
+        let g = PRE_RT_BUILD_GLOBAL;
+        assert!(g.global_takes(), "PRE_RT_BUILD_GLOBAL must be valid as D3D12_GLOBAL_BARRIER");
+        assert_eq!(g.sync[0] & SYNC_ALL, 0, "must not combine SYNC_ALL on before-side");
+        assert_eq!(g.sync[1] & SYNC_ALL, 0, "must not stall SYNC_ALL on after-side");
+        assert_eq!(g.sync[1] & (SYNC_PIXEL_SHADING | SYNC_RENDER_TARGET | SYNC_DEPTH_STENCIL), 0);
+        assert_eq!(g.access[0] & TEXTURE_ONLY_ACCESS, 0);
+        assert_eq!(g.access[1] & TEXTURE_ONLY_ACCESS, 0);
+        assert_ne!(g.sync[0] & SYNC_ALL_SHADING, 0);
+        assert_ne!(g.sync[0] & SYNC_BUILD_RTAS, 0);
+        assert_ne!(g.sync[0] & SYNC_COPY, 0);
+        assert_ne!(g.sync[1] & SYNC_COMPUTE_SHADING, 0);
+        assert_ne!(g.sync[1] & SYNC_BUILD_RTAS, 0);
     }
 
     #[test]
@@ -3981,6 +4139,27 @@ mod tests {
 
         // Out-of-bounds subresource returns None
         assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 12), None);
+    }
+
+    #[test]
+    fn twin_side_strips_depth_sync_and_never_emits_sync_all() {
+        // Pure compute sync stays compute.
+        assert_eq!(twin_side(SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS), (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS));
+        // Mixed DEPTH_STENCIL | COMPUTE_SHADING strips DEPTH_STENCIL instead of escalating to SYNC_ALL.
+        assert_eq!(
+            twin_side(SYNC_DEPTH_STENCIL | SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS),
+            (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS),
+        );
+        // Pure DEPTH_STENCIL or SYNC_ALL narrows to shading + clear UAV (never SYNC_ALL).
+        assert_eq!(
+            twin_side(SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE),
+            (SYNC_ALL_SHADING | SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS),
+        );
+        assert_eq!(
+            twin_side(SYNC_ALL, ACCESS_COMMON),
+            (SYNC_ALL_SHADING | SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS),
+        );
+        assert_eq!(twin_side(SYNC_NONE, ACCESS_NO_ACCESS), (SYNC_NONE, ACCESS_NO_ACCESS));
     }
 
 }

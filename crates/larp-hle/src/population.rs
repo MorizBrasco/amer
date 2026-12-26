@@ -24,6 +24,8 @@ struct PopulationState {
     crowd_scale_bits: AtomicU32,
     crowd_cap_scale_bits: AtomicU32,
     traffic_scale_bits: AtomicU32,
+    guard_crowd_bits: AtomicU32,
+    guard_traffic_bits: AtomicU32,
     crowd_hooked: AtomicBool,
     traffic_hooked: AtomicBool,
     targets: OnceLock<HookTargets>,
@@ -44,6 +46,8 @@ impl PopulationState {
             crowd_scale_bits: AtomicU32::new(1.0_f32.to_bits()),
             crowd_cap_scale_bits: AtomicU32::new(1.0_f32.to_bits()),
             traffic_scale_bits: AtomicU32::new(1.0_f32.to_bits()),
+            guard_crowd_bits: AtomicU32::new(1.0_f32.to_bits()),
+            guard_traffic_bits: AtomicU32::new(1.0_f32.to_bits()),
             crowd_hooked: AtomicBool::new(false),
             traffic_hooked: AtomicBool::new(false),
             targets: OnceLock::new(),
@@ -99,9 +103,25 @@ impl PopulationState {
         self.crowd_hooked.load(Ordering::Acquire)
     }
 
+    fn guard_crowd(&self) -> f32 {
+        f32::from_bits(self.guard_crowd_bits.load(Ordering::Acquire))
+    }
+
+    fn guard_traffic(&self) -> f32 {
+        f32::from_bits(self.guard_traffic_bits.load(Ordering::Acquire))
+    }
+
+    fn set_guard_multipliers(&self, crowd: f32, traffic: f32) {
+        let c = if crowd.is_finite() { crowd.clamp(0.0, 1.0) } else { 1.0 };
+        let t = if traffic.is_finite() { traffic.clamp(0.0, 1.0) } else { 1.0 };
+        self.guard_crowd_bits.store(c.to_bits(), Ordering::Release);
+        self.guard_traffic_bits.store(t.to_bits(), Ordering::Release);
+        self.sync_targets();
+    }
+
     fn effective_crowd(&self) -> f32 {
         if self.is_crowd_hooked() {
-            self.crowd()
+            (self.crowd() * self.guard_crowd()).clamp(0.0, MAX_DENSITY_SCALE)
         } else {
             1.0
         }
@@ -109,7 +129,7 @@ impl PopulationState {
 
     fn effective_crowd_cap(&self) -> f32 {
         if self.is_crowd_hooked() {
-            self.crowd_cap()
+            (self.crowd_cap() * self.guard_crowd()).clamp(0.0, 1.0)
         } else {
             1.0
         }
@@ -131,7 +151,7 @@ impl PopulationState {
 
     fn effective_traffic(&self) -> f32 {
         if self.is_traffic_hooked() {
-            self.traffic()
+            (self.traffic() * self.guard_traffic()).clamp(0.0, MAX_DENSITY_SCALE)
         } else {
             1.0
         }
@@ -195,6 +215,12 @@ pub fn set_traffic(scale: Option<f32>) {
 /// Current requested vehicle traffic density multiplier.
 pub fn traffic() -> f32 {
     STATE.traffic()
+}
+
+/// Sets multiplicative crowd/traffic factors from `sceneguard` (`0.0..=1.0`)
+/// without overwriting the user's own F10 density choices.
+pub(crate) fn set_guard_multipliers(crowd: f32, traffic: f32) {
+    STATE.set_guard_multipliers(crowd, traffic);
 }
 
 /// Status string for F10 `crowd_density` diagnostics when crowd hooks are unavailable.
@@ -261,6 +287,15 @@ mod tests {
 
         state.mark_hooked(true, true);
         assert!((bits(&TEST_CROWD_CAP) - 0.4).abs() < 1e-6);
+        assert!((bits(&TEST_CROWD) - 0.4).abs() < 1e-6);
+        assert!((bits(&TEST_TRAFFIC) - 0.6).abs() < 1e-6);
+
+        // Scene guard composes multiplicatively without clobbering user scales.
+        state.set_guard_multipliers(0.5, 0.5);
+        assert!((bits(&TEST_CROWD_CAP) - 0.2).abs() < 1e-6);
+        assert!((bits(&TEST_CROWD) - 0.2).abs() < 1e-6);
+        assert!((bits(&TEST_TRAFFIC) - 0.3).abs() < 1e-6);
+        state.set_guard_multipliers(1.0, 1.0);
         assert!((bits(&TEST_CROWD) - 0.4).abs() < 1e-6);
         assert!((bits(&TEST_TRAFFIC) - 0.6).abs() < 1e-6);
     }

@@ -488,6 +488,59 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
+/// Builds Enhanced Barriers ordering prior shader/copy writes to each
+/// readback shadow buffer ahead of `CopyBufferRegion` (`SYNC_COPY` / `COPY_SOURCE`).
+/// Falls back to a single `FULL` global barrier if any shadow resides in an
+/// aliased pool heap (`barriers::shadow_in_poolheap`).
+pub(super) fn enhanced_barriers(
+    copies: &[Copy],
+) -> (Vec<crate::barriers::Global>, Vec<crate::barriers::Buffer>) {
+    if copies.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut buffers = Vec::with_capacity(copies.len());
+    let mut seen: Vec<usize> = Vec::with_capacity(copies.len());
+    for c in copies {
+        if crate::barriers::shadow_in_poolheap(&c.shadow) {
+            return (vec![crate::barriers::FULL], Vec::new());
+        }
+        let ptr = c.shadow.buffer.as_raw() as usize;
+        if !seen.contains(&ptr) {
+            seen.push(ptr);
+            buffers.push(crate::barriers::Buffer::of(
+                &c.shadow.buffer,
+                [
+                    crate::barriers::SYNC_ALL_SHADING
+                        | crate::barriers::SYNC_CLEAR_UAV
+                        | crate::barriers::SYNC_COPY,
+                    crate::barriers::SYNC_COPY,
+                ],
+                [
+                    crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                ],
+            ));
+        }
+    }
+    (Vec::new(), buffers)
+}
+
+/// Records only the `CopyBufferRegion` commands for `copies` after barriers
+/// have already been emitted by [`enhanced_barriers`].
+pub(super) fn record_copies_only(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
+    if copies.is_empty() {
+        return;
+    }
+    // SAFETY: an open list; card buffers and read-back buffers are live and ordered.
+    unsafe {
+        for c in copies {
+            for &(from, to) in &c.ranges {
+                list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
+            }
+        }
+    }
+}
+
 /// Records `copies` on `list`, behind what the submission's shaders wrote.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {

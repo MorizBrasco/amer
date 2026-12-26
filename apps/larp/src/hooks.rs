@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -3439,6 +3439,62 @@ fn parse_sun_atlas(value: Option<&str>) -> Result<u32, &str> {
     }
 }
 
+/// Optional Asymmetric `IC_B`-Only far-cell cadence (`0x146B4DE0C`, 32,768 far cells).
+/// Keeps near-camera `IC_A` (`0x146B4DD80`, 4,096 cells) and `ic_pool_tier=5` 100% Stock
+/// to avoid near-camera GI trailing. Default `None` (OFF, 100% Stock `[256, 256, 64, 64]`).
+fn parse_rt_icb_tune(value: Option<&str>) -> Option<[u32; 4]> {
+    let raw = value?.trim().to_ascii_lowercase();
+    match raw.as_str() {
+        "" | "0" | "off" | "false" | "no" => None,
+        "1" | "on" | "true" | "yes" | "med" | "default" => Some([160, 160, 48, 48]),
+        "2" | "strong" | "half" => Some([128, 128, 32, 32]),
+        _ => None,
+    }
+}
+
+fn rt_icb_tune() -> Option<[u32; 4]> {
+    static VAL: OnceLock<Option<[u32; 4]>> = OnceLock::new();
+    *VAL.get_or_init(|| parse_rt_icb_tune(std::env::var("LARP_RT_ICB_TUNE").ok().as_deref()))
+}
+
+const RTGI_RAY_BUDGET_DEFAULT_OPTIN: f32 = 0.80;
+const RTGI_RAY_BUDGET_MIN: f32 = 0.50;
+/// All 4 RT quality tier `+0x08` entries (Low/Med/High/Ultra) + runtime mirror `0x146B4DCE8`.
+/// `0x141EEA8CD` copies `[tier + 0x08]` -> `0x146B4DCE8` and `0x1435673AB` multiplies
+/// `w * h * 128 * min([0x146B4DCE8], ...)` into `CBV[+0x1F0]`.
+const RTGI_RAY_BUDGET_RVAS: [usize; 5] = [
+    0x6B4_D768, // Low  +0x08
+    0x6B4_D868, // Med  +0x08 (Series S)
+    0x6B4_D968, // High +0x08 (Series X)
+    0x6B4_DA68, // Ultra +0x08
+    0x6B4_DCE8, // Runtime mirror
+];
+
+/// Optional RTGI ray budget scale (`LARP_RTGI_RAY_BUDGET`, default `None` = 1.00 Stock).
+/// Accepts `1|on|true` (`0.80`) or a float in `[0.50, 0.99]`. Keeps all 3 GI bounce bits ON.
+fn parse_rtgi_ray_budget(value: Option<&str>) -> Option<f32> {
+    let raw = value?.trim().to_ascii_lowercase();
+    match raw.as_str() {
+        "" | "0" | "off" | "false" | "no" => None,
+        "1" | "on" | "true" | "yes" => Some(RTGI_RAY_BUDGET_DEFAULT_OPTIN),
+        _ => {
+            let v: f32 = raw.parse().ok()?;
+            if !v.is_finite() || v <= 0.0 || v >= 0.999 {
+                None
+            } else {
+                Some(v.clamp(RTGI_RAY_BUDGET_MIN, 0.99))
+            }
+        }
+    }
+}
+
+fn rtgi_ray_budget() -> Option<f32> {
+    static VAL: OnceLock<Option<f32>> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        parse_rtgi_ray_budget(std::env::var("LARP_RTGI_RAY_BUDGET").ok().as_deref())
+    })
+}
+
 fn sun_atlas_size() -> u32 {
     static SIZE: OnceLock<u32> = OnceLock::new();
     *SIZE.get_or_init(|| {
@@ -3723,6 +3779,63 @@ pub fn pongo_rt_tune(blake3_hex: &str, base: usize) {
         }
     };
 
+    // C. Independent opt-in RAGE9 Asymmetric `IC_B`-Only far-cell cadence (`LARP_RT_ICB_TUNE=1|2`):
+    //    Patches ONLY `0x146B4DE0C` (32,768 far cells), keeping near-camera `IC_A` (`0x146B4DD80`)
+    //    and `ic_pool_tier=5` (`0x146B4D958`) 100% Stock. Works across all GPUs (4/6/8/12+ GB).
+    //    Skipped if `TierBExtreme` is active (which applies its own `[112,112,36,36]` patch).
+    let tier = tune_tier();
+    if let Some(icb) = rt_icb_tune() {
+        if tier != TuneTier::TierBExtreme {
+            let mut old_icb = [0u8; 16];
+            let mut new_icb = [0u8; 16];
+            for (i, (&ov, &nv)) in [256u32, 256, 64, 64].iter().zip(icb.iter()).enumerate() {
+                old_icb[i * 4..i * 4 + 4].copy_from_slice(&ov.to_le_bytes());
+                new_icb[i * 4..i * 4 + 4].copy_from_slice(&nv.to_le_bytes());
+            }
+            // SAFETY: exact master build verified by hash and original `[256,256,64,64]` before title start.
+            match unsafe { larp_loader::patch(base + 0x6B4_DE0C, &old_icb, &new_icb) } {
+                Ok(()) => tracing::info!(
+                    ic_b = ?icb,
+                    "hook: R1 asymmetric IC_B-only cadence applied (IC_A near & pool tier 5 kept 100% Stock)"
+                ),
+                Err(e) => tracing::warn!(
+                    ic_b = ?icb,
+                    "hook: R1 asymmetric IC_B-only patch at title+0x6b4de0c failed: {e}"
+                ),
+            }
+        }
+    }
+
+    // D. Independent opt-in RAGE9 RTGI `ray_budget` (`LARP_RTGI_RAY_BUDGET=0.80`):
+    //    Patches all 4 RT tier `+0x08` entries + runtime mirror `0x146B4DCE8` (avoiding the
+    //    `0x141EEA8CD` overwrite trap) while keeping all 3/3 GI bounce bits `+0xBC..+0xC8` ON.
+    //    Works across all GPUs (4/6/8/12+ GB) and both Series S and Series X presets.
+    if let Some(budget) = rtgi_ray_budget() {
+        let old_one = 1.0f32.to_le_bytes();
+        let new_val = budget.to_le_bytes();
+        let mut patched = 0usize;
+        for &rva in &RTGI_RAY_BUDGET_RVAS {
+            // SAFETY: exact master build verified by hash and original `1.0f32` (`0x3f800000`) before title start.
+            if unsafe { larp_loader::patch(base + rva, &old_one, &new_val) }.is_ok() {
+                patched += 1;
+            }
+        }
+        if patched == RTGI_RAY_BUDGET_RVAS.len() {
+            tracing::info!(
+                ray_budget = budget,
+                sites = patched,
+                "hook: R3 RTGI ray_budget applied across all RT tiers + mirror (3/3 GI bounce flags kept 100% ON)"
+            );
+        } else {
+            tracing::warn!(
+                ray_budget = budget,
+                sites = patched,
+                expected = RTGI_RAY_BUDGET_RVAS.len(),
+                "hook: R3 RTGI ray_budget partially patched"
+            );
+        }
+    }
+
     if !rt_tune_on() {
         tracing::info!(
             sun_atlas,
@@ -3731,7 +3844,6 @@ pub fn pongo_rt_tune(blake3_hex: &str, base: usize) {
         );
         return;
     }
-    let tier = tune_tier();
     if tier == TuneTier::StockSafe {
         tracing::info!(
             tier = tier.label(),
@@ -3980,12 +4092,214 @@ pub fn population(blake3_hex: &str, base: usize) {
     larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
 }
 
+// ---------------------------------------------------------------------------
+// OVAT 3 — Per-View Secondary/Shadow Sub-Texel Culling (`0x140770B10`)
+// ---------------------------------------------------------------------------
+
+const SECONDARY_CULL_DEFAULT: f32 = 1.65;
+const SECONDARY_CULL_MAX: f32 = 4.0;
+
+static ORIG_VIEW_CULL_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static SEC_CULL_POOL_ADDR: AtomicUsize = AtomicUsize::new(0);
+static SEC_CULL_MAIN_ADDR: AtomicUsize = AtomicUsize::new(0);
+static SEC_CULL_KIND_OFF: AtomicUsize = AtomicUsize::new(0);
+static SEC_CULL_MAIN_KIND: AtomicU8 = AtomicU8::new(3);
+static SEC_CULL_IN_OFF: AtomicUsize = AtomicUsize::new(0);
+static SEC_CULL_OUT_OFF: AtomicUsize = AtomicUsize::new(0);
+static SEC_CULL_TARGET_BITS: AtomicU32 = AtomicU32::new(0);
+static SEC_CULL_MAIN_CALLS: AtomicU64 = AtomicU64::new(0);
+static SEC_CULL_SCALED_CALLS: AtomicU64 = AtomicU64::new(0);
+static SEC_CULL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn parse_secondary_cull_scale(raw: Option<&str>) -> Option<f32> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(SECONDARY_CULL_DEFAULT);
+    };
+    if s.eq_ignore_ascii_case("0")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("no")
+    {
+        return None;
+    }
+    match s.parse::<f32>() {
+        Ok(v) if v.is_finite() && v > 1.001 => Some(v.min(SECONDARY_CULL_MAX)),
+        Ok(v) if v.is_finite() && v <= 1.001 => None,
+        _ => Some(SECONDARY_CULL_DEFAULT),
+    }
+}
+
+/// Computes the exact multiplicative factor to apply to `[view + 0xC38]` after
+/// `0x140770B10` runs so the effective secondary view threshold equals
+/// `max(cur_v20, target_scale)` without compounding across frames or double-scaling
+/// when `LARP_TIER_A_TUNE=1` (`1.35`) is active.
+fn secondary_cull_factor(cur_v20: f32, target_scale: f32) -> Option<f32> {
+    if !cur_v20.is_finite() || !target_scale.is_finite() || cur_v20 <= 0.01 || target_scale <= cur_v20 + 0.005 {
+        return None;
+    }
+    let factor = target_scale / cur_v20;
+    if factor.is_finite() && factor > 1.001 && factor <= SECONDARY_CULL_MAX * 100.0 {
+        Some(factor)
+    } else {
+        None
+    }
+}
+
+/// Mirrors `0x140770B26..0x140770B70` pool bounds & live-slot validation so the
+/// post-hook never dereferences an invalid/unallocated `View*` and only scales
+/// views that `0x140770B10` actually populated.
+#[inline]
+unsafe fn is_live_pool_view(pool_ptr_addr: usize, view: usize) -> bool {
+    if pool_ptr_addr < 0x10000 || view < 0x10000 {
+        return false;
+    }
+    // SAFETY: `pool_ptr_addr` is verified `.data` global `base + 0x712_B5F0`.
+    let pool = unsafe { (pool_ptr_addr as *const usize).read_unaligned() };
+    if pool < 0x10000 {
+        return false;
+    }
+    // SAFETY: live visibility view pool descriptor allocated by the title.
+    let (arr, stride, cap, flags_arr, live_mask) = unsafe {
+        let arr = (pool as *const usize).read_unaligned();
+        let stride = ((pool + 0x8) as *const u32).read_unaligned() as usize;
+        let cap = ((pool + 0xC) as *const u32).read_unaligned() as usize;
+        let flags_arr = ((pool + 0x28) as *const usize).read_unaligned();
+        let live_mask = ((pool + 0x30) as *const u32).read_unaligned();
+        (arr, stride, cap, flags_arr, live_mask)
+    };
+    if arr < 0x10000 || flags_arr < 0x10000 || stride < 0xC40 || cap == 0 {
+        return false;
+    }
+    let byte_len = stride.wrapping_mul(cap) & 0xFFFF_FFFF;
+    let Some(end) = arr.checked_add(byte_len) else {
+        return false;
+    };
+    if view < arr || view >= end {
+        return false;
+    }
+    let rel = view - arr;
+    if rel % stride != 0 {
+        return false;
+    }
+    let idx = (rel / stride) & 0x00FF_FFFF;
+    // SAFETY: `idx < cap`, so `flags_arr + idx*4` is in-bounds of the title's pool flags array.
+    let slot_flags = unsafe { ((flags_arr + idx * 4) as *const u32).read_unaligned() };
+    ((!slot_flags) & live_mask) == 0
+}
+
+extern "system" fn view_cull_update_hook(view: usize, src: usize) {
+    let orig_addr = ORIG_VIEW_CULL_UPDATE.load(Ordering::Acquire);
+    // SAFETY: trampoline to verified `0x140770B10(View* rcx, const Src* rdx) -> void`.
+    let original: extern "system" fn(usize, usize) = unsafe { std::mem::transmute(orig_addr) };
+    original(view, src);
+
+    let target = f32::from_bits(SEC_CULL_TARGET_BITS.load(Ordering::Relaxed));
+    if target <= 1.001 {
+        return;
+    }
+    let pool_addr = SEC_CULL_POOL_ADDR.load(Ordering::Relaxed);
+    // SAFETY: verifies `view` is a live entry inside the title's visibility view pool.
+    if !unsafe { is_live_pool_view(pool_addr, view) } {
+        return;
+    }
+    let main_addr = SEC_CULL_MAIN_ADDR.load(Ordering::Relaxed);
+    // SAFETY: `main_addr` is verified `.data` global `base + 0x99F_ECD8`.
+    let main_cam = if main_addr >= 0x10000 {
+        unsafe { (main_addr as *const usize).read_unaligned() }
+    } else {
+        0
+    };
+    let kind_off = SEC_CULL_KIND_OFF.load(Ordering::Relaxed);
+    // SAFETY: `view` is a live `>= 0xC40`-byte view struct verified above.
+    let kind = unsafe { ((view + kind_off) as *const u8).read_unaligned() };
+    if (main_cam != 0 && view == main_cam) || kind == SEC_CULL_MAIN_KIND.load(Ordering::Relaxed) {
+        SEC_CULL_MAIN_CALLS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    let in_off = SEC_CULL_IN_OFF.load(Ordering::Relaxed);
+    let out_off = SEC_CULL_OUT_OFF.load(Ordering::Relaxed);
+    // SAFETY: `view` is live and `in_off (0x20)` / `out_off (0xC38)` are within `0xC50`.
+    unsafe {
+        let cur_v20 = ((view + in_off) as *const f32).read_unaligned();
+        let Some(factor) = secondary_cull_factor(cur_v20, target) else {
+            return;
+        };
+        let c38_ptr = (view + out_off) as *mut f32;
+        let c38_before = c38_ptr.read_unaligned();
+        if !c38_before.is_finite() || c38_before <= 0.0 {
+            return;
+        }
+        let c38_after = c38_before * factor;
+        if c38_after.is_finite() {
+            c38_ptr.write_unaligned(c38_after);
+            let n = SEC_CULL_SCALED_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 64 && !SEC_CULL_LOGGED.swap(true, Ordering::AcqRel) {
+                tracing::info!(
+                    target_scale = target,
+                    main_cam_untouched = SEC_CULL_MAIN_CALLS.load(Ordering::Relaxed),
+                    secondary_scaled = n,
+                    view_kind = kind,
+                    sample_v20 = cur_v20,
+                    sample_c38_before = c38_before,
+                    sample_c38_after = c38_after,
+                    "hook: secondary_cull active (OVAT 3 per-view shadow/secondary sub-texel culling; Main Camera 100% untouched)"
+                );
+            }
+        }
+    }
+}
+
+/// Detours `0x140770B10` so secondary/shadow/reflection visibility views cull
+/// sub-texel geometry (`LARP_SECONDARY_CULL`, default `1.65`, `0`/`off` disables)
+/// while leaving Main Camera (`0x1499FECD8`, `[view+0x4C] == 3`) 100% untouched.
+/// Universal across all GPUs (4–24 GB, NVIDIA/AMD/Intel) with 0% PSO preload.
+pub fn secondary_cull(blake3_hex: &str, base: usize) {
+    let env_val = std::env::var("LARP_SECONDARY_CULL").ok();
+    let Some(scale) = parse_secondary_cull_scale(env_val.as_deref()) else {
+        tracing::info!("hook: secondary_cull disabled via LARP_SECONDARY_CULL");
+        return;
+    };
+    let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.secondary_cull) else {
+        return;
+    };
+    SEC_CULL_POOL_ADDR.store(base + s.view_pool, Ordering::Relaxed);
+    SEC_CULL_MAIN_ADDR.store(base + s.main_camera, Ordering::Relaxed);
+    SEC_CULL_KIND_OFF.store(s.kind_at, Ordering::Relaxed);
+    SEC_CULL_MAIN_KIND.store(s.main_kind, Ordering::Relaxed);
+    SEC_CULL_IN_OFF.store(s.threshold_in_at, Ordering::Relaxed);
+    SEC_CULL_OUT_OFF.store(s.threshold_out_at, Ordering::Relaxed);
+    SEC_CULL_TARGET_BITS.store(scale.to_bits(), Ordering::Release);
+    // SAFETY: exact 7-byte non-RIP-relative prologue in mapped title image before execution.
+    match unsafe {
+        larp_loader::detour(
+            base + s.update.rva,
+            s.update.entry,
+            s.update.rip_relative,
+            view_cull_update_hook as *const () as usize,
+            &ORIG_VIEW_CULL_UPDATE,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            rva = format_args!("{:#x}", s.update.rva),
+            scale,
+            "hook: secondary_cull installed (OVAT 3 per-view shadow/secondary sub-texel culling)"
+        ),
+        Err(e) => tracing::warn!(
+            rva = format_args!("{:#x}", s.update.rva),
+            "hook: secondary_cull not placed: {e}"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ALIAS_PAGES, NEW_REACTIVE_MASK_INIT, OLD_REACTIVE_MASK_INIT, RVA_REACTIVE_MASK_INIT, TuneTier,
-        map_upscaler_mode, parse_reactive_mask, parse_sun_atlas, parse_tune_tier,
-        rt_tune_allowed_for_vram,
+        ALIAS_PAGES, NEW_REACTIVE_MASK_INIT, OLD_REACTIVE_MASK_INIT, RTGI_RAY_BUDGET_DEFAULT_OPTIN,
+        RTGI_RAY_BUDGET_MIN, RTGI_RAY_BUDGET_RVAS, RVA_REACTIVE_MASK_INIT, SECONDARY_CULL_DEFAULT,
+        SECONDARY_CULL_MAX, TuneTier, map_upscaler_mode, parse_reactive_mask, parse_rt_icb_tune,
+        parse_rtgi_ray_budget, parse_secondary_cull_scale, parse_sun_atlas, parse_tune_tier,
+        rt_tune_allowed_for_vram, secondary_cull_factor,
     };
 
     #[test]
@@ -4063,5 +4377,60 @@ mod tests {
         assert_eq!(rt_tune_allowed_for_vram(Some(false), 6 << 30, TuneTier::StockSafe), Some(false));
         assert_eq!(rt_tune_allowed_for_vram(Some(true), 8 << 30, TuneTier::StockSafe), Some(true));
         assert_eq!(rt_tune_allowed_for_vram(None, 8 << 30, TuneTier::TierA), Some(true));
+    }
+
+    #[test]
+    fn secondary_cull_scale_parsing_and_clamping() {
+        assert_eq!(parse_secondary_cull_scale(None), Some(SECONDARY_CULL_DEFAULT));
+        assert_eq!(parse_secondary_cull_scale(Some("")), Some(SECONDARY_CULL_DEFAULT));
+        assert_eq!(parse_secondary_cull_scale(Some("0")), None);
+        assert_eq!(parse_secondary_cull_scale(Some("off")), None);
+        assert_eq!(parse_secondary_cull_scale(Some("false")), None);
+        assert_eq!(parse_secondary_cull_scale(Some("1.0")), None);
+        assert_eq!(parse_secondary_cull_scale(Some("1.50")), Some(1.50));
+        assert_eq!(parse_secondary_cull_scale(Some("99.0")), Some(SECONDARY_CULL_MAX));
+        assert_eq!(parse_secondary_cull_scale(Some("abc")), Some(SECONDARY_CULL_DEFAULT));
+    }
+
+    #[test]
+    fn secondary_cull_factor_is_idempotent_and_safe() {
+        let f_stock = secondary_cull_factor(1.0, 1.65).expect("stock scales");
+        assert!((f_stock - 1.65).abs() < 1e-5);
+        let f_tiera = secondary_cull_factor(1.35, 1.65).expect("tier a scales to same cap");
+        assert!((1.35 * f_tiera - 1.65).abs() < 1e-5);
+        assert_eq!(secondary_cull_factor(2.0, 1.65), None);
+        assert_eq!(secondary_cull_factor(0.0, 1.65), None);
+        assert_eq!(secondary_cull_factor(f32::NAN, 1.65), None);
+    }
+
+    #[test]
+    fn rt_icb_tune_defaults_off_and_parses_tiers() {
+        assert_eq!(parse_rt_icb_tune(None), None);
+        assert_eq!(parse_rt_icb_tune(Some("")), None);
+        assert_eq!(parse_rt_icb_tune(Some("0")), None);
+        assert_eq!(parse_rt_icb_tune(Some("off")), None);
+        assert_eq!(parse_rt_icb_tune(Some("1")), Some([160, 160, 48, 48]));
+        assert_eq!(parse_rt_icb_tune(Some(" TRUE ")), Some([160, 160, 48, 48]));
+        assert_eq!(parse_rt_icb_tune(Some("2")), Some([128, 128, 32, 32]));
+        assert_eq!(parse_rt_icb_tune(Some("half")), Some([128, 128, 32, 32]));
+        assert_eq!(parse_rt_icb_tune(Some("invalid")), None);
+    }
+
+    #[test]
+    fn rtgi_ray_budget_defaults_off_and_clamps_safely() {
+        assert_eq!(parse_rtgi_ray_budget(None), None);
+        assert_eq!(parse_rtgi_ray_budget(Some("")), None);
+        assert_eq!(parse_rtgi_ray_budget(Some("0")), None);
+        assert_eq!(parse_rtgi_ray_budget(Some("off")), None);
+        assert_eq!(parse_rtgi_ray_budget(Some("1.0")), None);
+        assert_eq!(parse_rtgi_ray_budget(Some("1.2")), None);
+        assert_eq!(parse_rtgi_ray_budget(Some("-0.5")), None);
+        assert_eq!(parse_rtgi_ray_budget(Some("NaN")), None);
+        assert_eq!(parse_rtgi_ray_budget(Some("1")), Some(RTGI_RAY_BUDGET_DEFAULT_OPTIN));
+        assert_eq!(parse_rtgi_ray_budget(Some("on")), Some(RTGI_RAY_BUDGET_DEFAULT_OPTIN));
+        assert_eq!(parse_rtgi_ray_budget(Some("0.80")), Some(0.80));
+        assert_eq!(parse_rtgi_ray_budget(Some("0.85")), Some(0.85));
+        assert_eq!(parse_rtgi_ray_budget(Some("0.20")), Some(RTGI_RAY_BUDGET_MIN));
+        assert_eq!(RTGI_RAY_BUDGET_RVAS.len(), 5);
     }
 }

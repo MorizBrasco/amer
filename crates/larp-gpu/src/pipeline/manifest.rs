@@ -55,8 +55,16 @@ const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 96] = [
+const RUNTIME_ONLY: [&str; 104] = [
     "LARP_VRAM_RESERVE",
+    "LARP_KEPT_FLOOR_MB",
+    "LARP_TWIN_DEMOTE",
+    "LARP_CORE_POLICY",
+    "LARP_HIGH_RES_TIMER",
+    "LARP_MENU_FPS_CAP",
+    "LARP_DYNAMIC_GUARD",
+    "LARP_GUARD_FLOOR_FPS",
+    "LARP_SECONDARY_CULL",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",

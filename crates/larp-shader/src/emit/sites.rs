@@ -1211,7 +1211,8 @@ impl Synthetic {
             Kind::Query => (self.operand_reads(lanes).into_iter().chain(outputs.clone()).collect(), outputs),
             // (at the program's start, in every lane: nothing to keep)
             Kind::Init => (Vec::new(), spares),
-            Kind::Trace | Kind::Commit => (self.operand_reads(lanes), Vec::new()),
+            Kind::Trace => (self.operand_reads(lanes), vec![self.proceed()]),
+            Kind::Commit => (self.operand_reads(lanes), Vec::new()),
             Kind::Proceed => (reads_and(&[self.proceed()]), vec![self.proceed()]),
             Kind::Candidate => (reads_and(&candidates), candidates),
             Kind::Committed => (reads_and(&committed), committed),

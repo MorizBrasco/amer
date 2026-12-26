@@ -240,11 +240,21 @@ impl<'a> Prepared<'a> {
     /// `list` must be open on a `DIRECT` allocator; `self` must outlive this call
     /// so every `HostTexture` borrowed by `self.to`/`self.from` stays live.
     pub(crate) fn record_into(&self, list: &ID3D12GraphicsCommandList) {
-        // The textures are live (the runs and `self.kept` hold them).
-        crate::barriers::record_textures(list, &self.to);
-        buffers::record(list, &self.kept);
-        crate::barriers::record_textures(list, &self.from);
-        readbacks::record(list, &self.buffer_copies);
+        // Fuse texture `to` barriers and readback Enhanced Buffer barriers into
+        // one Barrier call so texture and buffer readback copies overlap on the
+        // GPU without a mid-pass legacy UAV stall.
+        let (globals, buf_barriers) = readbacks::enhanced_barriers(&self.buffer_copies);
+        if crate::barriers::record_mixed(list, &globals, &buf_barriers, &self.to) {
+            buffers::record(list, &self.kept);
+            readbacks::record_copies_only(list, &self.buffer_copies);
+            crate::barriers::record_textures(list, &self.from);
+        } else {
+            // Fallback when list7 is unavailable.
+            crate::barriers::record_textures(list, &self.to);
+            buffers::record(list, &self.kept);
+            crate::barriers::record_textures(list, &self.from);
+            readbacks::record(list, &self.buffer_copies);
+        }
     }
 
     /// Commits bookkeeping after [`Self::record_into`] has succeeded on a list

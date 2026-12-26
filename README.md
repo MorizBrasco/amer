@@ -5,7 +5,7 @@
 # AMER
 
 Custom Windows compatibility layer and native launcher by Moriz Brasco.<br/>
-Latest release: [**AMER v6.0.4**](https://github.com/MorizBrasco/amer/releases/tag/v6.0.4) — adds automatic Windows VRAM reservation (4/6/8 GB GPUs), adjusts 4 GB texture loading limits, and reduces background VRAM work in both **Ray Tracing ON** and **RT OFF / Legacy** modes (no shader recompile from v6.0.0–v6.0.3).<br/>
+Latest release: [**AMER v6.1.0**](https://github.com/MorizBrasco/amer/releases/tag/v6.1.0) — **Ray Tracing ON** performance update, updated **4 GB / 6 GB** & **`FPS Boost`** modes, and **`PLAY + MODS`** with 1-click **Kerosene** install.<br/>
 Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 
 [English](#english) | [Bahasa Indonesia](#bahasa-indonesia) | [Performance](#performance) | [Build](#building-from-source) | [Fluxer](https://fluxer.gg/NloyFNpm) | [Credits](CREDITS.md) | [GPL-3.0](LICENSE)
@@ -39,6 +39,12 @@ Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 | **Disk** | SSD (~20 GB free for shader cache) | NVMe SSD |
 
 > **NVIDIA note:** drivers **616.92** and **617.42** are the most stable versions tested so far (**621.x** currently has known DXGI crash and Frame Generation issues).
+
+### What's New in v6.1.0
+
+- **Higher FPS & Smoother Gameplay (All GPUs, RT ON):** Better FPS and fewer stutters in busy areas.
+- **Updated 4 GB / 6 GB & `FPS Boost` Modes:** Extra performance on 4 GB / 6 GB GPUs, plus an updated optional **`FPS Boost`** toggle for 8 GB+ GPUs.
+- **`PLAY` & `PLAY + MODS`:** Launch clean with **`PLAY`**, or play with mods via **`PLAY + MODS`** (1-click auto-install for **ViceHook + Kerosene** if `mods\` is empty; **`F4`** opens the menu). *(From `v6.0.x`, run **`Compile Shaders`** once in RT ON mode.)*
 
 ### What's New in v6.0.4
 
@@ -109,7 +115,7 @@ Recommended on 12–16 GB RAM PCs before compiling shaders or playing to avoid o
 
 ### 3. First Launch
 
-1. Run **`AmerLauncher.exe`** (~444 KB, `.NET 4.8` native). If Windows SmartScreen appears because the binary is unsigned, click **More info -> Run anyway**, or compile it yourself from `launcher/`.
+1. Run **`AmerLauncher.exe`** (~521 KB, `.NET 4.8` native). If Windows SmartScreen appears because the binary is unsigned, click **More info -> Run anyway**, or compile it yourself from `launcher/`.
 2. Click **Select Game Folder** (or **Setup -> Fix Recommended**) and choose your game folder.
 3. Adjust options on the **Play** page (all changes auto-save).
 4. **Existing saves:** AMER never overwrites saves. Existing saves from previous installs are detected and carried over automatically. For saves stored elsewhere, use **Setup -> Import Saves...**.
@@ -132,8 +138,8 @@ Recommended on 12–16 GB RAM PCs before compiling shaders or playing to avoid o
 
 ### 5. Compile Shaders & Play
 
-1. On first setup or after a core update, click **`Fast Compile Shaders`** once and wait for it to finish. *(Upgrading from v5.2.8.1 with low SSD space? Delete the old `cache\` folder first — always keep `data\` for your saves.)*
-2. Click **`PLAY`**.
+1. On first setup or after a core update, click **`Compile Shaders`** once and wait for it to finish. *(Upgrading from v5.2.8.1 with low SSD space? Delete the old `cache\` folder first — always keep `data\` for your saves.)*
+2. Click **`▶ PLAY`** (clean/vanilla) or **`▶ PLAY + MODS`** (with mods — auto-installs ViceHook + Kerosene if `mods\` is empty).
 
 ### 6. Controls & In-Game Menu
 
@@ -162,6 +168,12 @@ Recommended on 12–16 GB RAM PCs before compiling shaders or playing to avoid o
 | **Disk** | SSD (sisa ~20 GB untuk cache shader) | NVMe SSD |
 
 > **Catatan NVIDIA:** driver **616.92** dan **617.42** paling stabil sejauh ini (**621.x** masih sering kena crash DXGI dan masalah Frame Generation).
+
+### Yang Baru di v6.1.0
+
+- **FPS Lebih Tinggi & Lebih Mulus (Semua GPU, RT ON):** Performa lebih kencang dan lebih minim stutter di area padat.
+- **Pembaruan Mode 4 GB / 6 GB & `FPS Boost`:** Performa ekstra untuk GPU 4 GB / 6 GB, plus pembaruan toggle opsional **`FPS Boost`** untuk GPU 8 GB+.
+- **`PLAY` & `PLAY + MODS`:** Main bersih lewat **`PLAY`**, atau pakai mod lewat **`PLAY + MODS`** (1-klik pasang otomatis **ViceHook + Kerosene** jika `mods\` kosong; **`F4`** buka menu). *(Dari `v6.0.x`, jalankan **`Compile Shaders`** 1× di mode RT ON.)*
 
 ### Yang Baru di v6.0.4
 
@@ -227,7 +239,7 @@ Disarankan sebelum compile shader atau main supaya tidak crash kehabisan memori 
 
 ### 3. Jalankan Pertama Kali
 
-1. Buka **`AmerLauncher.exe`** (~444 KB, native `.NET 4.8`). Jika Windows SmartScreen muncul karena file belum di-sign, klik **More info -> Run anyway**, atau compile sendiri dari `launcher/`.
+1. Buka **`AmerLauncher.exe`** (~521 KB, native `.NET 4.8`). Jika Windows SmartScreen muncul karena file belum di-sign, klik **More info -> Run anyway**, atau compile sendiri dari `launcher/`.
 2. Klik **Select Game Folder** (atau **Setup -> Fix Recommended**), lalu pilih folder game kamu.
 3. Atur konfigurasi di halaman **Play** (tersimpan otomatis).
 4. **Lanjut save lama:** AMER tidak menimpa save game. Save dari instalasi sebelumnya otomatis terdeteksi. Jika di folder lain, pakai **Setup -> Import Saves...**.
@@ -247,8 +259,8 @@ Disarankan sebelum compile shader atau main supaya tidak crash kehabisan memori 
 
 ### 5. Compile Shaders & Main
 
-1. Saat pertama kali pasang atau setelah update inti, klik **`Fast Compile Shaders`** sekali dan tunggu sampai selesai. *(Upgrade dari v5.2.8.1 tapi ruang SSD sempit? Hapus folder `cache\` lama dulu — folder `data\` tempat save tetap aman.)*
-2. Klik **`PLAY`**.
+1. Saat pertama kali pasang atau setelah update inti, klik **`Compile Shaders`** sekali dan tunggu sampai selesai. *(Upgrade dari v5.2.8.1 tapi ruang SSD sempit? Hapus folder `cache\` lama dulu — folder `data\` tempat save tetap aman.)*
+2. Klik **`▶ PLAY`** (bersih tanpa mod) atau **`▶ PLAY + MODS`** (dengan mod — otomatis tawarkan pasang ViceHook + Kerosene jika `mods\` kosong).
 
 ### 6. Stik & Menu In-Game
 

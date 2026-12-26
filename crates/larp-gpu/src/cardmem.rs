@@ -334,7 +334,15 @@ const MOST_BOUNCES: u32 = 3;
 
 /// Hard headroom below the WDDM budget where [`effective_used`] stops
 /// crediting free space in layer heaps and converges smoothly to raw `used`.
-const HARD_GUARD: u64 = 96 << 20;
+pub(crate) const HARD_GUARD: u64 = 96 << 20;
+
+/// Minimum interval between `repromote_card_heaps` sweeps so VRAM oscillating
+/// across the budget cliff never fires repeated residency-promotion storms.
+const REPROMOTE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn repromote_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= REPROMOTE_COOLDOWN)
+}
 
 /// Continuous, strictly monotonic effective VRAM usage: credits up to half
 /// of free space held inside layer heaps (`free_heaps / 2`), smoothly tapered
@@ -460,13 +468,23 @@ pub(crate) fn pressure_tick(frame: u64) {
     // storms (level=4 skin/NPC mip starvation) while staying clear of WDDM paging.
     if let Some(f) = figures() {
         // #4684: if local VRAM peaked over budget and later subsided >= 128 MiB
-        // below budget, re-assert Critical residency on card heaps so WDDM VidMm
-        // promotes any demoted heaps back into local VRAM.
+        // below budget, re-assert Critical residency on card heaps (rate-limited
+        // by REPROMOTE_COOLDOWN so oscillation around the cliff never storms).
         static SAW_OVER_BUDGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static LAST_REPROMOTE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
         if f.used > f.budget {
             SAW_OVER_BUDGET.store(true, Relaxed);
-        } else if f.used + (128 << 20) <= f.budget && SAW_OVER_BUDGET.swap(false, Relaxed) {
-            if let Some(host) = crate::host::host_if_initialized() {
+        } else if f.used + (128 << 20) <= f.budget && SAW_OVER_BUDGET.load(Relaxed) {
+            let now = std::time::Instant::now();
+            let should_run = LAST_REPROMOTE.try_lock().is_ok_and(|mut last| {
+                if repromote_due(*last, now) && SAW_OVER_BUDGET.swap(false, Relaxed) {
+                    *last = Some(now);
+                    true
+                } else {
+                    false
+                }
+            });
+            if should_run && let Some(host) = crate::host::host_if_initialized() {
                 crate::heaps::repromote_card_heaps(&host.device);
                 tracing::info!(
                     card_mb = f.used >> 20,
@@ -476,7 +494,8 @@ pub(crate) fn pressure_tick(frame: u64) {
             }
         }
         let elastic_cap = elastic_cap_for(f, ASKED.load(Relaxed));
-        crate::pager::elastic_tick(effective_used(f), elastic_cap);
+        let raw_cap = f.budget.saturating_sub(HARD_GUARD).max(elastic_cap);
+        crate::pager::elastic_tick(effective_used(f), elastic_cap, f.used, raw_cap);
     }
 }
 
@@ -591,6 +610,13 @@ pub(crate) fn over_target() -> bool {
     figures().is_some_and(|f| f.used > f.target())
 }
 
+/// Whether raw local VRAM use is within `128 MiB` of the WDDM budget
+/// (`f.used + 128 MiB > f.budget`). Tighter than [`over_target`] so cold
+/// residency demotion only engages under genuine cliff pressure.
+pub(crate) fn near_budget() -> bool {
+    figures().is_some_and(|f| f.budget > 0 && f.used.saturating_add(128 << 20) > f.budget)
+}
+
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
@@ -600,13 +626,13 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
-/// Card-copy placement ceiling: `65%` of budget on `<= 4 GiB` cards
-/// (`dedicated < 5 GiB`) so early hot copies stay in VRAM while late cold
-/// copies spill to PC RAM before crowding out world textures/geometry; `80%`
-/// on `>= 6 GiB` cards.
+/// Card-copy placement ceiling: `78%` of budget on `<= 4 GiB` cards
+/// (`dedicated < 5 GiB`, near v6.0.1's `80%`) so hot vertex/index/CBV copies
+/// remain in local VRAM instead of spilling prematurely over PCIe; `80%` on
+/// `>= 6 GiB` cards.
 pub(crate) fn may_place_limit(budget: u64, dedicated: u64) -> u64 {
     if dedicated > 0 && dedicated < CARD_4GB_UNDER {
-        budget / 100 * 65
+        budget / 100 * 78
     } else {
         budget / 10 * 8
     }
@@ -1110,8 +1136,8 @@ mod tests {
         assert_eq!(f4_tight.reserve_for(4 << 30), RESERVE_LEAST_4GB);
         assert_eq!(f4_tight.reserve_for(6 << 30), RESERVE_LEAST);
 
-        // may_place_limit: 65% on 4 GiB, 80% on 6 GiB+ and unknown (0).
-        assert_eq!(may_place_limit(3350 << 20, 4 << 30), (3350 << 20) / 100 * 65);
+        // may_place_limit: 78% on 4 GiB, 80% on 6 GiB+ and unknown (0).
+        assert_eq!(may_place_limit(3350 << 20, 4 << 30), (3350 << 20) / 100 * 78);
         assert_eq!(may_place_limit(5152 << 20, 6 << 30), (5152 << 20) / 10 * 8);
         assert_eq!(may_place_limit(5152 << 20, 0), (5152 << 20) / 10 * 8);
     }
@@ -1166,5 +1192,14 @@ mod tests {
         assert!(vram_reserve_should_update(Some(5152 * MB), 5120 * MB, 5300 * MB, 5152 * MB));
         // Available dropping below what was held re-clamps cleanly.
         assert!(vram_reserve_should_update(Some(5152 * MB), 5152 * MB, 5140 * MB, 5140 * MB));
+    }
+
+    #[test]
+    fn repromote_cooldown_blocks_rapid_storms() {
+        let t0 = std::time::Instant::now();
+        assert!(repromote_due(None, t0));
+        assert!(!repromote_due(Some(t0), t0));
+        assert!(!repromote_due(Some(t0), t0 + REPROMOTE_COOLDOWN - std::time::Duration::from_millis(1)));
+        assert!(repromote_due(Some(t0), t0 + REPROMOTE_COOLDOWN));
     }
 }

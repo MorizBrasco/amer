@@ -1391,6 +1391,9 @@ pub struct Hooks {
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
     pub population: Option<Population>,
+    /// Per-view visibility/culling threshold update (`OVAT 3`): scales `[view + 0xC38]`
+    /// on secondary/shadow/reflection views only, leaving Main Camera 100% untouched.
+    pub secondary_cull: Option<SecondaryCull>,
     /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, its `sas` branch, 3c3ed03):
     /// the jump to where the title turns the last frame's camera towards
     /// this one when the turn between them is above a rate (about 330
@@ -2195,6 +2198,20 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    secondary_cull: Some(SecondaryCull {
+        // push rsi; push rdi; push rbx; sub rsp, 70h (7 bytes, 0 RIP-relative).
+        update: Function {
+            rva: 0x77_0B10,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70],
+            rip_relative: &[],
+        },
+        view_pool: 0x712_B5F0,
+        main_camera: 0x99F_ECD8,
+        kind_at: 0x4C,
+        main_kind: 3,
+        threshold_in_at: 0x20,
+        threshold_out_at: 0xC38,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2245,6 +2262,27 @@ pub struct Population {
     pub vehicle_density: Function,
     /// `CVehiclePopulation` parked/ambient vehicle density multiplier (leaf returning `f32` in `xmm0`).
     pub vehicle_parked_density: Function,
+}
+
+/// Per-view visibility threshold updater (`0x140770B10`) for sub-texel culling on
+/// secondary/shadow/reflection views without touching Main Camera.
+#[derive(Debug, Clone, Copy)]
+pub struct SecondaryCull {
+    /// `void view_cull_update(View* rcx, const Src* rdx)`: computes `[view + 0xC38]`
+    /// from `[view + 0xB48] * (1/45) * [view + 0x20]` for live pool views.
+    pub update: Function,
+    /// RVA of pointer to the visibility view pool descriptor (`0x14712B5F0`).
+    pub view_pool: usize,
+    /// RVA of pointer to the Main Camera `View*` (`0x1499FECD8`).
+    pub main_camera: usize,
+    /// Offset in `View` of the view kind byte (`+0x4C`; Main Camera = `3`).
+    pub kind_at: usize,
+    /// View kind byte reserved for Main Camera (`3`).
+    pub main_kind: u8,
+    /// Offset in `View` of `small_cull_threshold` copy (`+0x20`).
+    pub threshold_in_at: usize,
+    /// Offset in `View` of computed angular cull threshold in degrees (`+0xC38`).
+    pub threshold_out_at: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2331,5 +2369,28 @@ mod tests {
         for pair in phases.names.windows(2) {
             assert!(pair[0].0 < pair[1].0, "phase IDs must stay strictly sorted and unique");
         }
+    }
+
+    #[test]
+    fn secondary_cull_prologue_meets_detour_invariants() {
+        for h in HOOKS {
+            let Some(s) = h.secondary_cull else { continue };
+            assert!(
+                (5..=19).contains(&s.update.entry.len()),
+                "detour prologue length must be in 5..=19, got {}",
+                s.update.entry.len()
+            );
+            assert!(s.update.rip_relative.is_empty(), "secondary_cull prologue has no RIP-relative operands");
+            assert_ne!(s.view_pool, 0);
+            assert_ne!(s.main_camera, 0);
+            assert!(s.threshold_out_at > s.threshold_in_at);
+        }
+        let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.secondary_cull)
+            .expect("1.0.2.1 secondary_cull entry");
+        assert_eq!(s.update.rva, 0x77_0B10);
+        assert_eq!(s.update.entry, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70]);
+        assert_eq!(s.view_pool, 0x712_B5F0);
+        assert_eq!(s.main_camera, 0x99F_ECD8);
     }
 }

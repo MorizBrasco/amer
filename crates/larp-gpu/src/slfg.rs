@@ -85,36 +85,84 @@ fn generator_excludes_streamline(raw: Option<&str>) -> bool {
     )
 }
 
+/// Whether `LARP_FRAME_GENERATION` explicitly turned frame generation off
+/// (`off` / `0` / `false` / `no` / `none`), so Streamline's DXGI swapchain
+/// proxy should not wrap `PresentQueue` in pure Native mode.
+fn generation_explicitly_off(raw: Option<&str>) -> bool {
+    let Some(t) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(
+        t.to_ascii_lowercase().as_str(),
+        "off" | "0" | "false" | "no" | "none"
+    )
+}
+
 /// Whether `LARP_FG_BACKEND` explicitly asked for larp's own `ngx` path.
 fn asks_ngx(value: Option<&std::ffi::OsStr>) -> bool {
     let backends = ["ngx", "streamline", "sl"];
     matches!(larp_core::switch::word_in("LARP_FG_BACKEND", value, &backends), Some("ngx"))
 }
 
+/// Pure decision logic for [`backend_streamline`]: Streamline is skipped when
+/// a non-DLSS generator is active, `LARP_FG_BACKEND=ngx` was requested, or
+/// `LARP_FRAME_GENERATION` is explicitly turned off (pure Native mode, even if
+/// `menu_style.ini` sets `LARP_FG_BACKEND=streamline`).
+fn resolve_backend_streamline(
+    gen_env: Option<&str>,
+    raw_backend: Option<&std::ffi::OsStr>,
+    fg_env: Option<&str>,
+    preferred: bool,
+) -> bool {
+    if generator_excludes_streamline(gen_env) {
+        return false;
+    }
+    if asks_ngx(raw_backend) {
+        return false;
+    }
+    if generation_explicitly_off(fg_env) {
+        return false;
+    }
+    if asks_streamline(raw_backend) {
+        return true;
+    }
+    preferred
+}
+
 /// Whether DLSS frame generation goes through Streamline: only with
 /// `LARP_FG_BACKEND=streamline` (or `sl`), or when `larp run` picked it for
 /// MFG Unlocker ([`prefer`]), and NEVER when a non-DLSS generator (`mvfg`,
-/// `fsr`, `ditto`, `xess`) or explicit `LARP_FG_BACKEND=ngx` was requested.
+/// `fsr`, `ditto`, `xess`), explicit `LARP_FG_BACKEND=ngx`, or pure Native
+/// mode (`LARP_FRAME_GENERATION=off`) was requested.
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let gen_env = std::env::var("LARP_FRAME_GENERATOR").ok();
-        if generator_excludes_streamline(gen_env.as_deref()) {
-            tracing::info!(
-                generator = gen_env.as_deref().unwrap_or(""),
-                "frame generation: Streamline skipped because LARP_FRAME_GENERATOR uses larp's own backend"
-            );
-            return false;
-        }
         let raw_backend = std::env::var_os("LARP_FG_BACKEND");
-        if asks_ngx(raw_backend.as_deref()) {
-            return false;
-        }
-        let on = asks_streamline(raw_backend.as_deref());
-        if on {
+        let fg_env = std::env::var("LARP_FRAME_GENERATION").ok();
+        let preferred = PREFERRED.load(Acquire);
+        let on = resolve_backend_streamline(
+            gen_env.as_deref(),
+            raw_backend.as_deref(),
+            fg_env.as_deref(),
+            preferred,
+        );
+        if !on {
+            if generator_excludes_streamline(gen_env.as_deref()) {
+                tracing::info!(
+                    generator = gen_env.as_deref().unwrap_or(""),
+                    "frame generation: Streamline skipped because LARP_FRAME_GENERATOR uses larp's own backend"
+                );
+            } else if !asks_ngx(raw_backend.as_deref()) && generation_explicitly_off(fg_env.as_deref()) {
+                tracing::info!(
+                    frame_generation = fg_env.as_deref().unwrap_or(""),
+                    "frame generation: Streamline swapchain proxy skipped in Native mode (LARP_FRAME_GENERATION=off)"
+                );
+            }
+        } else if asks_streamline(raw_backend.as_deref()) {
             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
         }
-        on || PREFERRED.load(Acquire)
+        on
     })
 }
 
@@ -1195,6 +1243,38 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generation_explicitly_off_matches_native_mode_only() {
+        assert!(generation_explicitly_off(Some("off")));
+        assert!(generation_explicitly_off(Some("OFF")));
+        assert!(generation_explicitly_off(Some(" 0 ")));
+        assert!(generation_explicitly_off(Some("false")));
+        assert!(generation_explicitly_off(Some("none")));
+        assert!(!generation_explicitly_off(None));
+        assert!(!generation_explicitly_off(Some("")));
+        assert!(!generation_explicitly_off(Some("2x")));
+        assert!(!generation_explicitly_off(Some("3x")));
+        assert!(!generation_explicitly_off(Some("on")));
+    }
+
+    #[test]
+    fn resolve_backend_streamline_skips_proxy_when_generation_off_even_with_menu_streamline() {
+        let sl = Some(std::ffi::OsStr::new("streamline"));
+        let ngx = Some(std::ffi::OsStr::new("ngx"));
+        // Native mode (LARP_FRAME_GENERATION=off) must bypass Streamline even when
+        // menu_style.ini injects LARP_FG_BACKEND=streamline.
+        assert!(!resolve_backend_streamline(None, sl, Some("off"), false));
+        assert!(!resolve_backend_streamline(None, sl, Some("0"), true));
+        // Active DLSS FG or unset FG still honors Streamline.
+        assert!(resolve_backend_streamline(None, sl, Some("2x"), false));
+        assert!(resolve_backend_streamline(None, sl, None, false));
+        assert!(resolve_backend_streamline(None, None, Some("2x"), true));
+        // Non-DLSS generators and explicit NGX continue to skip Streamline.
+        assert!(!resolve_backend_streamline(Some("xess"), sl, Some("2x"), true));
+        assert!(!resolve_backend_streamline(Some("mvfg"), sl, Some("3x"), true));
+        assert!(!resolve_backend_streamline(None, ngx, Some("2x"), true));
+    }
 
     #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {

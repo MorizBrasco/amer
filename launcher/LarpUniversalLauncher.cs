@@ -566,6 +566,7 @@ namespace AmerLauncher
         public bool NoTearing = false;
         public bool HdrOutput = false;
         public bool StrictTiledAlias = false;
+        public bool FpsBoost = false;
         public bool DualSense = false;
         public bool Trainer = false;
         public bool DlssRr = false;
@@ -650,6 +651,12 @@ namespace AmerLauncher
                         case "target_fps":
                             if (v == "30" || v == "40" || v == "60") c.FpsCap = v;
                             else if (v.Equals("uncap", StringComparison.OrdinalIgnoreCase) || v == "0" || v == "240" || v == "1000") c.FpsCap = "Uncap";
+                            else
+                            {
+                                int customFps;
+                                if (int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out customFps) && customFps >= 15 && customFps <= 239)
+                                    c.FpsCap = customFps.ToString(CultureInfo.InvariantCulture);
+                            }
                             break;
                         case "resolution": c.Resolution = v; break;
                         case "display_mode": c.DisplayMode = v; break;
@@ -679,6 +686,7 @@ namespace AmerLauncher
                         case "no_tearing": c.NoTearing = b; break;
                         case "hdr_output": c.HdrOutput = b; break;
                         case "strict_tiled_alias": c.StrictTiledAlias = b; break;
+                        case "fps_boost": c.FpsBoost = b; break;
                         case "dualsense": c.DualSense = b; break;
                         case "trainer": c.Trainer = b; break;
                         case "dlss_rr": c.DlssRr = b; break;
@@ -734,6 +742,7 @@ namespace AmerLauncher
             sb.AppendLine("no_tearing = " + (NoTearing ? "1" : "0"));
             sb.AppendLine("hdr_output = " + (HdrOutput ? "1" : "0"));
             sb.AppendLine("strict_tiled_alias = " + (StrictTiledAlias ? "1" : "0"));
+            sb.AppendLine("fps_boost = " + (FpsBoost ? "1" : "0"));
             sb.AppendLine("dualsense = " + (DualSense ? "1" : "0"));
             sb.AppendLine("trainer = " + (Trainer ? "1" : "0"));
             sb.AppendLine("dlss_rr = " + (DlssRr ? "1" : "0"));
@@ -1111,13 +1120,20 @@ namespace AmerLauncher
             RectangleF pill = new RectangleF(1f, 1f, Width - 2f, Height - 2f);
             if (Active)
             {
-                using (SolidBrush b = new SolidBrush(Pal.Surface)) Gfx.FillRound(g, b, pill, 6 * Dpi);
-                using (SolidBrush acc = new SolidBrush(Pal.Accent))
-                    Gfx.FillRound(g, acc, new RectangleF(10 * Dpi, Height - 3.5f * Dpi, Width - 20 * Dpi, Math.Max(2.2f, 2.5f * Dpi)), 1.2f * Dpi);
+                Color activeBg = Pal.IsDark ? Color.FromArgb(46, 17, 25) : Color.FromArgb(252, 234, 239);
+                using (SolidBrush b = new SolidBrush(activeBg)) Gfx.FillRound(g, b, pill, 6 * Dpi);
+                using (Pen bp = new Pen(Pal.Accent, 1.15f)) Gfx.DrawRound(g, bp, pill, 6 * Dpi);
             }
             else if (_hover)
             {
                 using (SolidBrush b = new SolidBrush(Pal.SurfaceHover)) Gfx.FillRound(g, b, pill, 6 * Dpi);
+                using (Pen bp = new Pen(Pal.BorderStrong, 1f)) Gfx.DrawRound(g, bp, pill, 6 * Dpi);
+            }
+            else
+            {
+                Color idleBg = Pal.IsDark ? Color.FromArgb(22, 22, 27) : Pal.Surface;
+                using (SolidBrush b = new SolidBrush(idleBg)) Gfx.FillRound(g, b, pill, 6 * Dpi);
+                using (Pen bp = new Pen(Pal.Border, 1f)) Gfx.DrawRound(g, bp, pill, 6 * Dpi);
             }
 
             Color tc = Active ? Pal.Fg : (_hover ? Pal.Fg : Pal.FgMuted);
@@ -1409,8 +1425,31 @@ namespace AmerLauncher
     {
         public string[] Items { get; private set; }
         public Palette Pal { get; set; }
+        public bool AlwaysFireLastClick { get; set; }
         private int _selected = 0, _hoverIdx = -1;
         public event EventHandler SelectedChanged;
+
+        public int SelectedIndex
+        {
+            get { return _selected; }
+            set
+            {
+                if (Items != null && value >= 0 && value < Items.Length && _selected != value)
+                {
+                    _selected = value;
+                    Invalidate();
+                }
+            }
+        }
+
+        public void SetItemLabel(int idx, string label)
+        {
+            if (Items != null && idx >= 0 && idx < Items.Length)
+            {
+                Items[idx] = label;
+                Invalidate();
+            }
+        }
 
         public string SelectedValue
         {
@@ -1448,7 +1487,12 @@ namespace AmerLauncher
         protected override void OnMouseClick(MouseEventArgs e)
         {
             int idx = HitIndex(e.X);
-            if (idx >= 0 && idx != _selected) { _selected = idx; Invalidate(); if (SelectedChanged != null) SelectedChanged(this, EventArgs.Empty); }
+            if (idx >= 0 && (idx != _selected || (AlwaysFireLastClick && idx == Items.Length - 1)))
+            {
+                _selected = idx;
+                Invalidate();
+                if (SelectedChanged != null) SelectedChanged(this, EventArgs.Empty);
+            }
             base.OnMouseClick(e);
         }
         protected override void OnPaint(PaintEventArgs e)
@@ -1568,6 +1612,7 @@ namespace AmerLauncher
     {
         public Palette Pal { get; set; }
         public bool TopAccentBar { get; set; }
+        public bool HeroGradient { get; set; }
         public CardPanel() { SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); }
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -1578,15 +1623,148 @@ namespace AmerLauncher
             RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
             using (GraphicsPath clip = Gfx.RoundPath(r, 8))
             {
-                using (SolidBrush b = new SolidBrush(Pal.BgElevated)) g.FillPath(b, clip);
-                if (TopAccentBar && Width > 10)
+                if (HeroGradient && Width > 10 && Height > 10)
                 {
-                    g.SetClip(clip);
-                    using (SolidBrush bAcc = new SolidBrush(Pal.Accent))
-                        g.FillRectangle(bAcc, 0, 0, Width, 2.5f);
-                    g.ResetClip();
+                    Color cLeft = Pal.IsDark ? Color.FromArgb(94, 18, 32) : Color.FromArgb(254, 236, 240);
+                    Color cMid = Pal.IsDark ? Color.FromArgb(46, 15, 23) : Color.FromArgb(251, 244, 246);
+                    Color cRight = Pal.IsDark ? Color.FromArgb(22, 16, 20) : Color.FromArgb(247, 247, 250);
+                    using (LinearGradientBrush lgb = new LinearGradientBrush(r, cLeft, cRight, 0f))
+                    {
+                        ColorBlend cb = new ColorBlend(3);
+                        cb.Colors = new[] { cLeft, cMid, cRight };
+                        cb.Positions = new[] { 0f, 0.48f, 1f };
+                        lgb.InterpolationColors = cb;
+                        g.FillPath(lgb, clip);
+                    }
+                    Color heroBorder = Pal.IsDark ? Color.FromArgb(132, 34, 52) : Color.FromArgb(228, 178, 190);
+                    using (Pen p = new Pen(heroBorder, 1.15f)) g.DrawPath(p, clip);
                 }
-                using (Pen p = new Pen(Pal.Border, 1f)) g.DrawPath(p, clip);
+                else
+                {
+                    using (SolidBrush b = new SolidBrush(Pal.BgElevated)) g.FillPath(b, clip);
+                    if (TopAccentBar && Width > 10)
+                    {
+                        g.SetClip(clip);
+                        using (SolidBrush bAcc = new SolidBrush(Pal.Accent))
+                            g.FillRectangle(bAcc, 0, 0, Width, 2.5f);
+                        g.ResetClip();
+                    }
+                    using (Pen p = new Pen(Pal.Border, 1f)) g.DrawPath(p, clip);
+                }
+            }
+        }
+    }
+
+    class ModernProgressBar : Control
+    {
+        public Palette Pal { get; set; }
+        public int Minimum { get; set; }
+        public int Maximum { get; set; }
+        public int MarqueeAnimationSpeed { get; set; }
+        private int _value;
+        private ProgressBarStyle _style = ProgressBarStyle.Continuous;
+        private float _phase = 0f;
+        private System.Windows.Forms.Timer _anim;
+
+        public ProgressBarStyle Style
+        {
+            get { return _style; }
+            set { if (_style != value) { _style = value; SyncAnim(); Invalidate(); } }
+        }
+
+        public int Value
+        {
+            get { return _value; }
+            set
+            {
+                int clamped = Math.Max(Minimum, Math.Min(Maximum, value));
+                if (_value != clamped) { _value = clamped; Invalidate(); }
+            }
+        }
+
+        public ModernProgressBar()
+        {
+            Minimum = 0; Maximum = 100; MarqueeAnimationSpeed = 28;
+            SetStyle(ControlStyles.SupportsTransparentBackColor | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Color.Transparent;
+        }
+
+        protected override void OnVisibleChanged(EventArgs e) { SyncAnim(); base.OnVisibleChanged(e); }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _anim != null) { _anim.Stop(); _anim.Dispose(); _anim = null; }
+            base.Dispose(disposing);
+        }
+
+        private void SyncAnim()
+        {
+            bool run = Visible && _style == ProgressBarStyle.Marquee;
+            if (run)
+            {
+                if (_anim == null)
+                {
+                    _anim = new System.Windows.Forms.Timer { Interval = 24 };
+                    _anim.Tick += (s, e) => { _phase += 0.022f; if (_phase > 1.32f) _phase = -0.32f; Invalidate(); };
+                }
+                if (!_anim.Enabled) _anim.Start();
+            }
+            else if (_anim != null && _anim.Enabled)
+            {
+                _anim.Stop();
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Pal == null || Width < 6 || Height < 4) return;
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            RectangleF track = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            float rad = track.Height * 0.5f;
+            using (GraphicsPath trackPath = Gfx.RoundPath(track, rad))
+            {
+                Color trackBg = Pal.IsDark ? Color.FromArgb(148, 12, 10, 14) : Color.FromArgb(36, 20, 20, 28);
+                using (SolidBrush tb = new SolidBrush(trackBg)) g.FillPath(tb, trackPath);
+
+                g.SetClip(trackPath);
+                Color cStart = Pal.IsDark ? Color.FromArgb(186, 24, 54) : Pal.AccentDark;
+                Color cEnd = Pal.IsDark ? Color.FromArgb(255, 88, 118) : Pal.AccentHover;
+
+                if (_style == ProgressBarStyle.Marquee)
+                {
+                    float segW = Math.Max(28f, track.Width * 0.30f);
+                    float sx = track.Left + _phase * track.Width;
+                    RectangleF seg = new RectangleF(sx, track.Top, segW, track.Height);
+                    using (LinearGradientBrush lgb = new LinearGradientBrush(seg, Color.FromArgb(0, cStart), Color.FromArgb(0, cEnd), 0f))
+                    {
+                        ColorBlend cb = new ColorBlend(4);
+                        cb.Colors = new[] { Color.FromArgb(0, cStart), cStart, cEnd, Color.FromArgb(0, cEnd) };
+                        cb.Positions = new[] { 0f, 0.25f, 0.75f, 1f };
+                        lgb.InterpolationColors = cb;
+                        g.FillRectangle(lgb, seg);
+                    }
+                }
+                else
+                {
+                    float frac = (Maximum > Minimum) ? (float)(_value - Minimum) / (Maximum - Minimum) : 0f;
+                    float fillW = track.Width * Math.Max(0f, Math.Min(1f, frac));
+                    if (fillW > 2f)
+                    {
+                        RectangleF fillR = new RectangleF(track.Left, track.Top, Math.Max(track.Height, fillW), track.Height);
+                        using (LinearGradientBrush lgb = new LinearGradientBrush(fillR, cStart, cEnd, 0f))
+                            Gfx.FillRound(g, lgb, fillR, rad);
+                        // Subtle top specular highlight
+                        RectangleF hiR = new RectangleF(fillR.Left + 1f, fillR.Top + 0.8f, Math.Max(2f, fillR.Width - 2f), Math.Max(1.2f, fillR.Height * 0.35f));
+                        using (SolidBrush hb = new SolidBrush(Color.FromArgb(52, 255, 255, 255)))
+                            Gfx.FillRound(g, hb, hiR, hiR.Height * 0.5f);
+                    }
+                }
+                g.ResetClip();
+
+                Color bdCol = Pal.IsDark ? Color.FromArgb(72, 255, 200, 212) : Color.FromArgb(55, 0, 0, 0);
+                using (Pen bp = new Pen(bdCol, 1f)) g.DrawPath(bp, trackPath);
             }
         }
     }
@@ -1655,7 +1833,7 @@ namespace AmerLauncher
     // ========================================================================
     class LauncherForm : Form
     {
-        private const string AppVersion = "6.0.4";
+        private const string AppVersion = "6.1.0";
         private readonly string _larpRoot, _configPath;
         private readonly NativeApi.GpuInfo _gpu;
         private readonly Size _nativeRes;
@@ -1679,7 +1857,7 @@ namespace AmerLauncher
         // ("queued=N" once, then "(M being made)" every 5 s), and PLAY can follow it.
         private System.Windows.Forms.Timer _hideTimer;
         private long _preloadTotal;
-        private bool _playAfterPreload;
+        private bool _playAfterPreload, _playModsAfterPreload;
         private string _preloadFlagPath, _activeCacheSubDir, _activeExePath;
         private bool _downloadingRuntimes = false;
         private bool _checkingUpdates = false;
@@ -1698,8 +1876,10 @@ namespace AmerLauncher
         private string _activeLogPath, _activeArchivePath;
         private readonly object _logLock = new object();
 
-        // Top Bar & Bottom Status Bar (Opsi B: Top-Nav + 2-Column Bento Deck, zero sidebar)
-        private Panel _topBar, _bottomBar, _contentHost, _brandLogoPanel;
+        // Top Bar & Bottom Status Bar (V3-B Minimalist Top-Nav + Live GPU Status Pill)
+        private Panel _topBar, _bottomBar, _contentHost, _brandLogoPanel, _pnlHeaderGpuPill;
+        private string _headerGpuText = "";
+        private bool _headerGpuOk = true;
         private Label _lblBrandMain, _lblVersionCaption;
         private System.Windows.Forms.Timer _updateBlinkTimer;
         private bool _updateBlinkPhase;
@@ -1709,21 +1889,22 @@ namespace AmerLauncher
         // Pages
         private Panel _pagePlay, _pageSetup, _pageSettings, _pageLogs;
 
-        // Play Page
-        private CardPanel _cardHero;
+        // Play Page (V3-B: Hero Banner + Quick Toggles Strip + Preset/VRAM Strip + 2x3 Bento Grid)
+        private CardPanel _cardHero, _cardQuickToggles, _cardPresetVram;
         private TableLayoutPanel _bentoGrid;
         private Label _lblHeroStatus, _lblPreloadStat, _lblFactsBar, _lblReadinessPill, _lblFgTileDesc;
-        private AccentButton _btnPlay, _btnStop, _btnPreload, _btnMissingFix;
-        private ProgressBar _progPreload;
+        private AccentButton _btnPlay, _btnPlayMods, _btnStop, _btnPreload, _btnMissingFix;
+        private ModernProgressBar _progPreload;
 
         // Quick Settings on Play (synced live with Settings)
         private static readonly string[] DensitySteps = new[] { "0%", "10%", "25%", "40%", "50%", "65%", "75%", "85%", "100%", "125%", "150%" };
         private ModernDropdown _qRes, _qScale, _qRrPreset, _qTex, _qFilter, _qFilterStrength;
-        private SegmentedControl _qFps, _qConsole, _qUpscaler, _qFg;
+        private SegmentedControl _qFps, _qConsole, _qUpscaler, _qFg, _qVramSeg;
         private ModernDropdown _qFgBackend;
-        private ToggleSwitch _qOpt4Gb, _qOpt6Gb, _qOpt8Gb, _qRt, _qRr;
+        private ToggleSwitch _qOpt4Gb, _qOpt6Gb, _qOpt8Gb, _qFpsBoost, _qRt, _qRr;
+        private readonly List<Panel> _togglePills = new List<Panel>();
         private ModernSlider _qSlCrowd, _qSlTraffic;
-        private Label _qLblCrowdVal, _qLblTrafficVal, _lblPresetTileDesc;
+        private Label _qLblCrowdVal, _qLblTrafficVal;
         private AccentButton _qBtnPresetStock, _qBtnPresetPs5Pro, _qBtnPresetHighEnd;
         private AccentButton _btnPreStock, _btnPrePs5Pro, _btnPreHighEnd;
         private ModernDropdown _qGpuMode, _ddGpuMode;
@@ -1740,12 +1921,13 @@ namespace AmerLauncher
         private Panel _subGfx, _subUp, _subCtrl, _subAdv, _subMods;
         private FlowLayoutPanel _modsListHost;
         private Label _lblProxyScan;
+        private AccentButton _btnInstallKerosene;
         private Label _lblAutoSaved;
 
         // Display & Upscaling Controls
         private SegmentedControl _segUpscaler, _segReflex;
         private ModernDropdown _ddRes, _ddScale, _ddDlssPreset, _ddFgGen, _ddFgBackend, _ddSharpening, _ddRrPreset;
-        private ToggleSwitch _tgDlssRr, _qUltimateEd, _tgUltimateEd, _tgViceCityPack, _tgModsEnabled, _tgModsTrainer;
+        private ToggleSwitch _tgDlssRr, _qUltimateEd, _qViceCityPack, _tgUltimateEd, _tgViceCityPack, _tgModsEnabled, _tgModsTrainer;
         private ModernDropdown _ddModHostName;
         private AccentButton _btnExportAmericasM;
         private AccentButton _btnDlDlss, _btnDlFsr, _btnDlXess;
@@ -1763,7 +1945,7 @@ namespace AmerLauncher
         private readonly Dictionary<string, AccentButton> _advCatButtons = new Dictionary<string, AccentButton>();
         private SegmentedControl _segConsole, _segDisplayMode, _segForceAf, _segAfterLaunch;
         private ModernDropdown _ddStreamBudget;
-        private ToggleSwitch _tgOpt4Gb, _tgOpt6Gb, _tgOpt8Gb, _tgRt, _tgSkipIntro, _tgHdr, _tgForce60, _tgNoTearing, _tgTrainer, _tgStrictAlias;
+        private ToggleSwitch _tgOpt4Gb, _tgOpt6Gb, _tgOpt8Gb, _tgFpsBoost, _tgRt, _tgSkipIntro, _tgHdr, _tgForce60, _tgNoTearing, _tgTrainer, _tgStrictAlias;
         private Label _lblGameDirVal, _lblNvHeapVal, _lblPagefileVal, _lblDiskVal, _lblAdvUpdateVal;
         private AccentButton _btnNvHeap, _btnPagefile, _btnAdvCheckUpdate;
 
@@ -1803,9 +1985,9 @@ namespace AmerLauncher
             TryAutoImportAppDataSaves();
 
             AutoScaleMode = AutoScaleMode.None;
-            Text = "AMER";
-            Size = Z(960, 720);
-            MinimumSize = Z(910, 680);
+            Text = "AMER v" + AppVersion;
+            Size = Z(980, 740);
+            MinimumSize = Z(920, 690);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Segoe UI", 9.1f);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
@@ -1875,34 +2057,120 @@ namespace AmerLauncher
             return "";
         }
 
+        private string FormatShortGpuName()
+        {
+            string raw = (_gpu != null && !string.IsNullOrEmpty(_gpu.Name)) ? _gpu.Name.Trim() : "GPU";
+            string s = raw
+                .Replace("NVIDIA GeForce ", "")
+                .Replace("NVIDIA ", "")
+                .Replace("AMD Radeon ", "")
+                .Replace("Intel(R) ", "")
+                .Replace("Intel ", "")
+                .Replace(" Laptop GPU", "")
+                .Replace(" Graphics", "")
+                .Trim();
+            if (s.Length > 14) s = s.Substring(0, 14).Trim();
+            return string.IsNullOrEmpty(s) ? "GPU" : s;
+        }
+
+        private void DrawMicroIcon(Graphics g, string kind, float x, float y, float sz, Color c)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float stroke = Math.Max(1.3f, 1.35f * _dpi);
+            using (Pen p = new Pen(c, stroke) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            using (SolidBrush b = new SolidBrush(c))
+            {
+                if (kind == "sliders")
+                {
+                    g.DrawLine(p, x, y + sz * 0.28f, x + sz, y + sz * 0.28f);
+                    g.DrawLine(p, x, y + sz * 0.72f, x + sz, y + sz * 0.72f);
+                    float r = sz * 0.14f;
+                    g.FillEllipse(b, x + sz * 0.30f - r, y + sz * 0.28f - r, r * 2, r * 2);
+                    g.FillEllipse(b, x + sz * 0.70f - r, y + sz * 0.72f - r, r * 2, r * 2);
+                }
+                else if (kind == "deck")
+                {
+                    g.DrawRectangle(p, x, y + sz * 0.14f, sz, sz * 0.72f);
+                    g.DrawLine(p, x, y + sz * 0.42f, x + sz, y + sz * 0.42f);
+                    g.FillEllipse(b, x + sz * 0.20f, y + sz * 0.56f, sz * 0.16f, sz * 0.16f);
+                    g.FillEllipse(b, x + sz * 0.46f, y + sz * 0.56f, sz * 0.16f, sz * 0.16f);
+                }
+                else if (kind == "monitor")
+                {
+                    g.DrawRectangle(p, x, y + sz * 0.08f, sz, sz * 0.64f);
+                    g.DrawLine(p, x + sz * 0.5f, y + sz * 0.72f, x + sz * 0.5f, y + sz * 0.92f);
+                    g.DrawLine(p, x + sz * 0.26f, y + sz * 0.92f, x + sz * 0.74f, y + sz * 0.92f);
+                }
+                else if (kind == "fps")
+                {
+                    g.DrawArc(p, x, y + sz * 0.12f, sz, sz * 0.88f, 180, 180);
+                    g.DrawLine(p, x + sz * 0.5f, y + sz * 0.60f, x + sz * 0.78f, y + sz * 0.30f);
+                    g.FillEllipse(b, x + sz * 0.42f, y + sz * 0.52f, sz * 0.16f, sz * 0.16f);
+                }
+                else if (kind == "chip")
+                {
+                    float m = sz * 0.20f;
+                    g.DrawRectangle(p, x + m, y + m, sz - 2 * m, sz - 2 * m);
+                    g.DrawLine(p, x + sz * 0.36f, y, x + sz * 0.36f, y + m);
+                    g.DrawLine(p, x + sz * 0.64f, y, x + sz * 0.64f, y + m);
+                    g.DrawLine(p, x + sz * 0.36f, y + sz - m, x + sz * 0.36f, y + sz);
+                    g.DrawLine(p, x + sz * 0.64f, y + sz - m, x + sz * 0.64f, y + sz);
+                    g.DrawLine(p, x, y + sz * 0.36f, x + m, y + sz * 0.36f);
+                    g.DrawLine(p, x, y + sz * 0.64f, x + m, y + sz * 0.64f);
+                    g.DrawLine(p, x + sz - m, y + sz * 0.36f, x + sz, y + sz * 0.36f);
+                    g.DrawLine(p, x + sz - m, y + sz * 0.64f, x + sz, y + sz * 0.64f);
+                }
+                else if (kind == "frames")
+                {
+                    g.DrawRectangle(p, x, y + sz * 0.24f, sz * 0.68f, sz * 0.64f);
+                    g.DrawRectangle(p, x + sz * 0.30f, y + sz * 0.08f, sz * 0.68f, sz * 0.64f);
+                }
+                else if (kind == "texture")
+                {
+                    g.DrawRectangle(p, x, y + sz * 0.08f, sz, sz * 0.84f);
+                    g.DrawLine(p, x + sz * 0.33f, y + sz * 0.08f, x + sz * 0.33f, y + sz * 0.92f);
+                    g.DrawLine(p, x + sz * 0.67f, y + sz * 0.08f, x + sz * 0.67f, y + sz * 0.92f);
+                    g.DrawLine(p, x, y + sz * 0.38f, x + sz, y + sz * 0.38f);
+                    g.DrawLine(p, x, y + sz * 0.66f, x + sz, y + sz * 0.66f);
+                }
+                else if (kind == "crowd")
+                {
+                    float r = sz * 0.16f;
+                    g.DrawEllipse(p, x + sz * 0.28f - r, y + sz * 0.12f, r * 2, r * 2);
+                    g.DrawArc(p, x + sz * 0.04f, y + sz * 0.48f, sz * 0.48f, sz * 0.56f, 180, 180);
+                    g.DrawEllipse(p, x + sz * 0.72f - r * 0.85f, y + sz * 0.18f, r * 1.7f, r * 1.7f);
+                    g.DrawArc(p, x + sz * 0.50f, y + sz * 0.52f, sz * 0.44f, sz * 0.50f, 180, 180);
+                }
+            }
+        }
+
         // ====================================================================
-        // Main Shell: Top Navigation Bar + Bottom Hardware Bar (No Left Sidebar)
+        // Main Shell: V3-B Minimalist Top-Nav + Live GPU Pill + Bottom Bar
         // ====================================================================
         private void BuildLayout()
         {
-            _topBar = new Panel { Dock = DockStyle.Top, Height = S(84) };
+            _topBar = new Panel { Dock = DockStyle.Top, Height = S(76) };
             _topBar.Paint += (s, e) =>
             {
-                using (SolidBrush topLine = new SolidBrush(_pal.Accent))
-                    e.Graphics.FillRectangle(topLine, 0, 0, _topBar.Width, Math.Max(2, S(2)));
-                using (Pen p = new Pen(_pal.Border, 1))
-                    e.Graphics.DrawLine(p, 0, _topBar.Height - 1, _topBar.Width, _topBar.Height - 1);
+                using (SolidBrush botAcc = new SolidBrush(_pal.Accent))
+                    e.Graphics.FillRectangle(botAcc, 0, _topBar.Height - Math.Max(2, S(2)), _topBar.Width, Math.Max(2, S(2)));
             };
 
-            _brandLogoPanel = new Panel { Location = P(14, 7), Size = Z(70, 70) };
-            _brandLogoPanel.Paint += (s, e) => Gfx.DrawAmerEmblem(e.Graphics, new Rectangle(0, 0, _brandLogoPanel.Width, _brandLogoPanel.Height), _pal, S(15));
+            _brandLogoPanel = new Panel { Location = P(14, 7), Size = Z(60, 60) };
+            _brandLogoPanel.Paint += (s, e) => Gfx.DrawAmerEmblem(e.Graphics, new Rectangle(0, 0, _brandLogoPanel.Width, _brandLogoPanel.Height), _pal, S(13));
 
-            _lblBrandMain = new Label { Text = "AMER", Location = P(92, 14), AutoSize = true, Visible = false, Font = new Font("Segoe UI", 12.2f, FontStyle.Bold) };
+            _lblBrandMain = new Label { Text = "AMER", Location = P(84, 14), AutoSize = true, Visible = false, Font = new Font("Segoe UI", 12.2f, FontStyle.Bold) };
             _titleLabels.Add(_lblBrandMain);
 
             _lblVersionCaption = new Label
             {
                 Text = "v" + AppVersion,
-                Location = P(90, 52),
+                Location = P(84, 48),
                 AutoSize = true,
+                Visible = false,
                 Tag = "brand_gold",
                 Cursor = Cursors.Hand,
-                Font = new Font("Segoe UI", 12.0f, FontStyle.Bold)
+                Font = new Font("Segoe UI", 10.5f, FontStyle.Bold)
             };
             _lblVersionCaption.Click += (s, e) => OnCheckUpdateClicked();
             FormClosed += (s, e) =>
@@ -1915,19 +2183,47 @@ namespace AmerLauncher
                 }
             };
 
-            _navPlay = new NavButton("play", "Play", _dpi, 88) { Location = P(172, 23) };
-            _navSetup = new NavButton("setup", "Setup", _dpi, 106) { Location = P(266, 23) };
-            _navSettings = new NavButton("settings", "Settings", _dpi, 108) { Location = P(378, 23) };
-            _navLogs = new NavButton("logs", "Logs", _dpi, 90) { Location = P(492, 23) };
+            _navPlay = new NavButton("play", "Play", _dpi, 84) { Location = P(88, 18) };
+            _navSetup = new NavButton("setup", "Setup", _dpi, 102) { Location = P(178, 18) };
+            _navSettings = new NavButton("settings", "Settings", _dpi, 102) { Location = P(286, 18) };
+            _navLogs = new NavButton("logs", "Logs", _dpi, 84) { Location = P(394, 18) };
 
             _navPlay.Click += (s, e) => SwitchPage("Play");
             _navSetup.Click += (s, e) => { RefreshReadiness(); SwitchPage("Setup"); };
             _navSettings.Click += (s, e) => SwitchPage("Settings");
             _navLogs.Click += (s, e) => SwitchPage("Logs");
 
-            _btnCheckUpdate = new AccentButton("Check Update") { Location = P(700, 27), Size = Z(116, 30) };
+            _headerGpuText = FormatShortGpuName() + " \u00B7 Ready";
+            _pnlHeaderGpuPill = new Panel { Location = P(590, 22), Size = Z(162, 30), Cursor = Cursors.Hand };
+            _pnlHeaderGpuPill.Click += (s, e) => { RefreshReadiness(); SwitchPage("Setup"); };
+            _pnlHeaderGpuPill.Paint += (s, e) =>
+            {
+                Graphics g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+                g.Clear(_pal.BgElevated);
+                RectangleF r = new RectangleF(0.5f, 0.5f, _pnlHeaderGpuPill.Width - 1.5f, _pnlHeaderGpuPill.Height - 1.5f);
+                Color dotCol = _headerGpuOk ? _pal.Ok : _pal.Warn;
+                Color bgCol = _pal.IsDark
+                    ? (_headerGpuOk ? Color.FromArgb(18, 38, 28) : Color.FromArgb(44, 34, 16))
+                    : (_headerGpuOk ? Color.FromArgb(232, 248, 238) : Color.FromArgb(254, 246, 224));
+                Color bdCol = _pal.IsDark
+                    ? (_headerGpuOk ? Color.FromArgb(36, 98, 62) : Color.FromArgb(128, 96, 30))
+                    : (_headerGpuOk ? Color.FromArgb(148, 214, 172) : Color.FromArgb(228, 184, 88));
+                using (SolidBrush b = new SolidBrush(bgCol)) Gfx.FillRound(g, b, r, 6 * _dpi);
+                using (Pen p = new Pen(bdCol, 1f)) Gfx.DrawRound(g, p, r, 6 * _dpi);
+                float d = 7f * _dpi;
+                using (SolidBrush db = new SolidBrush(dotCol))
+                    g.FillEllipse(db, 10f * _dpi, (_pnlHeaderGpuPill.Height - d) * 0.5f, d, d);
+                StringFormat sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+                using (Font tf = new Font("Segoe UI", 8.2f, FontStyle.Bold))
+                using (SolidBrush tb = new SolidBrush(_pal.IsDark ? Color.FromArgb(228, 236, 230) : _pal.Fg))
+                    g.DrawString(_headerGpuText, tf, tb, new RectangleF(23f * _dpi, 0, _pnlHeaderGpuPill.Width - 30f * _dpi, _pnlHeaderGpuPill.Height), sf);
+            };
+
+            _btnCheckUpdate = new AccentButton("Update") { Location = P(760, 22), Size = Z(86, 30) };
             _btnCheckUpdate.Click += (s, e) => OnCheckUpdateClicked();
-            _btnThemeToggle = new AccentButton("Dark") { Location = P(824, 27), Size = Z(94, 30) };
+            _btnThemeToggle = new AccentButton("Dark") { Location = P(854, 22), Size = Z(78, 30) };
             _btnThemeToggle.Click += (s, e) =>
             {
                 _cfg.Theme = _pal.IsDark ? "light" : "dark";
@@ -1936,15 +2232,21 @@ namespace AmerLauncher
                 ApplyTheme();
             };
 
-            _topBar.Controls.AddRange(new Control[] { _brandLogoPanel, _lblBrandMain, _lblVersionCaption, _navPlay, _navSetup, _navSettings, _navLogs, _btnCheckUpdate, _btnThemeToggle });
+            _topBar.Controls.AddRange(new Control[] { _brandLogoPanel, _lblBrandMain, _lblVersionCaption, _navPlay, _navSetup, _navSettings, _navLogs, _pnlHeaderGpuPill, _btnCheckUpdate, _btnThemeToggle });
             _topBar.Resize += (s, e) =>
             {
                 int rightMargin = S(18);
-                _btnThemeToggle.Left = Math.Max(S(694), _topBar.ClientSize.Width - _btnThemeToggle.Width - rightMargin);
+                _btnThemeToggle.Left = Math.Max(S(740), _topBar.ClientSize.Width - _btnThemeToggle.Width - rightMargin);
                 _btnCheckUpdate.Left = _btnThemeToggle.Left - _btnCheckUpdate.Width - S(8);
+                int pillRight = _btnCheckUpdate.Left - S(10);
+                int pillMinLeft = _navLogs.Right + S(12);
+                int availPillW = Math.Max(S(136), Math.Min(S(184), pillRight - pillMinLeft));
+                _pnlHeaderGpuPill.Width = availPillW;
+                _pnlHeaderGpuPill.Left = Math.Max(pillMinLeft, pillRight - availPillW);
+                _pnlHeaderGpuPill.Invalidate();
             };
 
-            _bottomBar = new Panel { Dock = DockStyle.Bottom, Height = S(34), Padding = new Padding(S(18), 0, S(18), 0) };
+            _bottomBar = new Panel { Dock = DockStyle.Bottom, Height = S(32), Padding = new Padding(S(18), 0, S(18), 0) };
             _bottomBar.Paint += (s, e) =>
             {
                 using (Pen p = new Pen(_pal.Border, 1)) e.Graphics.DrawLine(p, 0, 0, _bottomBar.Width, 0);
@@ -1956,7 +2258,7 @@ namespace AmerLauncher
             _bottomBar.Controls.Add(_lblFactsBar);
             _bottomBar.Controls.Add(_lblReadinessPill);
 
-            _contentHost = new Panel { Dock = DockStyle.Fill, Padding = new Padding(S(22), S(16), S(22), S(16)) };
+            _contentHost = new Panel { Dock = DockStyle.Fill, Padding = new Padding(S(20), S(12), S(20), S(12)) };
             BuildPlayPage();
             BuildSetupPage();
             BuildSettingsPage();
@@ -1968,20 +2270,26 @@ namespace AmerLauncher
             Controls.Add(_topBar);
         }
 
-        private CardPanel MakeBentoTile(string title, string desc, Control ctrl, out Label descLbl)
+        private CardPanel MakeBentoTile(string iconKind, string title, string desc, Control ctrl, out Label descLbl)
         {
-            CardPanel tile = new CardPanel { Dock = DockStyle.Fill, Margin = new Padding(S(5)), Padding = new Padding(S(14), S(9), S(14), S(9)), Pal = _pal };
-            Label lblTitle = new Label { Text = title, UseMnemonic = false, Dock = DockStyle.Top, Height = S(20), Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), AutoEllipsis = true };
+            CardPanel tile = new CardPanel { Dock = DockStyle.Fill, Margin = new Padding(S(5)), Padding = new Padding(S(14), S(10), S(14), S(10)), Pal = _pal };
+            Panel headerRow = new Panel { Dock = DockStyle.Top, Height = S(22), BackColor = Color.Transparent };
+            Panel iconBox = new Panel { Location = P(0, 3), Size = Z(16, 16), BackColor = Color.Transparent };
+            iconBox.Paint += (s, e) => DrawMicroIcon(e.Graphics, iconKind, 1f, 1f, Math.Min(iconBox.Width, iconBox.Height) - 2f, _pal.Accent);
+            Label lblTitle = new Label { Text = title, UseMnemonic = false, Location = P(22, 1), AutoSize = true, Font = new Font("Segoe UI", 9.6f, FontStyle.Bold) };
             _titleLabels.Add(lblTitle);
-            descLbl = new Label { Text = desc, UseMnemonic = false, Dock = DockStyle.Top, Height = S(17), Font = new Font("Segoe UI", 8.0f), AutoEllipsis = true };
+            headerRow.Controls.Add(iconBox);
+            headerRow.Controls.Add(lblTitle);
+
+            descLbl = new Label { Text = desc, UseMnemonic = false, Dock = DockStyle.Top, Height = S(18), Padding = new Padding(S(22), 0, 0, 0), Font = new Font("Segoe UI", 8.0f), AutoEllipsis = true };
             _mutedLabels.Add(descLbl);
             Panel ctrlHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent };
-            ctrl.Location = P(0, 4);
+            ctrl.Location = P(0, 6);
             ctrlHost.Controls.Add(ctrl);
             ctrlHost.Resize += (s, e) => { ctrl.Top = Math.Max(0, (ctrlHost.ClientSize.Height - ctrl.Height) / 2); };
             tile.Controls.Add(ctrlHost);
             tile.Controls.Add(descLbl);
-            tile.Controls.Add(lblTitle);
+            tile.Controls.Add(headerRow);
             return tile;
         }
 
@@ -2093,148 +2401,307 @@ namespace AmerLauncher
             try
             {
                 if (_qUltimateEd != null) _qUltimateEd.Checked = _cfg.UltimateEdition;
+                if (_qViceCityPack != null) _qViceCityPack.Checked = _cfg.ViceCityPack;
                 if (_tgUltimateEd != null) _tgUltimateEd.Checked = _cfg.UltimateEdition;
                 if (_tgViceCityPack != null) _tgViceCityPack.Checked = _cfg.ViceCityPack;
             }
             finally { _loadingUi = false; }
         }
 
+        private Panel MakeTogglePill(string labelText, ToggleSwitch sw, string tooltip)
+        {
+            Panel pill = new Panel { Height = S(30), Cursor = Cursors.Hand, Tag = "toggle_pill" };
+            Label lbl = new Label
+            {
+                Text = labelText,
+                UseMnemonic = false,
+                AutoSize = true,
+                Location = P(10, 6),
+                Cursor = Cursors.Hand,
+                BackColor = Color.Transparent,
+                Font = new Font("Segoe UI", 8.3f, FontStyle.Bold)
+            };
+            _titleLabels.Add(lbl);
+            sw.Top = Math.Max(1, (pill.Height - sw.Height) / 2);
+            pill.Controls.Add(lbl);
+            pill.Controls.Add(sw);
+            pill.Paint += (s, e) =>
+            {
+                Graphics g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(_pal.BgElevated);
+                RectangleF r = new RectangleF(0.5f, 0.5f, pill.Width - 1.5f, pill.Height - 1.5f);
+                Color bg = _pal.IsDark ? Color.FromArgb(20, 20, 25) : _pal.Surface;
+                Color bd = (sw.Enabled && sw.Checked) ? Color.FromArgb(_pal.IsDark ? 120 : 170, _pal.Accent) : _pal.Border;
+                using (SolidBrush b = new SolidBrush(bg)) Gfx.FillRound(g, b, r, 7 * _dpi);
+                using (Pen p = new Pen(bd, 1f)) Gfx.DrawRound(g, p, r, 7 * _dpi);
+            };
+            sw.CheckedChanged += (s, e) => pill.Invalidate();
+            pill.Click += (s, e) => { if (sw.Enabled) sw.Checked = !sw.Checked; };
+            lbl.Click += (s, e) => { if (sw.Enabled) sw.Checked = !sw.Checked; };
+            pill.Resize += (s, e) =>
+            {
+                sw.Left = Math.Max(lbl.Right + S(6), pill.ClientSize.Width - sw.Width - S(8));
+                sw.Top = Math.Max(1, (pill.ClientSize.Height - sw.Height) / 2);
+                lbl.Top = Math.Max(1, (pill.ClientSize.Height - lbl.Height) / 2);
+            };
+            if (!string.IsNullOrEmpty(tooltip))
+            {
+                _toolTip.SetToolTip(pill, tooltip);
+                _toolTip.SetToolTip(lbl, tooltip);
+                _toolTip.SetToolTip(sw, tooltip);
+            }
+            _togglePills.Add(pill);
+            return pill;
+        }
+
         // ====================================================================
-        // Page 1: PLAY (Compact Launch Strip + 2x3 Tuning Grid)
+        // Page 1: PLAY (V3-B Hero Banner + 2 Action Strips + 2x3 Bento Grid)
         // ====================================================================
         private void BuildPlayPage()
         {
             _pagePlay = new Panel { Dock = DockStyle.Fill };
 
-            // 1. Compact Action Hero Strip
-            _cardHero = MakeCard(true, S(96));
-            _cardHero.Dock = DockStyle.Top;
+            // 1. Hero Banner (Obsidian-to-Crimson Gradient)
+            _cardHero = new CardPanel { Dock = DockStyle.Top, Height = S(84), HeroGradient = true, Pal = _pal };
 
-            Label lblHero = new Label { Text = "Grand Theft Auto VI", Location = P(20, 15), AutoSize = true, Font = new Font("Segoe UI", 14.0f, FontStyle.Bold) };
+            Label lblHero = new Label { Text = "GRAND THEFT AUTO VI", Location = P(20, 10), AutoSize = true, BackColor = Color.Transparent, Tag = "hero_title", Font = new Font("Segoe UI", 14.2f, FontStyle.Bold) };
             _titleLabels.Add(lblHero);
 
-            Label lblHeroUe = new Label { Text = "Ultimate Edition", UseMnemonic = false, AutoSize = false, Size = Z(116, 24), Location = P(728, 62), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
-            _mutedLabels.Add(lblHeroUe);
-            _qUltimateEd = new ToggleSwitch(_dpi) { Location = P(850, 62) };
-            _toolTip.SetToolTip(_qUltimateEd, "Enable Ultimate Edition Upgrade (9PN4LLBR8RCH) & Vintage Vice City Pack (9PLVSSH8849X) via LARP_OWNED. Customize individually in Settings.");
-            _qUltimateEd.CheckedChanged += (s, e) =>
-            {
-                if (_loadingUi) return;
-                _cfg.UltimateEdition = _qUltimateEd.Checked;
-                _cfg.ViceCityPack = _qUltimateEd.Checked;
-                SyncOwnedContentControls();
-                SaveConfigSilent();
-            };
-
-            _lblHeroStatus = new Label { Text = "", Location = P(20, 46), Size = Z(430, 18), AutoEllipsis = true, Font = new Font("Segoe UI", 8.4f) };
-            _progPreload = new ProgressBar { Location = P(20, 70), Size = Z(280, 7), Style = ProgressBarStyle.Continuous, Visible = false };
-            _lblPreloadStat = new Label { Text = "", Location = P(310, 64), Size = Z(140, 18), Font = new Font("Segoe UI", 8.1f), Visible = false };
+            _lblHeroStatus = new Label { Text = "", Location = P(20, 38), Size = Z(300, 19), AutoEllipsis = true, BackColor = Color.Transparent, Tag = "hero_sub", Font = new Font("Segoe UI", 8.5f) };
+            _lblPreloadStat = new Label { Text = "", Location = P(330, 38), Size = Z(190, 19), TextAlign = ContentAlignment.MiddleRight, AutoEllipsis = true, BackColor = Color.Transparent, Tag = "hero_title", Font = new Font("Segoe UI", 8.3f, FontStyle.Bold), Visible = false };
+            _progPreload = new ModernProgressBar { Location = P(20, 62), Size = Z(420, 9), Style = ProgressBarStyle.Continuous, Pal = _pal, Visible = false };
             _mutedLabels.Add(_lblHeroStatus);
-            _mutedLabels.Add(_lblPreloadStat);
 
-            _btnMissingFix = new AccentButton("Fix Setup") { Location = P(450, 17), Size = Z(142, 34), Visible = false };
+            _btnMissingFix = new AccentButton("Fix Setup") { Location = P(350, 24), Size = Z(116, 34), Visible = false };
             _btnMissingFix.Click += (s, e) => HandleMissingFixClick();
 
-            _btnPreload = new AccentButton("Fast Compile Shaders") { Location = P(580, 17), Size = Z(154, 34) };
-            _btnPreload.Click += (s, e) => LaunchGame(true);
+            _btnPreload = new AccentButton("Compile Shaders") { Location = P(476, 24), Size = Z(128, 34) };
+            _btnPreload.Click += (s, e) => LaunchGame(true, false);
+            _toolTip.SetToolTip(_btnPreload, "Fast Compile Shaders (pre-compile pipeline cache in background).");
 
-            _btnPlay = new AccentButton("\u25B6   PLAY", true) { Location = P(744, 14), Size = Z(148, 40) };
-            _btnPlay.Click += (s, e) => LaunchGame(false);
+            _btnPlayMods = new AccentButton("\u25B6  PLAY + MODS") { Location = P(612, 22), Size = Z(138, 38) };
+            _btnPlayMods.Click += (s, e) => OnPlayWithModsClicked();
+            _toolTip.SetToolTip(_btnPlayMods, "Play with mods enabled (ViceHook + Kerosene / custom .dll & .asi in mods\\). Auto-installs Kerosene if mods\\ is empty.");
 
-            _btnStop = new AccentButton("\u25A0  STOP") { Location = P(744, 14), Size = Z(148, 40), DangerStyle = true, Visible = false };
+            _btnPlay = new AccentButton("\u25B6  PLAY", true) { Location = P(758, 22), Size = Z(116, 38) };
+            _btnPlay.Click += (s, e) => LaunchGame(false, false);
+            _toolTip.SetToolTip(_btnPlay, "Play clean without mods (Vanilla).");
+
+            _btnStop = new AccentButton("\u25A0  STOP") { Location = P(758, 22), Size = Z(116, 38), DangerStyle = true, Visible = false };
             _btnStop.Click += (s, e) => StopActiveProcess();
 
-            _cardHero.Controls.AddRange(new Control[] { lblHero, lblHeroUe, _qUltimateEd, _lblHeroStatus, _progPreload, _lblPreloadStat, _btnMissingFix, _btnPreload, _btnPlay, _btnStop });
-            _cardHero.Resize += (s, e) =>
+            _cardHero.Controls.AddRange(new Control[] { lblHero, _lblHeroStatus, _lblPreloadStat, _progPreload, _btnMissingFix, _btnPreload, _btnPlayMods, _btnPlay, _btnStop });
+            Action layoutHero = () =>
             {
                 int r = _cardHero.ClientSize.Width - S(18);
+                int midY = (_cardHero.ClientSize.Height - _btnPlay.Height) / 2;
                 _btnPlay.Left = r - _btnPlay.Width;
+                _btnPlay.Top = midY;
                 _btnStop.Left = _btnPlay.Left;
-                _btnPreload.Left = _btnPlay.Left - _btnPreload.Width - S(10);
-                _btnMissingFix.Left = _btnPreload.Left - _btnMissingFix.Width - S(10);
-                _qUltimateEd.Left = r - _qUltimateEd.Width;
-                lblHeroUe.Left = _qUltimateEd.Left - lblHeroUe.Width - S(6);
-                _lblHeroStatus.Width = Math.Max(S(200), _btnMissingFix.Left - S(32));
+                _btnStop.Top = midY;
+                _btnPlayMods.Left = _btnPlay.Left - _btnPlayMods.Width - S(8);
+                _btnPlayMods.Top = midY;
+                _btnPreload.Left = _btnPlayMods.Left - _btnPreload.Width - S(8);
+                _btnPreload.Top = (_cardHero.ClientSize.Height - _btnPreload.Height) / 2;
+                _btnMissingFix.Left = _btnPreload.Left - _btnMissingFix.Width - S(8);
+                _btnMissingFix.Top = _btnPreload.Top;
+                int leftLimit = _btnMissingFix.Visible ? _btnMissingFix.Left : _btnPreload.Left;
+                int barW = Math.Max(S(240), leftLimit - S(38));
+                _progPreload.Width = barW;
+                int statW = S(185);
+                _lblPreloadStat.Left = _progPreload.Left + barW - statW;
+                _lblPreloadStat.Width = statW;
+                _lblHeroStatus.Width = _lblPreloadStat.Visible
+                    ? Math.Max(S(140), _lblPreloadStat.Left - _lblHeroStatus.Left - S(8))
+                    : barW;
             };
+            _cardHero.Resize += (s, e) => layoutHero();
+            _lblPreloadStat.VisibleChanged += (s, e) => layoutHero();
+            _btnMissingFix.VisibleChanged += (s, e) => layoutHero();
 
-            // 2. 2x4 Tuning Grid (Zero-scroll, Hardware Tuning Deck aesthetic)
-            _bentoGrid = new TableLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                ColumnCount = 2,
-                RowCount = 4,
-                Padding = new Padding(0),
-                Margin = new Padding(0)
-            };
-            _bentoGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
-            _bentoGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
-            _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 25f));
-            _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 25f));
-            _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 25f));
-            _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 25f));
+            // 2. Strip 1: QUICK TOGGLES (5 Pill Switches — Zero Clipping at Any DPI)
+            _cardQuickToggles = MakeCard(false, S(46));
+            _cardQuickToggles.Dock = DockStyle.Top;
 
-            List<string> resItems = BuildResolutionList();
-            _qRes = new ModernDropdown(resItems, _dpi, 146, true);
+            Panel qtIcon = new Panel { Location = P(14, 15), Size = Z(15, 15), BackColor = Color.Transparent };
+            qtIcon.Paint += (s, e) => DrawMicroIcon(e.Graphics, "sliders", 1f, 1f, Math.Min(qtIcon.Width, qtIcon.Height) - 2f, _pal.Accent);
+            Label lblQtTitle = new Label { Text = "QUICK TOGGLES", UseMnemonic = false, Location = P(34, 15), AutoSize = true, Font = new Font("Segoe UI", 8.0f, FontStyle.Bold) };
+            _mutedLabels.Add(lblQtTitle);
+
+            _qFpsBoost = new ToggleSwitch(_dpi);
             _qRt = new ToggleSwitch(_dpi);
             _qRr = new ToggleSwitch(_dpi);
-            _qRrPreset = new ModernDropdown(new[] { "F", "E", "D" }, _dpi, 62);
-            _qFps = new SegmentedControl(new[] { "30", "40", "60", "Uncap" }, _dpi);
-            _qConsole = new SegmentedControl(new[] { "Series S", "Series X" }, _dpi);
-            _qConsole.Width = S(172);
-            _qUpscaler = new SegmentedControl(new[] { "dlss", "fsr", "xess", "dittosr", "off" }, _dpi);
-            _qScale = new ModernDropdown(new[] { "0.50", "0.5333", "0.58", "0.667", "0.77", "1.00" }, _dpi, 116, true);
-            _qFg = new SegmentedControl(new[] { "off", "2x", "3x", "4x", "5x", "6x" }, _dpi);
-            _qTex = new ModernDropdown(new[] { "full", "1 level down", "2 levels down" }, _dpi, 134);
-            _qFilter = new ModernDropdown(new[] { "Off", "Vice", "Noir", "Sunset", "Bleach", "Clean", "Neon", "Gold" }, _dpi, 114);
-            _qFilterStrength = new ModernDropdown(new[] { "100%", "75%", "50%", "25%" }, _dpi, 84);
-            _qOpt4Gb = new ToggleSwitch(_dpi);
-            _qOpt6Gb = new ToggleSwitch(_dpi);
-            _qOpt8Gb = new ToggleSwitch(_dpi);
-            _qFgBackend = new ModernDropdown(new[] { "Auto", "dlss", "dlss-mfg", "mvfg", "fsr", "xess", "ditto" }, _dpi, 112);
+            _qViceCityPack = new ToggleSwitch(_dpi);
+            _qUltimateEd = new ToggleSwitch(_dpi);
 
-            Panel fpsConsoleBox = new Panel { Size = new Size(_qFps.Width + _qConsole.Width + S(8), _qFps.Height), BackColor = Color.Transparent };
-            _qFps.Location = new Point(0, 0);
-            _qConsole.Location = new Point(_qFps.Width + S(8), 0);
-            fpsConsoleBox.Controls.AddRange(new Control[] { _qFps, _qConsole });
+            Panel pillFpsBoost = MakeTogglePill("FPS Boost", _qFpsBoost, "ON: Instant engine lighting, volumetric & foliage boost for all GPUs (already included in 4 GB & 6 GB modes) + adaptive crowd/LOD protection under heavy drops (default OFF).");
+            Panel pillRt = MakeTogglePill("Ray Tracing", _qRt, "Hardware DXR 1.1 Ray Tracing (ON = full lighting, OFF = ambient stand-in).");
+            Panel pillRr = MakeTogglePill("DLSS RR", _qRr, "DLSS Ray Reconstruction (Opt-in, default OFF). Requires RTX GPU + bin\\dlss\\nvngx_dlssd.dll.");
+            Panel pillVc = MakeTogglePill("Vice City Pack", _qViceCityPack, "Enable Vintage Vice City Pack durable content via LARP_OWNED (9PLVSSH8849X).");
+            Panel pillUe = MakeTogglePill("Ultimate Edition", _qUltimateEd, "Enable Ultimate Edition Upgrade durable content via LARP_OWNED (9PN4LLBR8RCH).");
 
-            Panel fgBox = new Panel { Size = new Size(_qFg.Width + _qFgBackend.Width + S(8), _qFg.Height), BackColor = Color.Transparent };
-            _qFg.Location = new Point(0, 0);
-            _qFgBackend.Location = new Point(_qFg.Width + S(8), 0);
-            fgBox.Controls.AddRange(new Control[] { _qFg, _qFgBackend });
+            _cardQuickToggles.Controls.AddRange(new Control[] { qtIcon, lblQtTitle, pillFpsBoost, pillRt, pillRr, pillVc, pillUe });
+            _cardQuickToggles.Resize += (s, e) =>
+            {
+                int startX = S(132);
+                int endX = _cardQuickToggles.ClientSize.Width - S(14);
+                int gap = S(7);
+                int totalAvail = Math.Max(S(500), endX - startX);
+                // Weighted widths proportional to label length so no text ever clips
+                int[] weights = new[] { 17, 19, 17, 23, 24 };
+                Panel[] pills = new[] { pillFpsBoost, pillRt, pillRr, pillVc, pillUe };
+                int usableW = totalAvail - gap * (pills.Length - 1);
+                int x = startX;
+                int py = (_cardQuickToggles.ClientSize.Height - pills[0].Height) / 2;
+                for (int i = 0; i < pills.Length; i++)
+                {
+                    int w = (i == pills.Length - 1) ? (endX - x) : (usableW * weights[i] / 100);
+                    pills[i].Bounds = new Rectangle(x, py, Math.Max(S(96), w), pills[i].Height);
+                    x += pills[i].Width + gap;
+                }
+            };
 
-            Panel upBox = new Panel { Size = new Size(_qUpscaler.Width + _qScale.Width + S(8), _qUpscaler.Height), BackColor = Color.Transparent };
-            _qUpscaler.Location = new Point(0, 0);
-            _qScale.Location = new Point(_qUpscaler.Width + S(8), 0);
-            upBox.Controls.AddRange(new Control[] { _qUpscaler, _qScale });
+            // 3. Strip 2: PRESET & VRAM DECK
+            _cardPresetVram = MakeCard(false, S(46));
+            _cardPresetVram.Dock = DockStyle.Top;
 
-            Panel resRtBox = new Panel { Size = Z(396, 32), BackColor = Color.Transparent };
-            _qRes.Location = P(0, 1);
-            Label lblRtCompact = new Label { Text = "RT", UseMnemonic = false, AutoSize = false, Size = Z(24, 30), Location = P(150, 1), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 9.0f, FontStyle.Bold) };
-            _titleLabels.Add(lblRtCompact);
-            _qRt.Left = S(178);
-            _qRt.Top = S(4);
-            Label lblRrCompact = new Label { Text = "RR", UseMnemonic = false, AutoSize = false, Size = Z(24, 30), Location = P(230, 1), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 9.0f, FontStyle.Bold) };
-            _titleLabels.Add(lblRrCompact);
-            _qRr.Left = S(258);
-            _qRr.Top = S(4);
-            _qRrPreset.Location = P(312, 1);
-            _toolTip.SetToolTip(_qRt, "Hardware DXR 1.1 Ray Tracing (ON = full lighting, OFF = ambient stand-in).");
-            _toolTip.SetToolTip(_qRr, "DLSS Ray Reconstruction (Opt-in, default OFF). Requires RTX GPU + bin\\dlss\\nvngx_dlssd.dll.");
-            _toolTip.SetToolTip(_qRrPreset, "DLSS Ray Reconstruction render preset (F default, E, or D).");
-            resRtBox.Controls.AddRange(new Control[] { _qRes, lblRtCompact, _qRt, lblRrCompact, _qRr, _qRrPreset });
+            Panel pvIcon = new Panel { Location = P(14, 15), Size = Z(15, 15), BackColor = Color.Transparent };
+            pvIcon.Paint += (s, e) => DrawMicroIcon(e.Graphics, "deck", 1f, 1f, Math.Min(pvIcon.Width, pvIcon.Height) - 2f, _pal.Accent);
+            Label lblPvTitle = new Label { Text = "PRESET & VRAM", UseMnemonic = false, Location = P(34, 15), AutoSize = true, Font = new Font("Segoe UI", 8.0f, FontStyle.Bold) };
+            _mutedLabels.Add(lblPvTitle);
 
-            Panel presetBox = new Panel { Size = Z(396, 32), BackColor = Color.Transparent };
-            _qBtnPresetStock = new AccentButton("Stock Default") { Location = P(0, 1), Size = Z(112, 30) };
-            _qBtnPresetPs5Pro = new AccentButton("PS5 Pro (12G+)") { Location = P(120, 1), Size = Z(130, 30) };
-            _qBtnPresetHighEnd = new AccentButton("High-End (16G+)") { Location = P(258, 1), Size = Z(138, 30) };
+            _qBtnPresetStock = new AccentButton("Stock") { Size = Z(74, 28) };
+            _qBtnPresetPs5Pro = new AccentButton("PS5 Pro") { Size = Z(80, 28) };
+            _qBtnPresetHighEnd = new AccentButton("High-End") { Size = Z(86, 28) };
             _qBtnPresetStock.Click += (s, e) => ApplyGraphicsPreset("stock");
             _qBtnPresetPs5Pro.Click += (s, e) => ApplyGraphicsPreset("ps5pro");
             _qBtnPresetHighEnd.Click += (s, e) => ApplyGraphicsPreset("highend");
             _toolTip.SetToolTip(_qBtnPresetStock, "Reset graphics settings to exact stock defaults.");
             _toolTip.SetToolTip(_qBtnPresetPs5Pro, "Series X + High RT/shadows/volumetrics + Quality 0.667 + 0% 6 GB tuners (12 GB+ VRAM).");
             _toolTip.SetToolTip(_qBtnPresetHighEnd, "Series X + Ultra RT/shadows/LOD 1.5x + 125% crowd/traffic + 0.77 scale (16 GB+ VRAM).");
-            presetBox.Controls.AddRange(new Control[] { _qBtnPresetStock, _qBtnPresetPs5Pro, _qBtnPresetHighEnd });
 
+            Label lblVramDeck = new Label { Text = "VRAM", UseMnemonic = false, AutoSize = true, Font = new Font("Segoe UI", 8.0f, FontStyle.Bold) };
+            _mutedLabels.Add(lblVramDeck);
+
+            _qVramSeg = new SegmentedControl(new[] { "Off", "4GB", "6GB", "8GB" }, _dpi);
+            _qVramSeg.Width = S(228);
+            _qVramSeg.Height = S(28);
+            _toolTip.SetToolTip(_qVramSeg, "VRAM optimization tier: Off (no VRAM limiter), 4GB (2200 MiB tier + 50% pop), 6GB (Stream Auto + scale <=0.50), 8GB (Series S + Quality 0.667).");
+            _qVramSeg.SelectedChanged += (s, e) =>
+            {
+                if (_loadingUi) return;
+                string v = _qVramSeg.SelectedValue;
+                if (v == "4GB") ApplyVramModeChange("4 GB");
+                else if (v == "6GB") ApplyVramModeChange("6 GB");
+                else if (v == "8GB") ApplyVramModeChange("8 GB");
+                else ApplyVramModeChange("Off");
+            };
+
+            Panel pvDivider = new Panel { Size = new Size(1, S(22)), Tag = "strip_divider" };
+
+            _cardPresetVram.Controls.AddRange(new Control[] { pvIcon, lblPvTitle, _qBtnPresetStock, _qBtnPresetPs5Pro, _qBtnPresetHighEnd, pvDivider, lblVramDeck, _qVramSeg });
+            _cardPresetVram.Resize += (s, e) =>
+            {
+                int cy = _cardPresetVram.ClientSize.Height / 2;
+                int px = S(132);
+                _qBtnPresetStock.Location = new Point(px, cy - _qBtnPresetStock.Height / 2);
+                _qBtnPresetPs5Pro.Location = new Point(_qBtnPresetStock.Right + S(6), cy - _qBtnPresetPs5Pro.Height / 2);
+                _qBtnPresetHighEnd.Location = new Point(_qBtnPresetPs5Pro.Right + S(6), cy - _qBtnPresetHighEnd.Height / 2);
+
+                _qVramSeg.Location = new Point(_cardPresetVram.ClientSize.Width - _qVramSeg.Width - S(14), cy - _qVramSeg.Height / 2);
+                lblVramDeck.Location = new Point(_qVramSeg.Left - lblVramDeck.Width - S(10), cy - lblVramDeck.Height / 2);
+
+                int divX = (_qBtnPresetHighEnd.Right + lblVramDeck.Left) / 2;
+                pvDivider.Location = new Point(divX, cy - pvDivider.Height / 2);
+            };
+
+            // Hidden legacy fields kept non-null so existing helper methods stay 100% compatible
+            _qOpt4Gb = new ToggleSwitch(_dpi) { Visible = false };
+            _qOpt6Gb = new ToggleSwitch(_dpi) { Visible = false };
+            _qOpt8Gb = new ToggleSwitch(_dpi) { Visible = false };
+
+            // 4. 2x3 Bento Grid (1 Single Row of Controls Per Card — 100% DPI-Safe)
+            _bentoGrid = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 3,
+                Padding = new Padding(0),
+                Margin = new Padding(0)
+            };
+            _bentoGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            _bentoGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 33.333f));
+            _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 33.333f));
+            _bentoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 33.334f));
+
+            List<string> resItems = BuildResolutionList();
+            _qRes = new ModernDropdown(resItems, _dpi, 134, true);
+            _qConsole = new SegmentedControl(new[] { "Series S", "Series X" }, _dpi);
+            _qConsole.Width = S(140);
+            _qRrPreset = new ModernDropdown(new[] { "F", "E", "D" }, _dpi, 54);
+            _toolTip.SetToolTip(_qRrPreset, "DLSS Ray Reconstruction render preset (F default, E, or D). Active when DLSS RR is ON.");
+
+            _qFps = new SegmentedControl(new[] { "30", "40", "60", "Uncap", "Custom" }, _dpi) { AlwaysFireLastClick = true };
+            _qFps.Width = S(248);
+            _toolTip.SetToolTip(_qFps, "Target FPS cap (30 / 40 / 60 / Uncap, or click Custom to enter any FPS between 15 and 239).");
+            _qGpuMode = new ModernDropdown(new[] { "Auto", "Standard (RTX / RX 6000+)", "No-RT (GTX 16xx)", "Legacy (GTX 10xx)" }, _dpi, 144) { Pal = _pal };
+            _qGpuMode.SelectedChanged += (s, e) => { if (!_loadingUi) ApplyGpuModeChange(_qGpuMode.SelectedValue, true); };
+
+            _qUpscaler = new SegmentedControl(new[] { "dlss", "fsr", "xess", "dittosr", "off" }, _dpi);
+            _qScale = new ModernDropdown(new[] { "0.50", "0.5333", "0.58", "0.667", "0.77", "1.00" }, _dpi, 118, true);
+
+            _qFg = new SegmentedControl(new[] { "off", "2x", "3x", "4x", "5x", "6x" }, _dpi);
+            _qFgBackend = new ModernDropdown(new[] { "Auto", "dlss", "dlss-mfg", "mvfg", "fsr", "xess", "ditto" }, _dpi, 114);
+
+            _qTex = new ModernDropdown(new[] { "full", "1 level down", "2 levels down" }, _dpi, 136);
+            _qFilter = new ModernDropdown(new[] { "Off", "Vice", "Noir", "Sunset", "Bleach", "Clean", "Neon", "Gold" }, _dpi, 116);
+            _qFilterStrength = new ModernDropdown(new[] { "100%", "75%", "50%", "25%" }, _dpi, 84);
+
+            // Tile (0,0): Resolution, Console & Ray Reconstruction
+            Label lblRrPresetQuick = new Label { Text = "RR Preset", UseMnemonic = false, AutoSize = true, Font = new Font("Segoe UI", 8.4f, FontStyle.Bold) };
+            _titleLabels.Add(lblRrPresetQuick);
+            int rrLblW = lblRrPresetQuick.PreferredWidth;
+            int resRowW = _qRes.Width + S(8) + _qConsole.Width + S(8) + rrLblW + S(5) + _qRrPreset.Width;
+            Panel resConsoleBox = new Panel { Size = new Size(resRowW, _qConsole.Height), BackColor = Color.Transparent };
+            _qRes.Location = P(0, 1);
+            _qConsole.Location = new Point(_qRes.Width + S(8), 0);
+            lblRrPresetQuick.Location = new Point(_qConsole.Right + S(8), Math.Max(0, (_qConsole.Height - lblRrPresetQuick.PreferredHeight) / 2));
+            _qRrPreset.Location = new Point(lblRrPresetQuick.Left + rrLblW + S(5), S(1));
+            resConsoleBox.Controls.AddRange(new Control[] { _qRes, _qConsole, lblRrPresetQuick, _qRrPreset });
+
+            // Tile (1,0): Frame Rate Cap & GPU Mode
+            Panel fpsGpuBox = new Panel { Size = new Size(_qFps.Width + _qGpuMode.Width + S(8), _qFps.Height), BackColor = Color.Transparent };
+            _qFps.Location = new Point(0, 0);
+            _qGpuMode.Location = new Point(_qFps.Width + S(8), S(1));
+            fpsGpuBox.Controls.AddRange(new Control[] { _qFps, _qGpuMode });
+
+            // Tile (0,1): Upscaler & Scale
+            Panel upBox = new Panel { Size = new Size(_qUpscaler.Width + _qScale.Width + S(8), _qUpscaler.Height), BackColor = Color.Transparent };
+            _qUpscaler.Location = new Point(0, 0);
+            _qScale.Location = new Point(_qUpscaler.Width + S(8), 0);
+            upBox.Controls.AddRange(new Control[] { _qUpscaler, _qScale });
+
+            // Tile (1,1): Frame Generation
+            Panel fgBox = new Panel { Size = new Size(_qFg.Width + _qFgBackend.Width + S(8), _qFg.Height), BackColor = Color.Transparent };
+            _qFg.Location = new Point(0, 0);
+            _qFgBackend.Location = new Point(_qFg.Width + S(8), 0);
+            fgBox.Controls.AddRange(new Control[] { _qFg, _qFgBackend });
+
+            // Tile (0,2): Texture & Game Filter
+            Panel texFilterBox = new Panel { Size = Z(396, 32), BackColor = Color.Transparent };
+            _qTex.Location = P(0, 1);
+            Label lblFilterQuick = new Label { Text = "Filter", UseMnemonic = false, AutoSize = false, Size = Z(40, 30), Location = P(140, 1), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 8.8f, FontStyle.Bold) };
+            _titleLabels.Add(lblFilterQuick);
+            _qFilter.Location = P(184, 1);
+            _qFilterStrength.Location = P(304, 1);
+            _toolTip.SetToolTip(_qTex, "In-game texture mip level (full recommended).");
+            _toolTip.SetToolTip(_qFilter, "Built-in cinematic Game Filter (< 0.2 ms, HUD untouched, synced with F10).");
+            _toolTip.SetToolTip(_qFilterStrength, "Blend intensity of the active Game Filter (25%-100%).");
+            texFilterBox.Controls.AddRange(new Control[] { _qTex, lblFilterQuick, _qFilter, _qFilterStrength });
+
+            // Tile (1,2): Crowd & Traffic
             Panel popBox = new Panel { Size = Z(396, 32), BackColor = Color.Transparent };
             Label lblCrowdQuick = new Label { Text = "Crowd", UseMnemonic = false, AutoSize = false, Size = Z(44, 24), Location = P(0, 4), TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Segoe UI", 8.6f, FontStyle.Bold) };
             _titleLabels.Add(lblCrowdQuick);
@@ -2252,55 +2719,63 @@ namespace AmerLauncher
             _toolTip.SetToolTip(_qSlTraffic, "Road & parked vehicle density (0%-150%, synced live with settings.ini & F10).");
             popBox.Controls.AddRange(new Control[] { lblCrowdQuick, _qSlCrowd, _qLblCrowdVal, lblTrafficQuick, _qSlTraffic, _qLblTrafficVal });
 
-            Label d2, d3, d5, dPop;
-            _bentoGrid.Controls.Add(MakeBentoTile("Resolution, RT & DLSS RR", GetRtSummaryDesc(), resRtBox, out _lblResRtDesc), 0, 0);
-            _bentoGrid.Controls.Add(MakeBentoTile("Frame Rate Cap & Console", "Target FPS ceiling & Xbox profile (Series S / X)", fpsConsoleBox, out d2), 1, 0);
-            _bentoGrid.Controls.Add(MakeBentoTile("Upscaler & Render Scale", "0.50 Performance \u00B7 0.58 Balanced \u00B7 0.667 Quality", upBox, out d3), 0, 1);
-            _bentoGrid.Controls.Add(MakeBentoTile("Frame Generation", GetFgSummaryDesc(), fgBox, out _lblFgTileDesc), 1, 1);
-            _bentoGrid.Controls.Add(MakeBentoTile("Graphics Preset", "One-click visual tier (Stock, PS5 Pro 12G+, High-End 16G+)", presetBox, out _lblPresetTileDesc), 0, 2);
+            Label d3, d5, dPop;
+            _bentoGrid.Controls.Add(MakeBentoTile("monitor", "Resolution, Console & Ray Reconstruction", GetRtSummaryDesc(), resConsoleBox, out _lblResRtDesc), 0, 0);
+            _bentoGrid.Controls.Add(MakeBentoTile("fps", "Frame Rate Cap & GPU Mode", GetGpuModeSummaryDesc(), fpsGpuBox, out _lblGpuTileDesc), 1, 0);
+            _bentoGrid.Controls.Add(MakeBentoTile("chip", "Upscaler & Render Scale", "0.50 Performance \u00B7 0.58 Balanced \u00B7 0.667 Quality", upBox, out d3), 0, 1);
+            _bentoGrid.Controls.Add(MakeBentoTile("frames", "Frame Generation", GetFgSummaryDesc(), fgBox, out _lblFgTileDesc), 1, 1);
+            _bentoGrid.Controls.Add(MakeBentoTile("texture", "Texture & Game Filter", "Texture mip level \u00B7 Built-in cinematic filter (< 0.2 ms, HUD-safe)", texFilterBox, out d5), 0, 2);
+            _bentoGrid.Controls.Add(MakeBentoTile("crowd", "Crowd & Traffic", "Live NPC & vehicle spawn scale (0%-150%, saves VRAM/CPU)", popBox, out dPop), 1, 2);
 
-            _qGpuMode = new ModernDropdown(new[] { "Auto", "Standard (RTX / RX 6000+)", "No-RT (GTX 16xx)", "Legacy (GTX 10xx)" }, _dpi, 126) { Pal = _pal, Top = S(1) };
-            _qGpuMode.SelectedChanged += (s, e) => { if (!_loadingUi) ApplyGpuModeChange(_qGpuMode.SelectedValue, true); };
-            Panel gpuOptBox = new Panel { Size = Z(396, 32), BackColor = Color.Transparent };
-            Label lbl4GbCompact = new Label { Text = "4GB", UseMnemonic = false, AutoSize = false, Size = Z(28, 30), Location = P(130, 1), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 8.8f, FontStyle.Bold) };
-            _titleLabels.Add(lbl4GbCompact);
-            _qOpt4Gb.Left = S(160);
-            _qOpt4Gb.Top = S(4);
-            Label lbl6GbCompact = new Label { Text = "6GB", UseMnemonic = false, AutoSize = false, Size = Z(28, 30), Location = P(212, 1), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 8.8f, FontStyle.Bold) };
-            _titleLabels.Add(lbl6GbCompact);
-            _qOpt6Gb.Left = S(242);
-            _qOpt6Gb.Top = S(4);
-            Label lbl8GbCompact = new Label { Text = "8GB", UseMnemonic = false, AutoSize = false, Size = Z(28, 30), Location = P(294, 1), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 8.8f, FontStyle.Bold) };
-            _titleLabels.Add(lbl8GbCompact);
-            _qOpt8Gb.Left = S(324);
-            _qOpt8Gb.Top = S(4);
-            _toolTip.SetToolTip(_qOpt4Gb, "4 GB VRAM mode: Series S + Stream Auto (2200 MiB engine tier) + 2-level lower textures + 50% crowd/traffic + half-res UI.");
-            _toolTip.SetToolTip(_qOpt6Gb, "6 GB VRAM mode: Series S + Stream Auto + scale <=0.50 + half-res UI.");
-            _toolTip.SetToolTip(_qOpt8Gb, "8 GB VRAM mode: Series S + Quality 0.667 + native 8 GB headroom.");
-            gpuOptBox.Controls.Add(_qGpuMode);
-            gpuOptBox.Controls.Add(lbl4GbCompact);
-            gpuOptBox.Controls.Add(_qOpt4Gb);
-            gpuOptBox.Controls.Add(lbl6GbCompact);
-            gpuOptBox.Controls.Add(_qOpt6Gb);
-            gpuOptBox.Controls.Add(lbl8GbCompact);
-            gpuOptBox.Controls.Add(_qOpt8Gb);
-            Panel texFilterBox = new Panel { Size = Z(396, 32), BackColor = Color.Transparent };
-            _qTex.Location = P(0, 1);
-            Label lblFilterQuick = new Label { Text = "Filter", UseMnemonic = false, AutoSize = false, Size = Z(40, 30), Location = P(140, 1), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 8.8f, FontStyle.Bold) };
-            _titleLabels.Add(lblFilterQuick);
-            _qFilter.Location = P(184, 1);
-            _qFilterStrength.Location = P(304, 1);
-            _toolTip.SetToolTip(_qTex, "In-game texture mip level (full recommended).");
-            _toolTip.SetToolTip(_qFilter, "Built-in cinematic Game Filter (< 0.2 ms, HUD untouched, synced with F10).");
-            _toolTip.SetToolTip(_qFilterStrength, "Blend intensity of the active Game Filter (25%-100%).");
-            texFilterBox.Controls.AddRange(new Control[] { _qTex, lblFilterQuick, _qFilter, _qFilterStrength });
-
-            _bentoGrid.Controls.Add(MakeBentoTile("GPU Mode & VRAM (4 / 6 / 8 GB)", GetGpuModeSummaryDesc(), gpuOptBox, out _lblGpuTileDesc), 1, 2);
-            _bentoGrid.Controls.Add(MakeBentoTile("Texture Detail & Game Filter", "Texture mip level \u00B7 Built-in cinematic filter (< 0.2 ms, HUD-safe)", texFilterBox, out d5), 0, 3);
-            _bentoGrid.Controls.Add(MakeBentoTile("Crowd & Traffic Density", "Live NPC & vehicle spawn scale (0%-150%, saves VRAM/CPU)", popBox, out dPop), 1, 3);
-
+            // Event wiring
+            _qFpsBoost.CheckedChanged += (s, e) =>
+            {
+                if (_loadingUi) return;
+                _cfg.FpsBoost = _qFpsBoost.Checked;
+                _loadingUi = true;
+                if (_tgFpsBoost != null) _tgFpsBoost.Checked = _cfg.FpsBoost;
+                _loadingUi = false;
+                SaveConfigSilent();
+            };
+            _qViceCityPack.CheckedChanged += (s, e) =>
+            {
+                if (_loadingUi) return;
+                _cfg.ViceCityPack = _qViceCityPack.Checked;
+                SyncOwnedContentControls();
+                SaveConfigSilent();
+            };
+            _qUltimateEd.CheckedChanged += (s, e) =>
+            {
+                if (_loadingUi) return;
+                _cfg.UltimateEdition = _qUltimateEd.Checked;
+                SyncOwnedContentControls();
+                SaveConfigSilent();
+            };
             _qRes.SelectedChanged += (s, e) => { if (!_loadingUi) ApplyResolutionSelection(_qRes.SelectedValue); };
-            _qFps.SelectedChanged += (s, e) => { if (!_loadingUi) { _cfg.FpsCap = _qFps.SelectedValue; SaveConfigSilent(); } };
+            _qFps.SelectedChanged += (s, e) =>
+            {
+                if (_loadingUi) return;
+                if (_qFps.SelectedIndex == 4)
+                {
+                    string cur = (_cfg.FpsCap != "30" && _cfg.FpsCap != "40" && _cfg.FpsCap != "60" && !string.Equals(_cfg.FpsCap, "Uncap", StringComparison.OrdinalIgnoreCase)) ? _cfg.FpsCap : "48";
+                    string input = PromptCustomText("Custom Frame Rate Cap", "Enter target FPS (15–239, e.g. 36, 45, 48, 72, 90, 120, 144):", cur);
+                    if (string.IsNullOrWhiteSpace(input)) { SyncFpsCapControl(); return; }
+                    int parsed;
+                    if (!int.TryParse(input.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed) || parsed < 15 || parsed > 239)
+                    {
+                        MessageBox.Show("Please enter a whole number between 15 and 239 (or use Uncap).", "AMER — Frame Rate Cap", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        SyncFpsCapControl();
+                        return;
+                    }
+                    _cfg.FpsCap = parsed.ToString(CultureInfo.InvariantCulture);
+                    SyncFpsCapControl();
+                    SaveConfigSilent();
+                    return;
+                }
+                _cfg.FpsCap = _qFps.SelectedValue;
+                SyncFpsCapControl();
+                SaveConfigSilent();
+            };
             _qConsole.SelectedChanged += (s, e) =>
             {
                 if (_loadingUi) return;
@@ -2389,8 +2864,13 @@ namespace AmerLauncher
             _qSlCrowd.ValueChanged += (s, e) => { if (!_loadingUi) ApplyQuickDensity("crowd_density", _qSlCrowd.Value); };
             _qSlTraffic.ValueChanged += (s, e) => { if (!_loadingUi) ApplyQuickDensity("traffic_density", _qSlTraffic.Value); };
 
+            // Dock order (bottom-up for DockStyle.Top stacking): Grid Fill -> Spacer -> Strip2 -> Spacer -> Strip1 -> Spacer -> Hero
             _pagePlay.Controls.Add(_bentoGrid);
-            _pagePlay.Controls.Add(MakeSpacer(S(10)));
+            _pagePlay.Controls.Add(MakeSpacer(S(6)));
+            _pagePlay.Controls.Add(_cardPresetVram);
+            _pagePlay.Controls.Add(MakeSpacer(S(8)));
+            _pagePlay.Controls.Add(_cardQuickToggles);
+            _pagePlay.Controls.Add(MakeSpacer(S(8)));
             _pagePlay.Controls.Add(_cardHero);
         }
 
@@ -2674,13 +3154,6 @@ namespace AmerLauncher
             if (_btnPreStock != null) { _btnPreStock.Primary = (active == "stock"); _btnPreStock.Invalidate(); }
             if (_btnPrePs5Pro != null) { _btnPrePs5Pro.Primary = (active == "ps5pro"); _btnPrePs5Pro.Invalidate(); }
             if (_btnPreHighEnd != null) { _btnPreHighEnd.Primary = (active == "highend"); _btnPreHighEnd.Invalidate(); }
-            if (_lblPresetTileDesc != null)
-            {
-                if (active == "highend") _lblPresetTileDesc.Text = "Active: High-End PC (Series X · Ultra · 125% pop · 0% 6 GB tuners)";
-                else if (active == "ps5pro") _lblPresetTileDesc.Text = "Active: PS5 Pro (Series X · High · Quality 0.667 · 0% 6 GB tuners)";
-                else if (active == "stock") _lblPresetTileDesc.Text = "Active: Stock Default (title defaults, zero visual downgrade)";
-                else _lblPresetTileDesc.Text = "Active: Custom INI overrides (one-click preset available)";
-            }
         }
 
         private static int DensityIndexFromIni(string v)
@@ -2739,6 +3212,7 @@ namespace AmerLauncher
             _tgOpt4Gb = new ToggleSwitch(_dpi);
             _tgOpt6Gb = new ToggleSwitch(_dpi);
             _tgOpt8Gb = new ToggleSwitch(_dpi);
+            _tgFpsBoost = new ToggleSwitch(_dpi);
             _tgRt = new ToggleSwitch(_dpi);
             _tgSkipIntro = new ToggleSwitch(_dpi);
             _tgHdr = new ToggleSwitch(_dpi);
@@ -2772,8 +3246,9 @@ namespace AmerLauncher
             AddRow(flp, "Sharpening", "Post-upscale sharpening strength.", _ddSharpening);
 
             AddRow(flp, "4 GB VRAM Optimization", "ON: Series S + Stream Budget Auto (2200 MiB engine tier) + scale <=0.50 + texture 2 levels down + 50% crowd/traffic + half-res UI.", _tgOpt4Gb);
-            AddRow(flp, "6 GB VRAM Optimization", "ON: Series S + Stream Budget Auto + scale <=0.50 + half-res UI, zero visual downgrade (turns 4/8 GB OFF).", _tgOpt6Gb);
+            AddRow(flp, "6 GB VRAM Optimization", "ON: Series S + Stream Budget Auto + scale <=0.50 + half-res UI + tuned lighting, volumetric & foliage boost (turns 4/8 GB OFF).", _tgOpt6Gb);
             AddRow(flp, "8 GB VRAM Optimization", "ON: Zero 6 GB tuners (full 4K UI, 1200m BVH, Quality 0.667) + native 8 GB headroom & mip cache (turns 4/6 GB OFF).", _tgOpt8Gb);
+            AddRow(flp, "FPS Boost", "ON: Instant engine lighting, volumetric & foliage boost for all GPUs (already included in 4 GB & 6 GB modes) + adaptive crowd/LOD protection under heavy drops (default OFF).", _tgFpsBoost);
             AddRow(flp, "Console Profile", "Emulated console target (Series X default on >= 12 GB VRAM; Series S on 6-8 GB).", _segConsole);
             AddRow(flp, "Display Mode", "Borderless, fullscreen, or windowed.", _segDisplayMode);
             AddRow(flp, "Resolution", "Output resolution across 16:9, 16:10, 21:9, 32:9, or Custom WxH (synced with Play tab).", _ddRes);
@@ -2812,6 +3287,7 @@ namespace AmerLauncher
                 _cfg.NoTearing = _tgNoTearing.Checked;
                 _cfg.Trainer = _tgTrainer.Checked;
                 _cfg.StrictTiledAlias = _tgStrictAlias.Checked;
+                _cfg.FpsBoost = _tgFpsBoost.Checked;
                 _cfg.Reflex = _segReflex.SelectedValue;
                 _cfg.Sharpening = _ddSharpening.SelectedValue;
 
@@ -2823,6 +3299,7 @@ namespace AmerLauncher
                 _qFg.SelectedValue = _cfg.FrameGen;
                 if (_qConsole != null) _qConsole.SelectedValue = string.Equals(_cfg.Console, "series-x", StringComparison.OrdinalIgnoreCase) ? "Series X" : "Series S";
                 if (_tgModsTrainer != null) _tgModsTrainer.Checked = _cfg.Trainer;
+                if (_qFpsBoost != null) _qFpsBoost.Checked = _cfg.FpsBoost;
                 SyncRrControls();
                 _loadingUi = false;
                 RefreshGpuTileDesc();
@@ -2858,6 +3335,7 @@ namespace AmerLauncher
             _tgNoTearing.CheckedChanged += sync;
             _tgTrainer.CheckedChanged += sync;
             _tgStrictAlias.CheckedChanged += sync;
+            _tgFpsBoost.CheckedChanged += sync;
             _tgUltimateEd.CheckedChanged += (s, e) =>
             {
                 if (_loadingUi) return;
@@ -2954,14 +3432,17 @@ namespace AmerLauncher
         {
             _subMods = new Panel { Dock = DockStyle.Fill, Visible = false };
             Panel bar = new Panel { Dock = DockStyle.Top, Height = S(44) };
-            AccentButton bRefresh = new AccentButton("Refresh Mods") { Location = P(0, 5), Size = Z(112, 30) };
-            AccentButton bAddMod = new AccentButton("Add Mod (.dll/.asi)") { Location = P(118, 5), Size = Z(148, 30) };
-            AccentButton bOpen = new AccentButton("Open mods\\ Folder") { Location = P(272, 5), Size = Z(136, 30) };
-            _lblProxyScan = new Label { Location = P(416, 11), Size = Z(320, 22), Font = new Font("Segoe UI", 8.6f), Tag = "status_ok", Text = "Proxy DLL Guard: Clean" };
+            AccentButton bRefresh = new AccentButton("Refresh Mods") { Location = P(0, 5), Size = Z(104, 30) };
+            AccentButton bAddMod = new AccentButton("Add Mod (.dll/.asi)") { Location = P(110, 5), Size = Z(140, 30) };
+            AccentButton bOpen = new AccentButton("Open mods\\") { Location = P(256, 5), Size = Z(102, 30) };
+            _btnInstallKerosene = new AccentButton("Install Kerosene", true) { Location = P(364, 5), Size = Z(136, 30) };
+            _lblProxyScan = new Label { Location = P(508, 11), Size = Z(330, 22), Font = new Font("Segoe UI", 8.6f), Tag = "status_ok", Text = "Proxy DLL Guard: Clean" };
             bRefresh.Click += (s, e) => RefreshModsList();
             bAddMod.Click += (s, e) => AddModFileDialog();
             bOpen.Click += (s, e) => { string d = Path.Combine(_larpRoot, "mods"); try { Directory.CreateDirectory(d); } catch { } OpenFolder(d); };
-            bar.Controls.AddRange(new Control[] { bRefresh, bAddMod, bOpen, _lblProxyScan });
+            _btnInstallKerosene.Click += (s, e) => StartKeroseneInstall(false);
+            _toolTip.SetToolTip(_btnInstallKerosene, "Download & install latest official ViceHook + Kerosene Mod Menu into mods\\ (SHA-256 verified, F4 menu hotkey).");
+            bar.Controls.AddRange(new Control[] { bRefresh, bAddMod, bOpen, _btnInstallKerosene, _lblProxyScan });
 
             CardPanel cfgCard = MakeCard(false, S(186));
             cfgCard.Dock = DockStyle.Top;
@@ -2972,7 +3453,7 @@ namespace AmerLauncher
             _ddModHostName = new ModernDropdown(new[] { "Default", "larp.exe", "GTA6.exe", "Custom..." }, _dpi, 170);
             _tgModsTrainer = new ToggleSwitch(_dpi);
 
-            AddRow(cfgFlp, "Enable Mods Loader", "Load .dll and .asi mods from mods\\ on launch (OFF sets LARP_NO_MODS=1).", _tgModsEnabled);
+            AddRow(cfgFlp, "Enable Mods Loader (AmericasM)", "Default mod loader state for AmericasM export. On the Play tab, use PLAY (clean) or PLAY + MODS.", _tgModsEnabled);
             AddRow(cfgFlp, "Host Process Name", "Sets LARP_HOST_NAME for external trainers/mods that detect host process name.", _ddModHostName);
             AddRow(cfgFlp, "In-Game Trainer", "Enable built-in trainer menu in F10 overlay (synced with Display & Upscaling).", _tgModsTrainer);
 
@@ -3179,9 +3660,169 @@ namespace AmerLauncher
                 _lblProxyScan.ForeColor = _pal.Ok;
             }
 
+            if (_btnInstallKerosene != null)
+            {
+                _btnInstallKerosene.Text = HasKeroseneInstalled() ? "Update Kerosene" : "Install Kerosene";
+                _btnInstallKerosene.Invalidate();
+            }
+
             _modsListHost.ResumeLayout(true);
             ResizeFlowChildren(_modsListHost);
             ApplyThemeRecursive(_modsListHost);
+        }
+
+        private bool HasKeroseneInstalled()
+        {
+            string modsDir = Path.Combine(_larpRoot, "mods");
+            return File.Exists(Path.Combine(modsDir, "ViceHook.dll"))
+                && File.Exists(Path.Combine(modsDir, "Kerosene.asi"));
+        }
+
+        private int CountActiveModsInFolder()
+        {
+            string modsDir = Path.Combine(_larpRoot, "mods");
+            if (!Directory.Exists(modsDir)) return 0;
+            var disabled = GetDisabledModsSet();
+            int count = 0;
+            try
+            {
+                foreach (string fullPath in Directory.GetFiles(modsDir))
+                {
+                    if (!fullPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
+                        !fullPath.EndsWith(".asi", StringComparison.OrdinalIgnoreCase)) continue;
+                    string file = Path.GetFileName(fullPath);
+                    if (BlockedProxyDllNames.Contains(file)) continue;
+                    if (disabled.Contains(file)) continue;
+                    count++;
+                }
+            }
+            catch { }
+            return count;
+        }
+
+        private void OnPlayWithModsClicked()
+        {
+            if (_downloadingRuntimes || (_activeProc != null && !_activeProc.HasExited)) return;
+
+            if (CountActiveModsInFolder() > 0)
+            {
+                LaunchGame(false, true);
+                return;
+            }
+
+            string modsDir = Path.Combine(_larpRoot, "mods");
+            bool hasDisabledFiles = false;
+            try
+            {
+                if (Directory.Exists(modsDir))
+                {
+                    hasDisabledFiles = Directory.GetFiles(modsDir).Any(p =>
+                        (p.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || p.EndsWith(".asi", StringComparison.OrdinalIgnoreCase))
+                        && !BlockedProxyDllNames.Contains(Path.GetFileName(p)));
+                }
+            }
+            catch { }
+
+            string msg = hasDisabledFiles
+                ? "All mods in mods\\ are currently disabled in Settings \u2192 Mods.\n\n" +
+                  "Auto-install / enable ViceHook + Kerosene Mod Menu (official GitHub, SHA-256 verified) and launch now?\n\n" +
+                  "Yes = Install / Enable Kerosene & Play\nNo = Open Settings \u2192 Mods\nCancel = Back"
+                : "No mods are installed in mods\\ yet.\n\n" +
+                  "Auto-install ViceHook + Kerosene Mod Menu from official GitHub (SHA-256 verified, F4 menu hotkey) and launch with mods?\n\n" +
+                  "Yes = Auto-Install Kerosene & Play\nNo = Open Settings \u2192 Mods\nCancel = Back";
+
+            DialogResult dr = MessageBox.Show(this, msg, "AMER \u2014 Play + Mods", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            if (dr == DialogResult.Yes)
+            {
+                if (HasKeroseneInstalled())
+                {
+                    var dis = GetDisabledModsSet();
+                    dis.Remove("ViceHook.dll");
+                    dis.Remove("Kerosene.asi");
+                    SaveDisabledModsSet(dis);
+                    RefreshModsList();
+                    LaunchGame(false, true);
+                }
+                else
+                {
+                    StartKeroseneInstall(true);
+                }
+            }
+            else if (dr == DialogResult.No)
+            {
+                SwitchPage("Settings");
+                RefreshModsList();
+                SwitchSettingsSub("mods");
+            }
+        }
+
+        private void StartKeroseneInstall(bool launchAfter)
+        {
+            if (_downloadingRuntimes || (_activeProc != null && !_activeProc.HasExited)) return;
+            SetDownloadUiState(true, "Fetching latest Kerosene + ViceHook release...");
+            Thread t = new Thread(() =>
+            {
+                string err = null;
+                KeroseneModInstaller.InstallResult res = null;
+                try
+                {
+                    Action<int, string> report = (pct, msg) =>
+                    {
+                        if (!IsHandleCreated || IsDisposed) return;
+                        try
+                        {
+                            BeginInvoke(new Action(() =>
+                            {
+                                int clamped = Math.Max(0, Math.Min(100, pct));
+                                _progPreload.Value = clamped;
+                                _lblPreloadStat.Text = clamped + "%";
+                                _lblHeroStatus.Text = msg;
+                            }));
+                        }
+                        catch { }
+                    };
+                    res = KeroseneModInstaller.Install(_larpRoot, BlockedProxyDllNames, report);
+                }
+                catch (Exception ex) { err = ex.Message; }
+
+                if (!IsHandleCreated || IsDisposed) return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        SetDownloadUiState(false, "");
+                        if (err != null)
+                        {
+                            MessageBox.Show(this, "Kerosene auto-install failed:\n" + err, "AMER \u2014 Play + Mods", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            return;
+                        }
+
+                        var dis = GetDisabledModsSet();
+                        dis.Remove("ViceHook.dll");
+                        dis.Remove("Kerosene.asi");
+                        SaveDisabledModsSet(dis);
+                        RefreshModsList();
+
+                        string tag = res != null && !string.IsNullOrEmpty(res.TagName) ? res.TagName : "latest";
+                        _lblHeroStatus.Text = string.Format("Kerosene {0} ready in mods\\ (press F4 in-game).", tag);
+                        if (launchAfter)
+                        {
+                            LaunchGame(false, true);
+                        }
+                        else
+                        {
+                            MessageBox.Show(
+                                this,
+                                string.Format("Installed ViceHook + Kerosene {0} into mods\\ ({1} files, SHA-256 verified).\n\nPress F4 in-game to open the Kerosene menu, and use PLAY + MODS on the Play tab to launch with mods.", tag, res != null ? res.FilesExtracted : 0),
+                                "AMER \u2014 Kerosene Installed",
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Information);
+                        }
+                    }));
+                }
+                catch { }
+            }) { IsBackground = true };
+            t.Start();
         }
 
         private void EnsureAdvancedBuilt()
@@ -3424,12 +4065,14 @@ namespace AmerLauncher
             _contentHost.BackColor = _pal.Bg;
             _pagePlay.BackColor = _pal.Bg; _pageSetup.BackColor = _pal.Bg; _pageSettings.BackColor = _pal.Bg; _pageLogs.BackColor = _pal.Bg;
             if (_bentoGrid != null) _bentoGrid.BackColor = _pal.Bg;
-            _btnThemeToggle.Text = _pal.IsDark ? "Theme: Dark" : "Theme: Light";
+            _btnThemeToggle.Text = _pal.IsDark ? "Dark" : "Light";
             NativeApi.SetTitleBarTheme(Handle, _pal.IsDark);
             ApplyThemeRecursive(this);
             _topBar.Invalidate();
             _bottomBar.Invalidate();
             _brandLogoPanel.Invalidate();
+            if (_pnlHeaderGpuPill != null) _pnlHeaderGpuPill.Invalidate();
+            foreach (Panel p in _togglePills) p.Invalidate();
         }
 
         private void ApplyThemeRecursive(Control root)
@@ -3440,25 +4083,41 @@ namespace AmerLauncher
                 else if (c is AccentButton) { ((AccentButton)c).Pal = _pal; c.Invalidate(); }
                 else if (c is ToggleSwitch) { ((ToggleSwitch)c).Pal = _pal; c.Invalidate(); }
                 else if (c is ModernSlider) { ((ModernSlider)c).Pal = _pal; c.Invalidate(); }
+                else if (c is ModernProgressBar) { ((ModernProgressBar)c).Pal = _pal; c.Invalidate(); }
                 else if (c is SegmentedControl) { ((SegmentedControl)c).Pal = _pal; c.Invalidate(); }
                 else if (c is ModernDropdown) { ((ModernDropdown)c).Pal = _pal; c.Invalidate(); }
-                else if (c is CardPanel) { ((CardPanel)c).Pal = _pal; c.BackColor = _pal.BgElevated; c.Invalidate(); }
+                else if (c is CardPanel)
+                {
+                    CardPanel cp = (CardPanel)c;
+                    cp.Pal = _pal;
+                    cp.BackColor = cp.HeroGradient ? (_pal.IsDark ? Color.FromArgb(22, 16, 20) : Color.FromArgb(247, 247, 250)) : _pal.BgElevated;
+                    cp.Invalidate();
+                }
                 else if (c is SettingRowPanel) { ((SettingRowPanel)c).Pal = _pal; c.BackColor = _pal.BgElevated; c.Invalidate(); }
                 else if (c is TableLayoutPanel) { c.BackColor = _pal.Bg; }
                 else if (c is TextBox) { c.BackColor = _pal.Surface; c.ForeColor = _pal.Fg; if (c.IsHandleCreated) NativeApi.SetDarkScrollbar(c.Handle, _pal.IsDark); }
                 else if (c is FlowLayoutPanel) { c.BackColor = (c.Parent is CardPanel) ? _pal.BgElevated : _pal.Bg; if (c.IsHandleCreated) NativeApi.SetDarkScrollbar(c.Handle, _pal.IsDark); }
                 else if (c is Label)
                 {
-                    if (c.Tag as string == "status_ok") c.ForeColor = _pal.Ok;
-                    else if (c.Tag as string == "status_warn") c.ForeColor = _pal.Warn;
-                    else if (c.Tag as string == "brand_gold") c.ForeColor = _pal.IsDark ? Color.FromArgb(245, 206, 84) : Color.FromArgb(184, 134, 11);
+                    string tag = c.Tag as string;
+                    if (tag == "status_ok") c.ForeColor = _pal.Ok;
+                    else if (tag == "status_warn") c.ForeColor = _pal.Warn;
+                    else if (tag == "brand_gold") c.ForeColor = _pal.IsDark ? Color.FromArgb(245, 206, 84) : Color.FromArgb(184, 134, 11);
+                    else if (tag == "hero_title") { c.ForeColor = _pal.IsDark ? Color.White : _pal.Fg; c.BackColor = Color.Transparent; }
+                    else if (tag == "hero_sub") { c.ForeColor = _pal.IsDark ? Color.FromArgb(218, 198, 204) : _pal.FgMuted; c.BackColor = Color.Transparent; }
                     else if (_mutedLabels.Contains((Label)c)) c.ForeColor = _pal.FgMuted;
                     else c.ForeColor = _pal.Fg;
                 }
-                else if (c is Panel && c != _topBar && c != _bottomBar && c != _brandLogoPanel)
+                else if (c is Panel && c != _topBar && c != _bottomBar && c != _brandLogoPanel && c != _pnlHeaderGpuPill)
                 {
-                    bool elevated = (c.Parent == _topBar || c.Parent == _bottomBar || c.Parent is CardPanel || c.Parent is SettingRowPanel || (c.Parent != null && c.Parent.BackColor == _pal.BgElevated));
-                    c.BackColor = elevated ? _pal.BgElevated : _pal.Bg;
+                    string ptag = c.Tag as string;
+                    if (ptag == "strip_divider") { c.BackColor = _pal.Border; }
+                    else if (ptag == "toggle_pill") { c.BackColor = _pal.IsDark ? Color.FromArgb(20, 20, 25) : _pal.Surface; c.Invalidate(); }
+                    else
+                    {
+                        bool elevated = (c.Parent == _topBar || c.Parent == _bottomBar || c.Parent is CardPanel || c.Parent is SettingRowPanel || (c.Parent != null && c.Parent.BackColor == _pal.BgElevated));
+                        c.BackColor = elevated ? _pal.BgElevated : _pal.Bg;
+                    }
                 }
                 ApplyThemeRecursive(c);
             }
@@ -3855,6 +4514,28 @@ namespace AmerLauncher
             return string.Format("Active: {0} 2x.", b == "dlss" ? "DLSS FG" : b.ToUpperInvariant());
         }
 
+        private void SyncFpsCapControl()
+        {
+            if (_qFps == null) return;
+            bool prev = _loadingUi;
+            _loadingUi = true;
+            try
+            {
+                string cap = string.IsNullOrEmpty(_cfg.FpsCap) ? "30" : _cfg.FpsCap.Trim();
+                if (cap == "30" || cap == "40" || cap == "60" || string.Equals(cap, "Uncap", StringComparison.OrdinalIgnoreCase))
+                {
+                    _qFps.SetItemLabel(4, "Custom");
+                    _qFps.SelectedValue = string.Equals(cap, "Uncap", StringComparison.OrdinalIgnoreCase) ? "Uncap" : cap;
+                }
+                else
+                {
+                    _qFps.SetItemLabel(4, cap);
+                    _qFps.SelectedIndex = 4;
+                }
+            }
+            finally { _loadingUi = prev; }
+        }
+
         private void PopulateControls()
         {
             _loadingUi = true;
@@ -3866,13 +4547,17 @@ namespace AmerLauncher
                     ? string.Format("{0}x{1}", _nativeRes.Width, _nativeRes.Height) : _cfg.Resolution;
                 _qRes.SelectedValue = res;
                 if (_ddRes != null) _ddRes.SelectedValue = res;
-                _qFps.SelectedValue = _cfg.FpsCap;
+                SyncFpsCapControl();
                 if (_qConsole != null) _qConsole.SelectedValue = string.Equals(_cfg.Console, "series-x", StringComparison.OrdinalIgnoreCase) ? "Series X" : "Series S";
                 _qUpscaler.SelectedValue = _cfg.Upscaler;
                 _qScale.SelectedValue = _cfg.UpscalerScale;
                 _qFg.SelectedValue = (_cfg.FrameGen == "2x" || IsMultiFg(_cfg.FrameGen)) ? _cfg.FrameGen : "off";
                 _qFgBackend.SelectedValue = _cfg.FrameGenerator;
                 string effVramSync = EffectiveVramMode();
+                if (_qVramSeg != null)
+                {
+                    _qVramSeg.SelectedValue = (effVramSync == "4 GB") ? "4GB" : (effVramSync == "6 GB") ? "6GB" : (effVramSync == "8 GB") ? "8GB" : "Off";
+                }
                 _qOpt4Gb.Checked = (effVramSync == "4 GB");
                 _qOpt6Gb.Checked = (effVramSync == "6 GB");
                 _qOpt8Gb.Checked = (effVramSync == "8 GB");
@@ -3904,7 +4589,10 @@ namespace AmerLauncher
                 _tgNoTearing.Checked = _cfg.NoTearing;
                 _tgTrainer.Checked = _cfg.Trainer;
                 _tgStrictAlias.Checked = _cfg.StrictTiledAlias;
+                _tgFpsBoost.Checked = _cfg.FpsBoost;
+                if (_qFpsBoost != null) _qFpsBoost.Checked = _cfg.FpsBoost;
                 if (_qUltimateEd != null) _qUltimateEd.Checked = _cfg.UltimateEdition;
+                if (_qViceCityPack != null) _qViceCityPack.Checked = _cfg.ViceCityPack;
                 if (_tgUltimateEd != null) _tgUltimateEd.Checked = _cfg.UltimateEdition;
                 if (_tgViceCityPack != null) _tgViceCityPack.Checked = _cfg.ViceCityPack;
                 if (_tgModsEnabled != null) _tgModsEnabled.Checked = _cfg.ModsEnabled;
@@ -4214,6 +4902,15 @@ namespace AmerLauncher
                 _lblReadinessPill.ForeColor = issues == 0 ? _pal.Ok : _pal.Warn;
                 _toolTip.SetToolTip(_lblReadinessPill, tipText);
             }
+            if (_pnlHeaderGpuPill != null)
+            {
+                _headerGpuOk = (issues == 0);
+                _headerGpuText = issues == 0
+                    ? FormatShortGpuName() + " \u00B7 Ready"
+                    : string.Format("{0} \u00B7 Setup ({1})", FormatShortGpuName(), issues);
+                _toolTip.SetToolTip(_pnlHeaderGpuPill, tipText);
+                _pnlHeaderGpuPill.Invalidate();
+            }
 
             _missingAction = "";
             if (!hasGame) { _missingAction = "game"; _btnMissingFix.Text = "Select Game Folder"; }
@@ -4357,7 +5054,7 @@ namespace AmerLauncher
             updates["texture_detail"] = enable ? "2 levels down" : "default";
             updates["crowd_density"] = enable ? "50%" : "default";
             updates["traffic_density"] = enable ? "50%" : "default";
-            updates["directional_shadow_quality"] = enable ? "low" : "default";
+            updates["directional_shadow_quality"] = enable ? "medium" : "default";
             updates["shadow_soft_shadows"] = enable ? "low" : "default";
             updates["local_shadow_quality"] = enable ? "low" : "default";
             updates["global_illumination_quality"] = enable ? "low" : "default";
@@ -4431,6 +5128,10 @@ namespace AmerLauncher
                     _cfg.Pre6GbStreamBudget = "";
                     _cfg.Pre6GbUpscalerScale = "";
                 }
+                if (_qVramSeg != null)
+                {
+                    _qVramSeg.SelectedValue = (newEff == "4 GB") ? "4GB" : (newEff == "6 GB") ? "6GB" : (newEff == "8 GB") ? "8GB" : "Off";
+                }
                 if (_qOpt4Gb != null) _qOpt4Gb.Checked = (newEff == "4 GB");
                 if (_qOpt6Gb != null) _qOpt6Gb.Checked = (newEff == "6 GB");
                 if (_qOpt8Gb != null) _qOpt8Gb.Checked = (newEff == "8 GB");
@@ -4476,7 +5177,7 @@ namespace AmerLauncher
         // ====================================================================
         // Launch Engine (Silent Universal Best Practices Under the Hood)
         // ====================================================================
-        private void LaunchGame(bool precompile)
+        private void LaunchGame(bool precompile, bool withMods = false)
         {
             if (_downloadingRuntimes || (_activeProc != null && !_activeProc.HasExited)) return;
 
@@ -4584,7 +5285,7 @@ namespace AmerLauncher
                     MessageBoxButtons.YesNoCancel,
                     MessageBoxIcon.Warning);
                 if (drShader == DialogResult.Cancel) return;
-                if (drShader == DialogResult.Yes) { LaunchGame(true); if (_activeKind == "preload" && _activeProc != null) _playAfterPreload = true; return; }
+                if (drShader == DialogResult.Yes) { LaunchGame(true, withMods); if (_activeKind == "preload" && _activeProc != null) { _playAfterPreload = true; _playModsAfterPreload = withMods; } return; }
             }
 
             if (!CheckFreeRamBeforeLaunch(precompile)) return;
@@ -4693,13 +5394,20 @@ namespace AmerLauncher
                 env["LARP_EXTREME_TUNE"] = "0";
                 env["LARP_UI_HALF"] = "0";
             }
-            if (!_cfg.ModsEnabled) env["LARP_NO_MODS"] = "1";
+            bool enableMods = !precompile && withMods;
+            if (!enableMods) env["LARP_NO_MODS"] = "1";
             if (!string.IsNullOrWhiteSpace(_cfg.ModHostName)) env["LARP_HOST_NAME"] = _cfg.ModHostName.Trim();
             if (!string.IsNullOrWhiteSpace(_cfg.DisabledMods))
                 env["LARP_MODS_DISABLED"] = _cfg.DisabledMods;
             string ownedEnv = _cfg.BuildOwnedEnv();
             if (!string.IsNullOrEmpty(ownedEnv)) env["LARP_OWNED"] = ownedEnv;
             if (_cfg.StrictTiledAlias) env["LARP_TILED_STRICT_ALIAS"] = "1";
+            bool rage9Boost = (effVram == "4 GB" || effVram == "6 GB" || _cfg.FpsBoost);
+            env["LARP_RT_ICB_TUNE"] = rage9Boost ? "1" : "0";
+            env["LARP_RTGI_RAY_BUDGET"] = rage9Boost ? "0.80" : "0";
+            env["LARP_VOL_RAYMARCH_LOW"] = rage9Boost ? "1" : "0";
+            env["LARP_ALPHA_TRANS_LOW"] = rage9Boost ? "1" : "0";
+            env["LARP_DYNAMIC_GUARD"] = _cfg.FpsBoost ? "1" : "0";
             if (_cfg.HdrOutput) env["LARP_HDR"] = "1";
             if (_cfg.NoTearing) env["LARP_NO_TEARING"] = "1";
             if (_cfg.Trainer) env["LARP_TRAINER"] = "1";
@@ -4833,6 +5541,7 @@ namespace AmerLauncher
             if (_cfg.SkipIntro) { args.Add("--"); args.Add("-skipToIIS"); }
 
             _playAfterPreload = false;
+            _playModsAfterPreload = false;
             _preloadTotal = 0;
             _activeCacheSubDir = cacheSubDir;
             _activeExePath = larpExe;
@@ -4987,6 +5696,12 @@ namespace AmerLauncher
             string ownedEnv = _cfg.BuildOwnedEnv();
             if (!string.IsNullOrEmpty(ownedEnv)) env["LARP_OWNED"] = ownedEnv;
             if (_cfg.StrictTiledAlias) env["LARP_TILED_STRICT_ALIAS"] = "1";
+            bool rage9Boost = (effVram == "4 GB" || effVram == "6 GB" || _cfg.FpsBoost);
+            env["LARP_RT_ICB_TUNE"] = rage9Boost ? "1" : "0";
+            env["LARP_RTGI_RAY_BUDGET"] = rage9Boost ? "0.80" : "0";
+            env["LARP_VOL_RAYMARCH_LOW"] = rage9Boost ? "1" : "0";
+            env["LARP_ALPHA_TRANS_LOW"] = rage9Boost ? "1" : "0";
+            env["LARP_DYNAMIC_GUARD"] = _cfg.FpsBoost ? "1" : "0";
             if (_cfg.HdrOutput) env["LARP_HDR"] = "1";
             if (_cfg.NoTearing) env["LARP_NO_TEARING"] = "1";
             if (_cfg.Trainer) env["LARP_TRAINER"] = "1";
@@ -5237,7 +5952,8 @@ namespace AmerLauncher
                                 SaveExePreloadStamp(_activeExePath, _activeCacheSubDir);
                         }
                         bool playNext = preloadOk && _playAfterPreload;
-                        _playAfterPreload = false; _preloadFlagPath = null; _activeCacheSubDir = null; _activeExePath = null;
+                        bool playModsNext = _playModsAfterPreload;
+                        _playAfterPreload = false; _playModsAfterPreload = false; _preloadFlagPath = null; _activeCacheSubDir = null; _activeExePath = null;
                         Process endedProc = _activeProc;
                         _activeProc = null;
                         try { if (endedProc != null) endedProc.Dispose(); } catch { }
@@ -5246,7 +5962,7 @@ namespace AmerLauncher
                         LoadIniRows();
                         RefreshReadiness();
                         if (code != 0) _lblHeroStatus.Text = string.Format("Exited with code {0} (see Logs)", code);
-                        if (playNext) LaunchGame(false);
+                        if (playNext) LaunchGame(false, playModsNext);
                     }));
                 }
                 catch { }
@@ -5257,6 +5973,7 @@ namespace AmerLauncher
         {
             _btnPlay.Enabled = !running;
             _btnPlay.Visible = !running;
+            if (_btnPlayMods != null) { _btnPlayMods.Enabled = !running; _btnPlayMods.Visible = !running; }
             _btnPreload.Enabled = !running;
             _btnStop.Visible = running;
             if (running) _btnStop.BringToFront();
@@ -5348,7 +6065,7 @@ namespace AmerLauncher
             catch { }
         }
 
-        private void StopActiveProcess() { _playAfterPreload = false; try { if (_activeProc != null && !_activeProc.HasExited) _activeProc.Kill(); } catch { } }
+        private void StopActiveProcess() { _playAfterPreload = false; _playModsAfterPreload = false; try { if (_activeProc != null && !_activeProc.HasExited) _activeProc.Kill(); } catch { } }
         private void CloseLogWriter() { lock (_logLock) { if (_logWriter != null) { try { _logWriter.Flush(); _logWriter.Dispose(); } catch { } _logWriter = null; } } }
         private void RestoreDisplayIfSwitched() { if (!_switchedTo60) return; _switchedTo60 = false; try { if (_origHz > 0) NativeApi.SetTempHz((uint)_origHz); else NativeApi.RestoreDefaultHz(); } catch { } }
 
@@ -6190,7 +6907,9 @@ namespace AmerLauncher
         {
             _downloadingRuntimes = active;
             _btnPlay.Enabled = !active;
+            if (_btnPlayMods != null) _btnPlayMods.Enabled = !active;
             _btnPreload.Enabled = !active;
+            if (_btnInstallKerosene != null) _btnInstallKerosene.Enabled = !active;
             if (_btnDlDlss != null) _btnDlDlss.Enabled = !active;
             if (_btnDlFsr != null) _btnDlFsr.Enabled = !active;
             if (_btnDlXess != null) _btnDlXess.Enabled = !active;
@@ -7305,6 +8024,279 @@ namespace AmerLauncher
             req.UserAgent = "AMER-Launcher/1.0";
             req.AllowAutoRedirect = true;
             req.Timeout = 15000;
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                return sr.ReadToEnd();
+        }
+
+        private static void DownloadFile(string url, string destPath, Action<int, string> onProgress)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.UserAgent = "AMER-Launcher/1.0";
+            req.AllowAutoRedirect = true;
+            req.Timeout = 30000;
+            req.ReadWriteTimeout = 30000;
+
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (Stream input = resp.GetResponseStream())
+            using (FileStream output = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+            {
+                long total = resp.ContentLength;
+                byte[] buf = new byte[65536];
+                long received = 0;
+                int lastPct = -1;
+                long lastTick = 0;
+                int read;
+                while ((read = input.Read(buf, 0, buf.Length)) > 0)
+                {
+                    output.Write(buf, 0, read);
+                    received += read;
+                    long now = Environment.TickCount;
+                    int pct = total > 0 ? (int)Math.Min(99, (received * 100L) / total) : 50;
+                    if (pct != lastPct || (now - lastTick) >= 150)
+                    {
+                        lastPct = pct;
+                        lastTick = now;
+                        string detail = total > 0
+                            ? string.Format(CultureInfo.InvariantCulture, "({0:F1} / {1:F1} MB)", received / 1048576.0, total / 1048576.0)
+                            : string.Format(CultureInfo.InvariantCulture, "({0:F1} MB)", received / 1048576.0);
+                        onProgress(pct, detail);
+                    }
+                }
+            }
+        }
+
+        private static string ComputeSha256(string path)
+        {
+            using (SHA256 sha = SHA256.Create())
+            using (FileStream fs = File.OpenRead(path))
+                return BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "");
+        }
+    }
+
+    static class KeroseneModInstaller
+    {
+        private const string KeroseneReleasesApi = "https://api.github.com/repos/ACDevkit/Kerosene/releases?per_page=10";
+
+        public sealed class InstallResult
+        {
+            public string TagName = "";
+            public int FilesExtracted = 0;
+        }
+
+        public static InstallResult Install(string larpRoot, HashSet<string> blockedProxyDlls, Action<int, string> report)
+        {
+            if (Process.GetProcessesByName("larp").Length > 0 || Process.GetProcessesByName("larp-legacy").Length > 0 || Process.GetProcessesByName("AmerAsli").Length > 0)
+                throw new InvalidOperationException("AMER is currently running. Please close the game before installing or updating mods.");
+
+            ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+            report(4, "Checking latest Kerosene release...");
+
+            string json = DownloadString(KeroseneReleasesApi);
+            List<object> releases = MiniJson.Parse(json) as List<object>;
+            if (releases == null || releases.Count == 0)
+                throw new InvalidDataException("Could not read Kerosene release list from GitHub.");
+
+            string tagName = "";
+            string zipName = "";
+            string zipUrl = "";
+            string shaUrl = "";
+
+            foreach (object relObj in releases)
+            {
+                Dictionary<string, object> rel = relObj as Dictionary<string, object>;
+                if (rel == null) continue;
+                List<object> assets = MiniJson.GetList(rel, "assets");
+                if (assets == null) continue;
+
+                string foundZipName = "";
+                string foundZipUrl = "";
+                string foundShaUrl = "";
+                foreach (object aObj in assets)
+                {
+                    Dictionary<string, object> a = aObj as Dictionary<string, object>;
+                    if (a == null) continue;
+                    string name = MiniJson.GetStr(a, "name");
+                    string url = MiniJson.GetStr(a, "browser_download_url");
+                    if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(url)) continue;
+
+                    if (name.EndsWith("-larp.zip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        foundZipName = name;
+                        foundZipUrl = url;
+                    }
+                    else if (name.IndexOf("SHA256SUMS", StringComparison.OrdinalIgnoreCase) >= 0 && name.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
+                    {
+                        foundShaUrl = url;
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(foundZipUrl))
+                {
+                    tagName = MiniJson.GetStr(rel, "tag_name");
+                    zipName = foundZipName;
+                    zipUrl = foundZipUrl;
+                    shaUrl = foundShaUrl;
+                    break;
+                }
+            }
+
+            if (string.IsNullOrEmpty(zipUrl))
+                throw new InvalidDataException("No compatible Kerosene (-larp.zip) release asset was found on GitHub.");
+
+            string tmpZip = Path.Combine(Path.GetTempPath(), "amer-kerosene-" + Guid.NewGuid().ToString("N") + ".zip");
+            try
+            {
+                DownloadFile(zipUrl, tmpZip, (p, detail) =>
+                {
+                    int overall = 5 + (int)Math.Round(p * 0.70);
+                    report(overall, "Downloading Kerosene " + tagName + " " + detail);
+                });
+
+                if (!string.IsNullOrEmpty(shaUrl))
+                {
+                    report(77, "Verifying Kerosene SHA-256...");
+                    string shaText = DownloadString(shaUrl);
+                    string expected = FindShaForAsset(shaText, zipName);
+                    if (!string.IsNullOrEmpty(expected))
+                    {
+                        string actual = ComputeSha256(tmpZip);
+                        if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException("SHA-256 mismatch on " + zipName + "\nExpected: " + expected + "\nActual: " + actual);
+                    }
+                }
+
+                string modsDir = Path.Combine(larpRoot, "mods");
+                Directory.CreateDirectory(modsDir);
+                string modsDirFull = Path.GetFullPath(modsDir).TrimEnd('\\') + "\\";
+
+                report(82, "Extracting ViceHook + Kerosene into mods\\...");
+                int extracted = 0;
+                bool sawViceHook = false;
+                bool sawKeroseneAsi = false;
+
+                using (ZipArchive zip = ZipFile.OpenRead(tmpZip))
+                {
+                    List<ZipArchiveEntry> entries = new List<ZipArchiveEntry>();
+                    foreach (ZipArchiveEntry entry in zip.Entries)
+                    {
+                        if (string.IsNullOrEmpty(entry.Name)) continue; // directory entry
+                        string relInMods = ExtractModsRelativePath(entry.FullName);
+                        if (string.IsNullOrEmpty(relInMods)) continue;
+                        entries.Add(entry);
+                    }
+
+                    for (int i = 0; i < entries.Count; i++)
+                    {
+                        ZipArchiveEntry entry = entries[i];
+                        string relInMods = ExtractModsRelativePath(entry.FullName);
+                        if (string.IsNullOrEmpty(relInMods)) continue;
+
+                        string fileName = Path.GetFileName(relInMods);
+                        bool isTopLevel = relInMods.IndexOf('\\') < 0;
+                        if (isTopLevel && blockedProxyDlls != null && blockedProxyDlls.Contains(fileName))
+                            continue;
+
+                        string dst = Path.GetFullPath(Path.Combine(modsDir, relInMods));
+                        if (!dst.StartsWith(modsDirFull, StringComparison.OrdinalIgnoreCase))
+                            continue; // zip-slip guard
+
+                        // Preserve existing user config on update
+                        if (File.Exists(dst) &&
+                            (relInMods.Equals("ViceHook.ini", StringComparison.OrdinalIgnoreCase) ||
+                             relInMods.Equals(@"Kerosene\settings.ini", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            continue;
+                        }
+
+                        string dstParent = Path.GetDirectoryName(dst);
+                        if (!string.IsNullOrEmpty(dstParent)) Directory.CreateDirectory(dstParent);
+                        entry.ExtractToFile(dst, true);
+                        extracted++;
+
+                        if (relInMods.Equals("ViceHook.dll", StringComparison.OrdinalIgnoreCase)) sawViceHook = true;
+                        if (relInMods.Equals("Kerosene.asi", StringComparison.OrdinalIgnoreCase)) sawKeroseneAsi = true;
+
+                        if (entries.Count > 0 && (i % 12 == 0 || i == entries.Count - 1))
+                        {
+                            int pct = 82 + (int)Math.Round(((i + 1) * 15.0) / entries.Count);
+                            report(pct, string.Format("Extracting Kerosene ({0}/{1})...", i + 1, entries.Count));
+                        }
+                    }
+                }
+
+                if (!sawViceHook || !sawKeroseneAsi)
+                    throw new InvalidDataException("Downloaded archive did not contain mods\\ViceHook.dll and mods\\Kerosene.asi.");
+
+                // Ensure clean AMER defaults on first install (no startup update stall, F4 menu hotkey avoids F7 capture / F10 overlay)
+                string vhIni = Path.Combine(modsDir, "ViceHook.ini");
+                if (!File.Exists(vhIni))
+                {
+                    File.WriteAllText(vhIni, "[updates]\r\ncheck=0\r\n", new UTF8Encoding(false));
+                }
+
+                string ksDir = Path.Combine(modsDir, "Kerosene");
+                Directory.CreateDirectory(ksDir);
+                string ksIni = Path.Combine(ksDir, "settings.ini");
+                if (!File.Exists(ksIni))
+                {
+                    string defaultKsIni =
+                        "# AMER pre-configured hotkeys (F4 opens Kerosene; avoids F7 frame capture & F10 overlay)\r\n" +
+                        "menu_key=F4\r\n" +
+                        "clean_key=F3\r\n" +
+                        "ghost_key=F1\r\n" +
+                        "noclip_key=F11\r\n" +
+                        "first_person_key=F12\r\n" +
+                        "waypoint_key=End\r\n" +
+                        "undo_teleport_key=Page Down\r\n" +
+                        "favorites_key=Home\r\n" +
+                        "screenshot_key=none\r\n";
+                    File.WriteAllText(ksIni, defaultKsIni, new UTF8Encoding(false));
+                }
+
+                report(100, "Kerosene " + tagName + " ready.");
+                return new InstallResult { TagName = tagName, FilesExtracted = extracted };
+            }
+            finally
+            {
+                try { if (File.Exists(tmpZip)) File.Delete(tmpZip); } catch { }
+            }
+        }
+
+        private static string ExtractModsRelativePath(string zipFullName)
+        {
+            if (string.IsNullOrEmpty(zipFullName)) return "";
+            string norm = zipFullName.Replace('/', '\\').TrimStart('\\');
+            if (norm.StartsWith(@"mods\", StringComparison.OrdinalIgnoreCase))
+                return norm.Substring(5);
+            int idx = norm.IndexOf(@"\mods\", StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+                return norm.Substring(idx + 6);
+            return "";
+        }
+
+        private static string FindShaForAsset(string shaSumsText, string fileName)
+        {
+            if (string.IsNullOrEmpty(shaSumsText) || string.IsNullOrEmpty(fileName)) return "";
+            foreach (string raw in shaSumsText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                Match m = Regex.Match(raw.Trim(), @"^([0-9A-Fa-f]{64})\s+\*?(.+)$");
+                if (!m.Success) continue;
+                string name = Path.GetFileName(m.Groups[2].Value.Trim());
+                if (string.Equals(name, fileName, StringComparison.OrdinalIgnoreCase))
+                    return m.Groups[1].Value;
+            }
+            return "";
+        }
+
+        private static string DownloadString(string url)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.UserAgent = "AMER-Launcher/1.0";
+            req.Accept = "application/vnd.github+json";
+            req.AllowAutoRedirect = true;
+            req.Timeout = 15000;
+            req.ReadWriteTimeout = 15000;
             using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
             using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                 return sr.ReadToEnd();

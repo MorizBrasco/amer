@@ -2093,7 +2093,8 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        let floor = kept_floor_for(kept_floor(), self.limit, dedicated, f.used, f.target(), f.budget);
+        while free < asked && self.kept_bytes > floor {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
         }
@@ -2192,15 +2193,20 @@ impl Store {
 
 const TINY_CARD: u64 = 7 << 30;
 const TINY_CARD_KEPT_LIMIT: u64 = 192 << 20;
-const CARD_4GB_KEPT_LIMIT: u64 = 144 << 20;
+const CARD_4GB_KEPT_LIMIT: u64 = 192 << 20;
+/// Working-set kept-mip floor under normal VRAM use (`raw_used <= target`).
+/// Prevents cyclic camera-turn texture eviction thrashing without pinning
+/// memory past `budget - HARD_GUARD` before hitting the WDDM cliff.
+const CARD_4GB_KEPT_FLOOR: u64 = 96 << 20;
+const CARD_6GB_KEPT_FLOOR: u64 = 64 << 20;
 
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it). On `<= 4 GiB` cards
-/// (`dedicated < 5 GiB`), defaults to `96 MiB` to preserve active VRAM headroom;
-/// on `6 GiB` cards (`5–7 GiB`), defaults to `192 MiB` (preventing dense-crowd
-/// texture eviction thrashing while staying below `target / 24`) unless
-/// `LARP_KEPT_MIPS_MB` is set.
+/// (`dedicated < 5 GiB`), defaults to `144 MiB` to preserve active VRAM
+/// headroom; on `6 GiB` cards (`5–7 GiB`), defaults to `192 MiB` (preventing
+/// dense-crowd texture eviction thrashing while staying below `target / 24`)
+/// unless `LARP_KEPT_MIPS_MB` is set.
 fn kept_limit_for(target: Option<u64>, cap: Option<u64>, dedicated: u64) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
@@ -2209,6 +2215,72 @@ fn kept_limit_for(target: Option<u64>, cap: Option<u64>, dedicated: u64) -> u64 
         (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
         (None, None) => 0,
     }
+}
+
+/// 3-zone raw-VRAM pressure-aware kept-mip floor for [`Store::trim`]:
+/// - **Normal (`raw_used <= target`)**: holds a working-set floor (`96 MiB` on
+///   `<= 4 GiB`, `64 MiB` on `6 GiB`, `0` on `>= 8 GiB`) so over-target
+///   trimming never drains the cache to `0` during camera sweeps or long
+///   sessions.
+/// - **Decompress (`target < raw_used <= budget - HARD_GUARD`)**: halves the
+///   floor to give WDDM headroom while preserving the hottest working set.
+/// - **Pre-Cliff (`raw_used > budget - HARD_GUARD`)**: drops the floor to `0`
+///   *before* crossing the WDDM budget so `Store::trim` reclaims 100% of kept
+///   textures cleanly.
+///
+/// Uses raw `f.used` (not `eff_used`) for floor decay while `Store::trim`'s
+/// `asked` demand keeps `effective_used(f)` so steady-state kept textures
+/// never thrash.
+///
+/// An explicit `LARP_KEPT_FLOOR_MB=<n>` override always takes precedence
+/// (clamped to `limit`; `0` disables the floor).
+fn kept_floor_for(
+    override_floor: Option<u64>,
+    limit: u64,
+    dedicated: u64,
+    raw_used: u64,
+    target: u64,
+    budget: u64,
+) -> u64 {
+    if limit == 0 {
+        return 0;
+    }
+    if let Some(explicit) = override_floor {
+        return explicit.min(limit);
+    }
+    let base = if dedicated == 0 {
+        0
+    } else if dedicated < crate::cardmem::CARD_4GB_UNDER {
+        CARD_4GB_KEPT_FLOOR
+    } else if dedicated < TINY_CARD {
+        CARD_6GB_KEPT_FLOOR
+    } else {
+        0
+    };
+    if base == 0 {
+        return 0;
+    }
+    let hard_ceiling = budget.saturating_sub(crate::cardmem::HARD_GUARD).max(target);
+    let adaptive = if raw_used <= target {
+        base
+    } else if raw_used <= hard_ceiling {
+        base / 2
+    } else {
+        0
+    };
+    adaptive.min(limit)
+}
+
+/// `LARP_KEPT_FLOOR_MB=<n>`: optional override of [`kept_floor_for`], in MiB (`0` disables).
+fn kept_floor() -> Option<u64> {
+    static FLOOR: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let floor = parse_kept_cap(std::env::var("LARP_KEPT_FLOOR_MB").ok().as_deref());
+        if let Some(bytes) = floor {
+            tracing::info!(mb = bytes >> 20, "kept mip levels: adaptive trim floor override (LARP_KEPT_FLOOR_MB)");
+        }
+        floor
+    })
 }
 
 #[cfg(test)]
@@ -2236,8 +2308,38 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 #[cfg(test)]
 mod kept_cap_tests {
     use super::{
-        CARD_4GB_KEPT_LIMIT, ContentIndex, Name, TINY_CARD_KEPT_LIMIT, kept_limit, kept_limit_for, parse_kept_cap,
+        CARD_4GB_KEPT_FLOOR, CARD_4GB_KEPT_LIMIT, CARD_6GB_KEPT_FLOOR, ContentIndex, Name, TINY_CARD_KEPT_LIMIT,
+        kept_floor_for, kept_limit, kept_limit_for, parse_kept_cap,
     };
+
+    #[test]
+    fn adaptive_kept_floor_protects_4gb_and_6gb_and_sheds_before_wddm_cliff() {
+        let b4 = 3350 << 20;
+        let t4 = 3141 << 20;
+        let c4 = b4 - crate::cardmem::HARD_GUARD;
+        let b6 = 5152 << 20;
+        let t6 = 4991 << 20;
+        let c6 = b6 - crate::cardmem::HARD_GUARD;
+        // 4 GiB card: <= target holds 96 MiB, target..budget-HARD_GUARD halves to 48 MiB, > budget-HARD_GUARD drops to 0.
+        assert_eq!(kept_floor_for(None, CARD_4GB_KEPT_LIMIT, 4 << 30, t4 - (64 << 20), t4, b4), CARD_4GB_KEPT_FLOOR);
+        assert_eq!(kept_floor_for(None, CARD_4GB_KEPT_LIMIT, 4 << 30, t4, t4, b4), CARD_4GB_KEPT_FLOOR);
+        assert_eq!(kept_floor_for(None, CARD_4GB_KEPT_LIMIT, 4 << 30, c4, t4, b4), CARD_4GB_KEPT_FLOOR / 2);
+        assert_eq!(kept_floor_for(None, CARD_4GB_KEPT_LIMIT, 4 << 30, c4 + (1 << 20), t4, b4), 0);
+        // 6 GiB card: <= 4991 holds 64 MiB, 4992..5056 halves to 32 MiB, > 5056 drops to 0 (96 MiB before WDDM 5152).
+        assert_eq!(kept_floor_for(None, TINY_CARD_KEPT_LIMIT, 6 << 30, t6, t6, b6), CARD_6GB_KEPT_FLOOR);
+        assert_eq!(kept_floor_for(None, TINY_CARD_KEPT_LIMIT, 6 << 30, t6 + (16 << 20), t6, b6), CARD_6GB_KEPT_FLOOR / 2);
+        assert_eq!(kept_floor_for(None, TINY_CARD_KEPT_LIMIT, 6 << 30, c6, t6, b6), CARD_6GB_KEPT_FLOOR / 2);
+        assert_eq!(kept_floor_for(None, TINY_CARD_KEPT_LIMIT, 6 << 30, c6 + (1 << 20), t6, b6), 0);
+        assert_eq!(kept_floor_for(None, TINY_CARD_KEPT_LIMIT, 6 << 30, b6, t6, b6), 0);
+        // 8+ GiB and unknown cards default to 0.
+        assert_eq!(kept_floor_for(None, 320 << 20, 8 << 30, 7000 << 20, 7200 << 20, 7500 << 20), 0);
+        assert_eq!(kept_floor_for(None, 320 << 20, 0, 7000 << 20, 7200 << 20, 7500 << 20), 0);
+        // Explicit override honours 0 and clamps to limit.
+        assert_eq!(kept_floor_for(Some(0), CARD_4GB_KEPT_LIMIT, 4 << 30, t4, t4, b4), 0);
+        assert_eq!(kept_floor_for(Some(80 << 20), CARD_4GB_KEPT_LIMIT, 8 << 30, t4, t4, b4), 80 << 20);
+        assert_eq!(kept_floor_for(Some(1 << 30), CARD_4GB_KEPT_LIMIT, 4 << 30, t4, t4, b4), CARD_4GB_KEPT_LIMIT);
+        assert_eq!(kept_floor_for(None, 0, 4 << 30, t4, t4, b4), 0);
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -2246,9 +2348,9 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
-        // <= 4 GiB cards default to 144 MiB while LARP_KEPT_MIPS_MB still overrides.
+        // <= 4 GiB cards default to 192 MiB (v6.0.1 parity, safely decayed by OVAT 1A raw-VRAM floor brake) while LARP_KEPT_MIPS_MB still overrides.
         assert_eq!(kept_limit_for(Some(3190 << 20), None, 4 << 30), CARD_4GB_KEPT_LIMIT);
-        assert_eq!(CARD_4GB_KEPT_LIMIT, 144 << 20);
+        assert_eq!(CARD_4GB_KEPT_LIMIT, 192 << 20);
         assert_eq!(kept_limit_for(Some(3190 << 20), Some(64 << 20), 4 << 30), 64 << 20);
         // 6 GiB cards default to 192 MiB while LARP_KEPT_MIPS_MB still overrides.
         assert_eq!(kept_limit_for(Some(4830 << 20), None, 6 << 30), TINY_CARD_KEPT_LIMIT);

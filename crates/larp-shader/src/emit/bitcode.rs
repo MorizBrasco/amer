@@ -1627,12 +1627,12 @@ impl Module {
         let effects = self.effects();
         let mut counts_inst: Option<u32> = None;
         let mut tid_insts: HashSet<u32> = HashSet::new();
-        let mut ret_count = 0usize;
-        let mut reads_first_lane = false;
+        let mut ret_blocks: Vec<usize> = Vec::new();
+        let mut rfl_blocks: Vec<usize> = Vec::new();
 
         for b in (0..old_n).filter(|&b| reached[b]) {
             if matches!(self.blocks[b].term, Some(Term::Ret)) {
-                ret_count += 1;
+                ret_blocks.push(b);
             }
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 match &self.insts[i as usize].op {
@@ -1658,16 +1658,19 @@ impl Module {
                         {
                             return false;
                         }
-                        reads_first_lane |= code == Some(118);
+                        if code == Some(118) && rfl_blocks.last() != Some(&b) {
+                            rfl_blocks.push(b);
+                        }
                         // Strict Effect::Writes whitelist: only standard mesh output intrinsics
                         // (setMeshOutputCounts, emitIndices, storeVertexOutput*, storePrimitiveOutput*)
-                        // are permitted; rejects allocateRayQuery (178), rayQuery_* (179/180/182),
-                        // UAV stores/atomics, barriers, discard, or any other stateful intrinsic.
+                        // and internal `__amer.meshCountsHint` are permitted; rejects allocateRayQuery (178),
+                        // rayQuery_* (179/180/182), UAV stores/atomics, barriers, discard, or any other stateful intrinsic.
                         if self.class(&effects, i) == opt::Effect::Writes {
                             let allowed_mesh_write = code == Some(168)
                                 || code == Some(169)
                                 || short.starts_with("storeVertexOutput")
-                                || short.starts_with("storePrimitiveOutput");
+                                || short.starts_with("storePrimitiveOutput")
+                                || name == "__amer.meshCountsHint";
                             if !allowed_mesh_write {
                                 return false;
                             }
@@ -1705,12 +1708,493 @@ impl Module {
         let Some(counts_inst) = counts_inst else {
             return false;
         };
-        if ret_count == 0 || tid_insts.is_empty() {
+        if ret_blocks.is_empty() || tid_insts.is_empty() {
             return false;
         }
-        if reads_first_lane && ret_count > 1 {
-            return false;
+        // When `ret_blocks.len() > 1` and the shader uses `waveReadLaneFirst` (118),
+        // folding `[128,1,1] -> [32,1,1]` is 100% bit-exact if and only if every
+        // `waveReadLaneFirst` block:
+        //   (a) strictly dominates every `Ret` block (no lane can ever exit early
+        //       before every `waveReadLaneFirst` has executed), and
+        //   (b) lies outside any loop (cannot re-execute after a divergent exit).
+        // This unlocks the ~231 GTA VI forest foliage `.Ms` shaders (e.g. `adc5c689`,
+        // `89a62261`) whose second `Ret` is merely a downstream loop-limit escape.
+        if !rfl_blocks.is_empty() && ret_blocks.len() > 1 {
+            let mut vis = vec![false; old_n];
+            let mut stack = Vec::new();
+            for &w in &rfl_blocks {
+                // (a) `w` must dominate every `Ret` block: none of `ret_blocks` may be
+                // reachable from entry `0` when `w` is removed.
+                vis.fill(false);
+                stack.clear();
+                if w != 0 {
+                    vis[0] = true;
+                    stack.push(0usize);
+                    while let Some(u) = stack.pop() {
+                        for &s in successors(self.blocks[u].term).iter() {
+                            if s != w && !vis[s] {
+                                vis[s] = true;
+                                stack.push(s);
+                            }
+                        }
+                    }
+                    if ret_blocks.iter().any(|&r| vis[r]) {
+                        return false;
+                    }
+                }
+                // (b) `w` must not lie inside any cycle/loop.
+                vis.fill(false);
+                stack.clear();
+                for &s in successors(self.blocks[w].term).iter() {
+                    if s == w {
+                        return false;
+                    }
+                    if !vis[s] {
+                        vis[s] = true;
+                        stack.push(s);
+                    }
+                }
+                while let Some(u) = stack.pop() {
+                    for &s in successors(self.blocks[u].term).iter() {
+                        if s == w {
+                            return false;
+                        }
+                        if !vis[s] {
+                            vis[s] = true;
+                            stack.push(s);
+                        }
+                    }
+                }
+            }
         }
+
+        // --- OVAT 2B-2: Detect optional zero-LDS `__amer.meshCountsHint(v, p)` for
+        //     single-warp `[32,1,1]` dynamic `SetMeshOutputCounts` + dynamic loop bound. ---
+        let mut hint_site: Option<(usize, u32, V, V)> = None;
+        let mut hint_multi = false;
+        if let Some(hint_fn) = self.find_func("__amer.meshCountsHint") {
+            for b in (0..old_n).filter(|&b| reached[b]) {
+                for &id in &self.blocks[b].body {
+                    if let Op::Call(f, ref args) = self.insts[id as usize].op
+                        && f == hint_fn
+                        && args.len() == 2
+                    {
+                        if hint_site.is_some() {
+                            hint_multi = true;
+                        } else {
+                            hint_site = Some((b, id, args[0], args[1]));
+                        }
+                    }
+                }
+            }
+        }
+        // Always strip `__amer.meshCountsHint` from the body so it never lingers.
+        if let Some(hint_fn) = self.find_func("__amer.meshCountsHint") {
+            for b in 0..old_n {
+                self.blocks[b].body.retain(|&id| {
+                    !matches!(self.insts[id as usize].op, Op::Call(f, _) if f == hint_fn)
+                });
+            }
+        }
+
+        // Attempt to build a sound acyclic lane-0 preamble plan from `hint_site`.
+        struct DynMeshPlan {
+            v_hint: V,
+            p_hint: V,
+            alloc_cond: Option<(V, bool)>,
+            /// Acyclic blocks reachable from `0` up to and including `phi_root` in topo order.
+            anc_topo: Vec<usize>,
+            phi_root: usize,
+            /// Cloned instruction IDs inside `anc_set` (excluding `tid_insts` and `rfl`).
+            need_vals: HashSet<u32>,
+            /// Pure/read-only tail instructions outside `anc_set`, in topological order.
+            tail_topo: Vec<u32>,
+            /// Transparent `waveReadLaneFirst(x)` -> `x` redirections for lane-0 evaluation.
+            rfl_unwrap: HashMap<u32, V>,
+        }
+
+        let dyn_plan: Option<DynMeshPlan> = if !hint_multi
+            && let Some((hb, _hid, v_hint, p_hint)) = hint_site
+        {
+            let post_dom_0 = |target: usize| -> bool {
+                if target == 0 {
+                    return true;
+                }
+                let mut vis = vec![false; old_n];
+                let mut st = vec![0usize];
+                vis[0] = true;
+                while let Some(u) = st.pop() {
+                    if matches!(self.blocks[u].term, Some(Term::Ret)) {
+                        return false;
+                    }
+                    for &s in successors(self.blocks[u].term).iter() {
+                        if s != target && s < old_n && !vis[s] {
+                            vis[s] = true;
+                            st.push(s);
+                        }
+                    }
+                }
+                true
+            };
+            // Determine `alloc_cond`: either `hb` post-dominates `0`, or `hb` has a unique
+            // reachable predecessor `p` that post-dominates `0` and branches to `hb`.
+            let alloc_cond_res: Option<Option<(V, bool)>> = if post_dom_0(hb) {
+                Some(None)
+            } else {
+                let mut preds: Vec<usize> = Vec::new();
+                for u in (0..old_n).filter(|&u| reached[u]) {
+                    if successors(self.blocks[u].term).contains(&hb) {
+                        preds.push(u);
+                    }
+                }
+                if preds.len() == 1
+                    && post_dom_0(preds[0])
+                    && let Some(Term::CondBr(c_p, t_p, f_p)) = self.blocks[preds[0]].term
+                    && t_p != f_p
+                    && (t_p == hb || f_p == hb)
+                {
+                    Some(Some((c_p, f_p == hb)))
+                } else {
+                    None
+                }
+            };
+
+            if let Some(alloc_cond) = alloc_cond_res {
+                let mut def_blk = vec![usize::MAX; self.insts.len()];
+                let mut is_phi = vec![false; self.insts.len()];
+                for b in (0..old_n).filter(|&b| reached[b]) {
+                    for &p in &self.blocks[b].phis {
+                        def_blk[p as usize] = b;
+                        is_phi[p as usize] = true;
+                    }
+                    for &id in &self.blocks[b].body {
+                        def_blk[id as usize] = b;
+                    }
+                }
+
+                let mut need_vals: HashSet<u32> = HashSet::new();
+                let mut phi_blks: HashSet<usize> = HashSet::new();
+                let mut rfl_unwrap: HashMap<u32, V> = HashMap::new();
+                let mut slice_ok = true;
+
+                let close_slice = |seeds: &[V],
+                                   need_vals: &mut HashSet<u32>,
+                                   phi_blks: &mut HashSet<usize>,
+                                   rfl_unwrap: &mut HashMap<u32, V>|
+                 -> bool {
+                    let mut work: Vec<V> = seeds.to_vec();
+                    while let Some(v) = work.pop() {
+                        let V::Inst(id) = v else { continue };
+                        if tid_insts.contains(&id) || need_vals.contains(&id) || rfl_unwrap.contains_key(&id) {
+                            continue;
+                        }
+                        if def_blk.get(id as usize).copied().unwrap_or(usize::MAX) >= old_n {
+                            return false;
+                        }
+                        match &self.insts[id as usize].op {
+                            Op::Call(f, args) => {
+                                let name = self.funcs[*f as usize].name.as_str();
+                                let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                                let code = args.first().and_then(|&a| self.int_value(a));
+                                if short.starts_with("waveReadLaneFirst.")
+                                    && code == Some(118)
+                                    && let Some(&arg) = args.get(1)
+                                {
+                                    rfl_unwrap.insert(id, arg);
+                                    work.push(arg);
+                                    continue;
+                                }
+                                let allowed = short.starts_with("cbufferLoadLegacy.")
+                                    || short.starts_with("rawBufferLoad.")
+                                    || short.starts_with("bufferLoad.")
+                                    || short.starts_with("createHandle")
+                                    || short == "annotateHandle"
+                                    || short.starts_with("unary.")
+                                    || short.starts_with("unaryBits.")
+                                    || short.starts_with("binary.")
+                                    || short.starts_with("binaryWithTwoOuts.")
+                                    || short.starts_with("tertiary.")
+                                    || short.starts_with("groupId.");
+                                if !allowed {
+                                    return false;
+                                }
+                                need_vals.insert(id);
+                                for &a in args {
+                                    work.push(a);
+                                }
+                            }
+                            Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+                                need_vals.insert(id);
+                                work.push(*a);
+                                work.push(*b);
+                            }
+                            Op::Cast(_, a) | Op::Extract(a, _) => {
+                                need_vals.insert(id);
+                                work.push(*a);
+                            }
+                            Op::Select(c, t, f) => {
+                                need_vals.insert(id);
+                                work.push(*c);
+                                work.push(*t);
+                                work.push(*f);
+                            }
+                            Op::Phi(inc) => {
+                                need_vals.insert(id);
+                                phi_blks.insert(def_blk[id as usize]);
+                                for &(iv, from) in inc {
+                                    if from < old_n && reached[from] {
+                                        work.push(iv);
+                                    }
+                                }
+                            }
+                            _ => return false,
+                        }
+                        if need_vals.len() > 350 {
+                            return false;
+                        }
+                    }
+                    true
+                };
+
+                let mut seeds = vec![v_hint, p_hint];
+                if let Some((c, _)) = alloc_cond {
+                    seeds.push(c);
+                }
+                slice_ok &= close_slice(&seeds, &mut need_vals, &mut phi_blks, &mut rfl_unwrap);
+
+                // Compute RPO order from `0` so we can pick the tightest post-dominating `phi_root`.
+                let mut rpo = Vec::with_capacity(old_n);
+                {
+                    let mut vis = vec![false; old_n];
+                    let mut st: Vec<(usize, usize)> = vec![(0, 0)];
+                    vis[0] = true;
+                    while let Some(top) = st.last_mut() {
+                        let (u, k) = *top;
+                        let ss = successors(self.blocks[u].term);
+                        if k < ss.len() {
+                            top.1 += 1;
+                            let nxt = ss[k];
+                            if nxt < old_n && !vis[nxt] {
+                                vis[nxt] = true;
+                                st.push((nxt, 0));
+                            }
+                        } else {
+                            rpo.push(u);
+                            st.pop();
+                        }
+                    }
+                    rpo.reverse();
+                }
+                let mut rpo_idx = vec![usize::MAX; old_n];
+                for (i, &b) in rpo.iter().enumerate() {
+                    rpo_idx[b] = i;
+                }
+
+                // Expand `anc_set` to cover all `phi_blks` and branch conditions inside `anc_set`.
+                let mut chosen_root = 0usize;
+                let mut anc_set: HashSet<usize> = HashSet::new();
+                let mut anc_topo: Vec<usize> = Vec::new();
+                if slice_ok {
+                    for _round in 0..4 {
+                        if phi_blks.is_empty() {
+                            chosen_root = 0;
+                            anc_set.clear();
+                            anc_set.insert(0);
+                            anc_topo.clear();
+                            anc_topo.push(0);
+                            break;
+                        }
+                        let max_phi_rpo = phi_blks
+                            .iter()
+                            .map(|&b| rpo_idx[b])
+                            .max()
+                            .unwrap_or(usize::MAX);
+                        if max_phi_rpo == usize::MAX {
+                            slice_ok = false;
+                            break;
+                        }
+                        let Some(&root) = rpo[max_phi_rpo..].iter().find(|&&b| post_dom_0(b)) else {
+                            slice_ok = false;
+                            break;
+                        };
+                        chosen_root = root;
+                        // Collect all blocks reachable from `0` stopping at `root`.
+                        anc_set.clear();
+                        let mut st = vec![0usize];
+                        anc_set.insert(0);
+                        while let Some(u) = st.pop() {
+                            if u == root {
+                                continue;
+                            }
+                            for &s in successors(self.blocks[u].term).iter() {
+                                if s < old_n && anc_set.insert(s) {
+                                    st.push(s);
+                                }
+                            }
+                        }
+                        if anc_set.len() > 40 || !phi_blks.iter().all(|pb| anc_set.contains(pb)) {
+                            slice_ok = false;
+                            break;
+                        }
+                        // Verify `anc_set` is acyclic (stopping at `root`) and compute topo order.
+                        let mut color = vec![0u8; old_n];
+                        anc_topo.clear();
+                        let mut has_cycle = false;
+                        fn dfs_anc(
+                            m: &Module,
+                            u: usize,
+                            root: usize,
+                            anc: &HashSet<usize>,
+                            color: &mut [u8],
+                            out: &mut Vec<usize>,
+                            has_cycle: &mut bool,
+                        ) {
+                            color[u] = 1;
+                            if u != root {
+                                for &s in successors(m.blocks[u].term).iter() {
+                                    if !anc.contains(&s) {
+                                        continue;
+                                    }
+                                    if color[s] == 1 {
+                                        *has_cycle = true;
+                                        return;
+                                    }
+                                    if color[s] == 0 {
+                                        dfs_anc(m, s, root, anc, color, out, has_cycle);
+                                        if *has_cycle {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            color[u] = 2;
+                            out.push(u);
+                        }
+                        dfs_anc(self, 0, root, &anc_set, &mut color, &mut anc_topo, &mut has_cycle);
+                        if has_cycle {
+                            slice_ok = false;
+                            break;
+                        }
+                        anc_topo.reverse();
+
+                        // Close branch conditions of all `u != root` in `anc_set`.
+                        let prev_phis = phi_blks.len();
+                        let mut br_seeds = Vec::new();
+                        for &u in &anc_topo {
+                            if u != root
+                                && let Some(Term::CondBr(c, _, _)) = self.blocks[u].term
+                            {
+                                br_seeds.push(c);
+                            }
+                        }
+                        if !close_slice(&br_seeds, &mut need_vals, &mut phi_blks, &mut rfl_unwrap) {
+                            slice_ok = false;
+                            break;
+                        }
+                        if phi_blks.len() == prev_phis && phi_blks.iter().all(|pb| anc_set.contains(pb)) {
+                            break;
+                        }
+                    }
+                }
+
+                // Topologically order tail `need_vals` defined outside `anc_set`.
+                let mut tail_topo: Vec<u32> = Vec::new();
+                if slice_ok {
+                    let mut tail_state: HashMap<u32, u8> = HashMap::new();
+                    let mut tail_ids: Vec<u32> = need_vals
+                        .iter()
+                        .copied()
+                        .filter(|&id| !anc_set.contains(&def_blk[id as usize]))
+                        .collect();
+                    tail_ids.sort_unstable();
+                    for &id in &tail_ids {
+                        if is_phi[id as usize] {
+                            slice_ok = false;
+                            break;
+                        }
+                    }
+                    if slice_ok {
+                        fn visit_tail(
+                            m: &Module,
+                            id: u32,
+                            anc_set: &HashSet<usize>,
+                            def_blk: &[usize],
+                            tid_insts: &HashSet<u32>,
+                            rfl_unwrap: &HashMap<u32, V>,
+                            state: &mut HashMap<u32, u8>,
+                            out: &mut Vec<u32>,
+                        ) -> bool {
+                            if tid_insts.contains(&id) {
+                                return true;
+                            }
+                            if let Some(&inner) = rfl_unwrap.get(&id) {
+                                if let V::Inst(i) = inner {
+                                    return visit_tail(m, i, anc_set, def_blk, tid_insts, rfl_unwrap, state, out);
+                                }
+                                return true;
+                            }
+                            if anc_set.contains(&def_blk[id as usize]) {
+                                return true;
+                            }
+                            match state.get(&id).copied() {
+                                Some(2) => return true,
+                                Some(1) => return false,
+                                _ => {}
+                            }
+                            state.insert(id, 1);
+                            let mut deps = Vec::new();
+                            for_each_operand(&m.insts[id as usize].op, |v| {
+                                if let V::Inst(d) = v {
+                                    deps.push(d);
+                                }
+                            });
+                            for d in deps {
+                                if !visit_tail(m, d, anc_set, def_blk, tid_insts, rfl_unwrap, state, out) {
+                                    return false;
+                                }
+                            }
+                            state.insert(id, 2);
+                            out.push(id);
+                            true
+                        }
+                        for &id in &tail_ids {
+                            if !visit_tail(
+                                self,
+                                id,
+                                &anc_set,
+                                &def_blk,
+                                &tid_insts,
+                                &rfl_unwrap,
+                                &mut tail_state,
+                                &mut tail_topo,
+                            ) {
+                                slice_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if slice_ok {
+                    Some(DynMeshPlan {
+                        v_hint,
+                        p_hint,
+                        alloc_cond,
+                        anc_topo,
+                        phi_root: chosen_root,
+                        need_vals,
+                        tail_topo,
+                        rfl_unwrap,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         // --- All preconditions verified. Perform exact SSA/CFG transform. ---
         let old_body = std::mem::take(&mut self.blocks[0].body);
@@ -1729,7 +2213,7 @@ impl Module {
             }
         }
 
-        self.blocks[0].body.push(counts_inst);
+        let zero = self.i32(0);
         let fty = self.func_ty(i32t, vec![i32t]);
         self.ptr(fty);
         let flat_fn = self.function(
@@ -1739,28 +2223,484 @@ impl Module {
             false,
         );
         let op96 = self.i32(96);
-        let lane = self.call(0, flat_fn, vec![op96]);
 
-        let mut hoisted: HashSet<u32> = HashSet::new();
+        let (preheader_blk, dyn_bounds, reusable, reusable_new_ids): (
+            usize,
+            Option<(V, V, V, usize)>,
+            HashMap<u32, V>,
+            HashSet<u32>,
+        ) = if let Some(plan) = dyn_plan {
+            // Clone the tiny acyclic preamble DAG into block 0 .. `preamble_exit` with `tid -> 0`.
+            let mut clone_blk: HashMap<usize, usize> = HashMap::with_capacity(plan.anc_topo.len());
+            clone_blk.insert(0, 0);
+            for &u in &plan.anc_topo {
+                if u != 0 {
+                    clone_blk.insert(u, self.new_block());
+                }
+            }
+            let mut val_map: HashMap<u32, V> = HashMap::with_capacity(plan.need_vals.len());
+            let resolve_v = |v: V, val_map: &HashMap<u32, V>| -> V {
+                let mut cur = v;
+                for _ in 0..8 {
+                    let V::Inst(id) = cur else { return cur };
+                    if tid_insts.contains(&id) {
+                        return zero;
+                    }
+                    if let Some(&inner) = plan.rfl_unwrap.get(&id) {
+                        cur = inner;
+                        continue;
+                    }
+                    if let Some(&mapped) = val_map.get(&id) {
+                        return mapped;
+                    }
+                    return cur;
+                }
+                cur
+            };
+
+            let clone_inst_at = |m: &mut Module, dst_blk: usize, orig_id: u32, val_map: &mut HashMap<u32, V>| {
+                let ty = m.insts[orig_id as usize].ty;
+                let mut op = m.insts[orig_id as usize].op.clone();
+                map_operands(&mut op, |v| {
+                    let mut cur = *v;
+                    for _ in 0..8 {
+                        let V::Inst(id) = cur else { break };
+                        if tid_insts.contains(&id) {
+                            cur = zero;
+                            break;
+                        }
+                        if let Some(&inner) = plan.rfl_unwrap.get(&id) {
+                            cur = inner;
+                            continue;
+                        }
+                        if let Some(&mapped) = val_map.get(&id) {
+                            cur = mapped;
+                        }
+                        break;
+                    }
+                    *v = cur;
+                });
+                let new_id = m.insts.len() as u32;
+                m.insts.push(Inst { ty, op });
+                m.blocks[dst_blk].body.push(new_id);
+                val_map.insert(orig_id, V::Inst(new_id));
+            };
+
+            // Pre-create PHI placeholders in all cloned `anc_topo` blocks (`u != 0`).
+            let mut cloned_phis: Vec<(u32, u32)> = Vec::new();
+            for &u in &plan.anc_topo {
+                if u == 0 {
+                    continue;
+                }
+                let dst = clone_blk[&u];
+                let phi_list: Vec<u32> = self.blocks[u]
+                    .phis
+                    .iter()
+                    .copied()
+                    .filter(|id| plan.need_vals.contains(id))
+                    .collect();
+                for orig_p in phi_list {
+                    let ty = self.insts[orig_p as usize].ty;
+                    let new_p = self.phi(dst, ty);
+                    let V::Inst(new_pid) = new_p else { unreachable!() };
+                    val_map.insert(orig_p, new_p);
+                    cloned_phis.push((orig_p, new_pid));
+                }
+            }
+            // Clone body instructions and terminators in topological order of `anc_topo`.
+            for &u in &plan.anc_topo {
+                let dst = clone_blk[&u];
+                let body_list: Vec<u32> = if u == 0 {
+                    old_body
+                        .iter()
+                        .copied()
+                        .filter(|id| plan.need_vals.contains(id))
+                        .collect()
+                } else {
+                    self.blocks[u]
+                        .body
+                        .iter()
+                        .copied()
+                        .filter(|id| plan.need_vals.contains(id))
+                        .collect()
+                };
+                for orig_id in body_list {
+                    clone_inst_at(self, dst, orig_id, &mut val_map);
+                }
+                if u != plan.phi_root {
+                    let orig_term = if u == 0 { old_term } else { self.blocks[u].term };
+                    match orig_term {
+                        Some(Term::Br(t)) => {
+                            let dt = clone_blk[&t];
+                            self.terminate(dst, Term::Br(dt));
+                        }
+                        Some(Term::CondBr(c, t, f)) => {
+                            let rc = resolve_v(c, &val_map);
+                            let dt = clone_blk[&t];
+                            let df = clone_blk[&f];
+                            self.terminate(dst, Term::CondBr(rc, dt, df));
+                        }
+                        _ => unreachable!("anc_topo non-root must branch inside anc_set"),
+                    }
+                }
+            }
+            // Populate cloned PHI incoming edges now that all `anc_topo` values exist.
+            for &(orig_p, new_pid) in &cloned_phis {
+                let orig_inc = match &self.insts[orig_p as usize].op {
+                    Op::Phi(inc) => inc.clone(),
+                    _ => unreachable!(),
+                };
+                let mut new_inc = Vec::with_capacity(orig_inc.len());
+                for (v, from) in orig_inc {
+                    if let Some(&cf) = clone_blk.get(&from) {
+                        new_inc.push((resolve_v(v, &val_map), cf));
+                    }
+                }
+                self.set_phi(V::Inst(new_pid), new_inc);
+            }
+
+            let preamble_exit = clone_blk[&plan.phi_root];
+            for orig_id in &plan.tail_topo {
+                clone_inst_at(self, preamble_exit, *orig_id, &mut val_map);
+            }
+
+            // Exp 6G (OVAT 6): Zero-Duplication Mesh Preamble Reuse.
+            // Compute exact tid-dependence across `plan.need_vals` + `plan.rfl_unwrap` + `anc_topo`
+            // branch conditions. Any cloned value in block 0 (unconditional) or `preamble_exit`
+            // (when no `anc_topo` branch depends on tid) that is 100% tid-independent strictly
+            // dominates `preheader_blk` and the entire 4-pass loop and is bit-identical across
+            // all 128 lanes -> reuse it directly instead of re-executing 2x..5x per meshlet!
+            let mut tid_dep: HashSet<u32> = tid_insts.clone();
+            let mut changed_td = true;
+            while changed_td {
+                changed_td = false;
+                for (&rfl_id, &inner) in &plan.rfl_unwrap {
+                    if !tid_dep.contains(&rfl_id)
+                        && let V::Inst(d) = inner
+                        && tid_dep.contains(&d)
+                    {
+                        tid_dep.insert(rfl_id);
+                        changed_td = true;
+                    }
+                }
+                for &id in &plan.need_vals {
+                    if tid_dep.contains(&id) {
+                        continue;
+                    }
+                    let mut dep_hit = false;
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(d) = v && tid_dep.contains(&d) {
+                            dep_hit = true;
+                        }
+                    });
+                    if dep_hit {
+                        tid_dep.insert(id);
+                        changed_td = true;
+                    }
+                }
+            }
+            let any_anc_branch_tid_dep = plan.anc_topo.iter().any(|&u| {
+                if u == plan.phi_root {
+                    return false;
+                }
+                let orig_term = if u == 0 { old_term } else { self.blocks[u].term };
+                matches!(orig_term, Some(Term::CondBr(V::Inst(c), _, _)) if tid_dep.contains(&c))
+            });
+
+            // Opportunistically clone any additional tid-free PHI in `plan.phi_root` whose
+            // incoming values are already constants or mapped in `val_map` (zero extra loads;
+            // allows eliminating the entire duplicate indirect-meshlet diamond inside the loop!).
+            let mut extra_root_phis: Vec<u32> = Vec::new();
+            if !any_anc_branch_tid_dep && plan.phi_root != 0 {
+                let root_phis: Vec<u32> = self.blocks[plan.phi_root].phis.clone();
+                for orig_p in root_phis {
+                    if val_map.contains_key(&orig_p) || tid_dep.contains(&orig_p) {
+                        continue;
+                    }
+                    let Op::Phi(ref inc) = self.insts[orig_p as usize].op else { continue };
+                    let all_ready = !inc.is_empty()
+                        && inc.iter().all(|&(v, from)| {
+                            clone_blk.contains_key(&from)
+                                && match v {
+                                    V::Inst(d) => !tid_dep.contains(&d) && val_map.contains_key(&d),
+                                    _ => true,
+                                }
+                        });
+                    if all_ready {
+                        let inc_cloned = inc.clone();
+                        let ty = self.insts[orig_p as usize].ty;
+                        let new_p = self.phi(preamble_exit, ty);
+                        let new_inc: Vec<(V, usize)> = inc_cloned
+                            .into_iter()
+                            .map(|(v, from)| (resolve_v(v, &val_map), clone_blk[&from]))
+                            .collect();
+                        self.set_phi(new_p, new_inc);
+                        val_map.insert(orig_p, new_p);
+                        extra_root_phis.push(orig_p);
+                    }
+                }
+            }
+
+            let mut reusable: HashMap<u32, V> = HashMap::new();
+            let mut reusable_new_ids: HashSet<u32> = HashSet::new();
+            let mut record_reuse = |orig_id: u32, val_map: &HashMap<u32, V>| {
+                if orig_id == counts_inst
+                    || tid_insts.contains(&orig_id)
+                    || tid_dep.contains(&orig_id)
+                    || plan.rfl_unwrap.contains_key(&orig_id)
+                {
+                    return;
+                }
+                if let Some(&mapped) = val_map.get(&orig_id) {
+                    reusable.insert(orig_id, mapped);
+                    if let V::Inst(nid) = mapped {
+                        reusable_new_ids.insert(nid);
+                    }
+                }
+            };
+            // Block 0 clones strictly dominate everything unconditionally.
+            for &orig_id in &old_body {
+                if plan.need_vals.contains(&orig_id) {
+                    record_reuse(orig_id, &val_map);
+                }
+            }
+            // `phi_root` PHIs/body and `tail_topo` clones dominate everything when anc branches are tid-free.
+            if !any_anc_branch_tid_dep {
+                for &(orig_p, _) in &cloned_phis {
+                    if self.blocks[plan.phi_root].phis.contains(&orig_p) {
+                        let all_preds_in_anc = match &self.insts[orig_p as usize].op {
+                            Op::Phi(inc) => inc.iter().all(|(_, from)| clone_blk.contains_key(from)),
+                            _ => false,
+                        };
+                        if all_preds_in_anc {
+                            record_reuse(orig_p, &val_map);
+                        }
+                    }
+                }
+                for orig_p in extra_root_phis {
+                    record_reuse(orig_p, &val_map);
+                }
+                if plan.phi_root != 0 {
+                    let root_body: Vec<u32> = self.blocks[plan.phi_root].body.clone();
+                    for orig_id in root_body {
+                        if plan.need_vals.contains(&orig_id) {
+                            record_reuse(orig_id, &val_map);
+                        }
+                    }
+                }
+                for &orig_id in &plan.tail_topo {
+                    record_reuse(orig_id, &val_map);
+                }
+            }
+
+            let v_raw = resolve_v(plan.v_hint, &val_map);
+            let p_raw = resolve_v(plan.p_hint, &val_map);
+            let (v_dyn, p_dyn) = if let Some((c_p, neg)) = plan.alloc_cond {
+                let mut c_t0 = resolve_v(c_p, &val_map);
+                if neg {
+                    let k_true = self.bool(true);
+                    c_t0 = self.bin(preamble_exit, Bin::Xor, c_t0, k_true);
+                }
+                let vd = self.select(preamble_exit, c_t0, v_raw, zero);
+                let pd = self.select(preamble_exit, c_t0, p_raw, zero);
+                (vd, pd)
+            } else {
+                (v_raw, p_raw)
+            };
+
+            // Emit single dynamic `SetMeshOutputCounts(v_dyn, p_dyn)` OUTSIDE the loop.
+            let counts_fn = match self.insts[counts_inst as usize].op {
+                Op::Call(f, _) => V::Func(f),
+                _ => unreachable!(),
+            };
+            let op168 = self.i32(168);
+            self.call(preamble_exit, counts_fn, vec![op168, v_dyn, p_dyn]);
+
+            // Compute `max_cnt = umax(v_dyn, p_dyn)`, `dyn_passes = umin((max_cnt + 31) >> 5, passes)`.
+            let bin_i32_fn = if let Some(fid) = self.find_func("dx.op.binary.i32") {
+                V::Func(fid)
+            } else {
+                let bty = self.func_ty(i32t, vec![i32t, i32t, i32t]);
+                self.ptr(bty);
+                self.function("dx.op.binary.i32", bty, Some(Attr::ReadNone), false)
+            };
+            let op39 = self.i32(39);
+            let op40 = self.i32(40);
+            let max_cnt = self.call(preamble_exit, bin_i32_fn, vec![op39, v_dyn, p_dyn]);
+            let k31 = self.i32(31);
+            let k5 = self.i32(5);
+            let k_passes = self.i32(passes);
+            let plus31 = self.bin(preamble_exit, Bin::Add, max_cnt, k31);
+            let raw_passes = self.bin(preamble_exit, Bin::LShr, plus31, k5);
+            let dyn_passes = self.call(preamble_exit, bin_i32_fn, vec![op40, raw_passes, k_passes]);
+
+            let loop_preheader = self.new_block();
+            (loop_preheader, Some((v_dyn, p_dyn, dyn_passes, preamble_exit)), reusable, reusable_new_ids)
+        } else {
+            self.blocks[0].body.push(counts_inst);
+            (0usize, None, HashMap::new(), HashSet::new())
+        };
+
+        // Rewrite all uses of reused preamble SSA values in `old_body`, `old_term`,
+        // and reachable blocks `1..old_n`, then drop the duplicated originals.
+        let mut old_body = old_body;
+        let mut old_term = old_term;
+        if !reusable.is_empty() {
+            let remap_v = |v: &mut V| {
+                if let V::Inst(orig) = *v
+                    && let Some(&mapped) = reusable.get(&orig)
+                {
+                    *v = mapped;
+                }
+            };
+            old_body.retain(|id| !reusable.contains_key(id));
+            for &id in &old_body {
+                map_operands(&mut self.insts[id as usize].op, remap_v);
+            }
+            if let Some(Term::CondBr(ref mut c, _, _)) = old_term {
+                remap_v(c);
+            }
+            for b in (1..old_n).filter(|&b| reached[b]) {
+                self.blocks[b].phis.retain(|id| !reusable.contains_key(id));
+                self.blocks[b].body.retain(|id| !reusable.contains_key(id));
+                let ids: Vec<u32> = self.blocks[b]
+                    .phis
+                    .iter()
+                    .chain(&self.blocks[b].body)
+                    .copied()
+                    .collect();
+                for id in ids {
+                    map_operands(&mut self.insts[id as usize].op, remap_v);
+                }
+                if let Some(Term::CondBr(ref mut c, _, _)) = self.blocks[b].term {
+                    remap_v(c);
+                }
+            }
+        }
+
+        let lane = self.call(preheader_blk, flat_fn, vec![op96]);
+
+        // Phase 1: baseline Pure-only hoisting from entry block 0.
+        let mut base_hoisted: HashSet<u32> = HashSet::new();
+        for &inst_id in &old_body {
+            if inst_id == counts_inst || tid_insts.contains(&inst_id) {
+                continue;
+            }
+            if self.class(&effects, inst_id) != opt::Effect::Pure {
+                continue;
+            }
+            let mut deps_ok = true;
+            for_each_operand(&self.insts[inst_id as usize].op, |v| {
+                if let V::Inst(dep) = v
+                    && (tid_insts.contains(&dep)
+                        || (!base_hoisted.contains(&dep) && !reusable_new_ids.contains(&dep)))
+                {
+                    deps_ok = false;
+                }
+            });
+            if deps_ok {
+                base_hoisted.insert(inst_id);
+            }
+        }
+
+        // Phase 2 (OVAT 2A): uniform read-only meshlet-header/descriptor-chain hoisting
+        // from unconditional entry block `0` (zero speculation because `old_entry` runs
+        // unconditionally on pass 0; zero aliasing because `fold_mesh_wave32` verified
+        // zero memory writes in the entire shader). Strictly capped by both read count
+        // and live-out scalar dwords crossing into the 4-pass loop so Ada SM89 never
+        // spills (uniform values live in SM89 Uniform Registers UR0..UR63).
+        const MAX_HOISTED_READS: usize = 16;
+        const MAX_EXTRA_LIVE_OUT_DWORDS: usize = 12;
+        let mut ext_hoisted: HashSet<u32> = HashSet::new();
+        let mut reads_hoisted = 0usize;
+        for &inst_id in &old_body {
+            if inst_id == counts_inst || tid_insts.contains(&inst_id) {
+                continue;
+            }
+            let cls = self.class(&effects, inst_id);
+            let is_hoistable_read = if cls == opt::Effect::Reads && reads_hoisted < MAX_HOISTED_READS {
+                match &self.insts[inst_id as usize].op {
+                    Op::Call(f, _) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                        short.starts_with("rawBufferLoad") || short.starts_with("bufferLoad")
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if cls != opt::Effect::Pure && !is_hoistable_read {
+                continue;
+            }
+            let mut deps_ok = true;
+            for_each_operand(&self.insts[inst_id as usize].op, |v| {
+                if let V::Inst(dep) = v
+                    && (tid_insts.contains(&dep)
+                        || (!ext_hoisted.contains(&dep) && !reusable_new_ids.contains(&dep)))
+                {
+                    deps_ok = false;
+                }
+            });
+            if deps_ok {
+                ext_hoisted.insert(inst_id);
+                if is_hoistable_read {
+                    reads_hoisted += 1;
+                }
+            }
+        }
+
+        let use_ext = if reads_hoisted > 0 {
+            // Count exact live-out dwords produced by newly-hoisted instructions
+            // (in `ext_hoisted` but not `base_hoisted`) that remain referenced inside
+            // the 4-pass loop. Intermediate pointer-chasing values die inside block 0
+            // and add 0 loop-carried register pressure.
+            let mut live_out: HashSet<u32> = HashSet::new();
+            let mut note_use = |v: V| {
+                if let V::Inst(dep) = v
+                    && ext_hoisted.contains(&dep)
+                    && !base_hoisted.contains(&dep)
+                {
+                    live_out.insert(dep);
+                }
+            };
+            for &id in &old_body {
+                if id == counts_inst || tid_insts.contains(&id) || ext_hoisted.contains(&id) {
+                    continue;
+                }
+                for_each_operand(&self.insts[id as usize].op, &mut note_use);
+            }
+            if let Some(Term::CondBr(c, _, _)) = old_term {
+                note_use(c);
+            }
+            for b in (1..old_n).filter(|&b| reached[b]) {
+                for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                    for_each_operand(&self.insts[id as usize].op, &mut note_use);
+                }
+                if let Some(Term::CondBr(c, _, _)) = self.blocks[b].term {
+                    note_use(c);
+                }
+            }
+            let live_out_dwords: usize = live_out
+                .iter()
+                .map(|&id| match self.types[self.insts[id as usize].ty.0 as usize] {
+                    TypeDef::Struct(_, ref fields) => fields.len().clamp(1, 4),
+                    _ => 1,
+                })
+                .sum();
+            live_out_dwords <= MAX_EXTRA_LIVE_OUT_DWORDS
+        } else {
+            false
+        };
+
+        let hoisted = if use_ext { ext_hoisted } else { base_hoisted };
         let mut old_entry_body: Vec<u32> = Vec::with_capacity(old_body.len());
         for inst_id in old_body {
             if inst_id == counts_inst || tid_insts.contains(&inst_id) {
                 continue;
             }
-            let pure = self.class(&effects, inst_id) == opt::Effect::Pure;
-            let mut deps_ok = pure;
-            if deps_ok {
-                for_each_operand(&self.insts[inst_id as usize].op, |v| {
-                    if let V::Inst(dep) = v
-                        && (tid_insts.contains(&dep) || !hoisted.contains(&dep))
-                    {
-                        deps_ok = false;
-                    }
-                });
-            }
-            if deps_ok {
-                self.blocks[0].body.push(inst_id);
-                hoisted.insert(inst_id);
+            if hoisted.contains(&inst_id) {
+                self.blocks[preheader_blk].body.push(inst_id);
             } else {
                 old_entry_body.push(inst_id);
             }
@@ -1772,7 +2712,12 @@ impl Module {
         let loop_latch = self.new_block();
         let exit_block = self.new_block();
 
-        self.terminate(0, Term::Br(loop_header));
+        if let Some((v_dyn, _p_dyn, _dyn_passes, preamble_exit)) = dyn_bounds {
+            // Early exit culled meshlets (`v_dyn == 0` implies `p_dyn == 0`): 0 passes!
+            let is_zero = self.cmp(preamble_exit, pred::EQ, v_dyn, zero);
+            self.terminate(preamble_exit, Term::CondBr(is_zero, exit_block, preheader_blk));
+        }
+        self.terminate(preheader_blk, Term::Br(loop_header));
 
         let iter = self.phi(loop_header, i32t);
         let five = self.i32(5);
@@ -1782,14 +2727,13 @@ impl Module {
 
         let one = self.i32(1);
         let next_iter = self.bin(loop_latch, Bin::Add, iter, one);
-        let limit = self.i32(passes);
+        let limit = dyn_bounds.map_or_else(|| self.i32(passes), |(_, _, dp, _)| dp);
         let cont = self.cmp(loop_latch, pred::IULT, next_iter, limit);
         self.terminate(loop_latch, Term::CondBr(cont, loop_header, exit_block));
 
         self.terminate(exit_block, Term::Ret);
 
-        let zero = self.i32(0);
-        self.set_phi(iter, vec![(zero, 0), (next_iter, loop_latch)]);
+        self.set_phi(iter, vec![(zero, preheader_blk), (next_iter, loop_latch)]);
 
         for b in 1..old_n {
             if !reached[b] {
@@ -1829,7 +2773,316 @@ impl Module {
                 });
             }
         }
+        // When dynamic counts `(v_dyn, p_dyn)` are active, strictly guard every
+        // `emitIndices`, `storeVertexOutput`, and `storePrimitiveOutput` in the loop body
+        // so zero out-of-bounds primitive/vertex writes can ever occur on Ada SM89 / DXIL 1.6.
+        if let Some((v_dyn, p_dyn, _, _)) = dyn_bounds {
+            let body_blks: Vec<usize> = (1..old_n)
+                .filter(|&b| reached[b])
+                .chain(std::iter::once(old_entry))
+                .collect();
+            self.guard_dynamic_mesh_exports(&body_blks, v_dyn, p_dyn, zero);
+        }
+        if !reusable.is_empty() {
+            let post_effects = self.effects();
+            self.drop_dead_insts(&post_effects);
+            self.simplify_cfg(None);
+
+            // Post-fold unconditional loop-invariant hoist into `preheader_blk`:
+            // After eliminating the duplicate preamble diamond, blocks on the unconditional
+            // pass-0 spine (blocks every path from `loop_header` to `loop_latch` must cross)
+            // often still contain loop-invariant meshlet header loads (e.g. `rawBufferLoad(%35,%38)`)
+            // and pure bitfield decodes that depend only on pre-loop values. Hoisting them to
+            // `preheader_blk` with a strict budget (<= 4 reads, <= 8 extra live-out dwords)
+            // eliminates 3x redundant loads per meshlet with zero speculation and zero spill.
+            let post_effects = self.effects();
+            let nb = self.blocks.len();
+            if preheader_blk < nb && loop_header < nb && loop_latch < nb && matches!(self.blocks[preheader_blk].term, Some(Term::Br(t)) if t == loop_header) {
+                // Collect all blocks reachable from `loop_header` without leaving via `exit_block`.
+                let mut in_loop = vec![false; nb];
+                let mut st = vec![loop_header];
+                in_loop[loop_header] = true;
+                while let Some(u) = st.pop() {
+                    if u == loop_latch {
+                        continue;
+                    }
+                    for &s in successors(self.blocks[u].term).iter() {
+                        if s < nb && s != exit_block && !in_loop[s] {
+                            in_loop[s] = true;
+                            st.push(s);
+                        }
+                    }
+                }
+                // Identify values defined strictly outside the loop (dominating `preheader_blk` or in it).
+                let mut pre_val = vec![false; self.insts.len()];
+                for (b, blk) in self.blocks.iter().enumerate() {
+                    if in_loop[b] || b == exit_block {
+                        continue;
+                    }
+                    for &id in blk.phis.iter().chain(&blk.body) {
+                        pre_val[id as usize] = true;
+                    }
+                }
+                // Find loop blocks (other than `loop_header`) that strictly post-dominate `loop_header`
+                // relative to `loop_latch` (every path from `loop_header` to `loop_latch` or `exit_block`
+                // MUST execute them -> 0 speculation!).
+                let mut must_exec: Vec<usize> = Vec::new();
+                for b in 0..nb {
+                    if !in_loop[b] || b == loop_header || b == loop_latch {
+                        continue;
+                    }
+                    // BFS from `loop_header` skipping `b`; if neither `loop_latch` nor `exit_block` is reachable, `b` is unconditional!
+                    let mut vis = vec![false; nb];
+                    let mut q = vec![loop_header];
+                    vis[loop_header] = true;
+                    let mut bypass = false;
+                    while let Some(u) = q.pop() {
+                        if u == loop_latch || u == exit_block {
+                            bypass = true;
+                            break;
+                        }
+                        for &s in successors(self.blocks[u].term).iter() {
+                            if s < nb && s != b && !vis[s] {
+                                vis[s] = true;
+                                q.push(s);
+                            }
+                        }
+                    }
+                    if !bypass {
+                        must_exec.push(b);
+                    }
+                }
+                // Order `must_exec` in RPO from `loop_header`.
+                let mut rpo_vis = vec![false; nb];
+                let mut post = Vec::new();
+                fn dfs_rpo(m: &Module, u: usize, in_loop: &[bool], vis: &mut [bool], post: &mut Vec<usize>) {
+                    vis[u] = true;
+                    for &s in successors(m.blocks[u].term).iter() {
+                        if s < in_loop.len() && in_loop[s] && !vis[s] {
+                            dfs_rpo(m, s, in_loop, vis, post);
+                        }
+                    }
+                    post.push(u);
+                }
+                dfs_rpo(self, loop_header, &in_loop, &mut rpo_vis, &mut post);
+                post.reverse();
+                let must_set: HashSet<usize> = must_exec.into_iter().collect();
+                let ordered_must: Vec<usize> = post.into_iter().filter(|b| must_set.contains(b)).collect();
+
+                const MAX_POST_READS: usize = 4;
+                const MAX_POST_LIVE_OUT: usize = 10;
+                let mut cand_hoist: Vec<(usize, u32)> = Vec::new();
+                let mut cand_set: HashSet<u32> = HashSet::new();
+                let mut post_reads = 0usize;
+                for &b in &ordered_must {
+                    for &id in &self.blocks[b].body {
+                        let cls = self.class(&post_effects, id);
+                        let is_read = if cls == opt::Effect::Reads && post_reads < MAX_POST_READS {
+                            match &self.insts[id as usize].op {
+                                Op::Call(f, _) => {
+                                    let name = self.funcs[*f as usize].name.as_str();
+                                    let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                                    short.starts_with("rawBufferLoad") || short.starts_with("bufferLoad")
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if cls != opt::Effect::Pure && !is_read {
+                            continue;
+                        }
+                        // Never hoist `flattenedThreadIdInGroup` or wave/quad ops.
+                        if let Op::Call(f, _) = &self.insts[id as usize].op {
+                            let name = self.funcs[*f as usize].name.as_str();
+                            if name.starts_with("dx.op.flattenedThreadId")
+                                || name.starts_with("dx.op.threadId")
+                                || name.starts_with("dx.op.wave")
+                                || name.starts_with("dx.op.quad")
+                            {
+                                continue;
+                            }
+                        }
+                        let mut deps_ok = true;
+                        for_each_operand(&self.insts[id as usize].op, |v| {
+                            if let V::Inst(d) = v && !pre_val[d as usize] {
+                                deps_ok = false;
+                            }
+                        });
+                        if deps_ok {
+                            pre_val[id as usize] = true;
+                            cand_hoist.push((b, id));
+                            cand_set.insert(id);
+                            if is_read {
+                                post_reads += 1;
+                            }
+                        }
+                    }
+                }
+                if !cand_hoist.is_empty() {
+                    let mut live_out: HashSet<u32> = HashSet::new();
+                    for (b, blk) in self.blocks.iter().enumerate() {
+                        if !in_loop[b] {
+                            continue;
+                        }
+                        for &id in blk.phis.iter().chain(&blk.body) {
+                            if cand_set.contains(&id) {
+                                continue;
+                            }
+                            for_each_operand(&self.insts[id as usize].op, |v| {
+                                if let V::Inst(d) = v && cand_set.contains(&d) {
+                                    live_out.insert(d);
+                                }
+                            });
+                        }
+                        if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term
+                            && cand_set.contains(&c)
+                        {
+                            live_out.insert(c);
+                        }
+                    }
+                    let live_dw: usize = live_out
+                        .iter()
+                        .map(|&id| match self.types[self.insts[id as usize].ty.0 as usize] {
+                            TypeDef::Struct(_, ref fields) => fields.len().clamp(1, 4),
+                            _ => 1,
+                        })
+                        .sum();
+                    if live_dw <= MAX_POST_LIVE_OUT {
+                        for &(b, id) in &cand_hoist {
+                            self.blocks[b].body.retain(|&x| x != id);
+                            self.blocks[preheader_blk].body.push(id);
+                        }
+                    }
+                }
+            }
+        }
         true
+    }
+
+    /// Strips any internal `__amer.meshCountsHint` markers (and their declaration) before
+    /// final DXIL emission.
+    pub(crate) fn strip_mesh_counts_hint(&mut self) {
+        let Some(hint_fn) = self.find_func("__amer.meshCountsHint") else {
+            return;
+        };
+        for blk in &mut self.blocks {
+            blk.body.retain(|&id| {
+                !matches!(self.insts[id as usize].op, Op::Call(f, _) if f == hint_fn)
+            });
+        }
+        self.drop_unused_functions();
+    }
+
+    /// Guards every `emitIndices`, `storeVertexOutput.*`, and `storePrimitiveOutput.*` in
+    /// `blks` against runtime `(v_dyn, p_dyn)` bounds (`v_dyn >= 1, p_dyn >= 1` guaranteed by
+    /// the preamble early-exit). Contiguous store runs sharing one index share one branch.
+    fn guard_dynamic_mesh_exports(&mut self, blks: &[usize], v_dyn: V, p_dyn: V, zero: V) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ExportKind {
+            EmitIdx(V),
+            StoreVtx(V),
+            StorePrim(V),
+        }
+        let classify = |m: &Module, id: u32| -> Option<ExportKind> {
+            let Op::Call(f, ref args) = m.insts[id as usize].op else {
+                return None;
+            };
+            let name = m.funcs[f as usize].name.as_str();
+            let short = name.strip_prefix("dx.op.").unwrap_or(name);
+            if short == "emitIndices" && args.len() >= 5 {
+                Some(ExportKind::EmitIdx(args[1]))
+            } else if short.starts_with("storeVertexOutput.") && args.len() >= 6 {
+                Some(ExportKind::StoreVtx(args[5]))
+            } else if short.starts_with("storePrimitiveOutput.") && args.len() >= 6 {
+                Some(ExportKind::StorePrim(args[5]))
+            } else {
+                None
+            }
+        };
+
+        let mut work: Vec<usize> = blks.to_vec();
+        while let Some(b) = work.pop() {
+            let first = self.blocks[b]
+                .body
+                .iter()
+                .enumerate()
+                .find_map(|(pos, &id)| classify(self, id).map(|k| (pos, k)));
+            let Some((start, kind)) = first else {
+                continue;
+            };
+            let mut end = start + 1;
+            if !matches!(kind, ExportKind::EmitIdx(_)) {
+                while end < self.blocks[b].body.len()
+                    && classify(self, self.blocks[b].body[end]) == Some(kind)
+                {
+                    end += 1;
+                }
+            }
+            let after_tail = self.blocks[b].body.split_off(end);
+            let run = self.blocks[b].body.split_off(start);
+            let old_term = self.blocks[b].term.take();
+
+            let guard_blk = self.new_block();
+            let cont_blk = self.new_block();
+            self.blocks[cont_blk].body = after_tail;
+            self.blocks[cont_blk].term = old_term;
+
+            for &succ in successors(old_term).iter() {
+                for &pid in &self.blocks[succ].phis {
+                    if let Op::Phi(ref mut inc) = self.insts[pid as usize].op {
+                        for (_, from) in inc.iter_mut() {
+                            if *from == b {
+                                *from = cont_blk;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let in_bounds = match kind {
+                ExportKind::EmitIdx(idx) | ExportKind::StorePrim(idx) => {
+                    self.cmp(b, pred::IULT, idx, p_dyn)
+                }
+                ExportKind::StoreVtx(idx) => self.cmp(b, pred::IULT, idx, v_dyn),
+            };
+            self.terminate(b, Term::CondBr(in_bounds, guard_blk, cont_blk));
+
+            if let ExportKind::EmitIdx(_) = kind {
+                let id = run[0];
+                let (i0, i1, i2) = match &self.insts[id as usize].op {
+                    Op::Call(_, args) => (args[2], args[3], args[4]),
+                    _ => unreachable!(),
+                };
+                let all_zero = self.int_value(i0) == Some(0)
+                    && self.int_value(i1) == Some(0)
+                    && self.int_value(i2) == Some(0);
+                if !all_zero {
+                    let o0 = self.cmp(guard_blk, pred::IUGE, i0, v_dyn);
+                    let o1 = self.cmp(guard_blk, pred::IUGE, i1, v_dyn);
+                    let o2 = self.cmp(guard_blk, pred::IUGE, i2, v_dyn);
+                    let o01 = self.bin(guard_blk, Bin::Or, o0, o1);
+                    let oos = self.bin(guard_blk, Bin::Or, o01, o2);
+                    let c0 = self.select(guard_blk, oos, zero, i0);
+                    let c1 = self.select(guard_blk, oos, zero, i1);
+                    let c2 = self.select(guard_blk, oos, zero, i2);
+                    if let Op::Call(_, ref mut args) = self.insts[id as usize].op {
+                        args[2] = c0;
+                        args[3] = c1;
+                        args[4] = c2;
+                    }
+                }
+                self.blocks[guard_blk].body.push(id);
+            } else {
+                self.blocks[guard_blk].body = run;
+            }
+            self.terminate(guard_blk, Term::Br(cont_blk));
+
+            // Continue scanning `cont_blk` in case it has additional export runs.
+            if !self.blocks[cont_blk].body.is_empty() {
+                work.push(cont_blk);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1948,6 +3201,26 @@ impl Module {
             }
         }
         (counts_b0, counts_all, flat_calls, n_reached)
+    }
+
+    /// Counts reachable `dx.op.*` calls with the given DXIL opcode (for unit tests).
+    #[cfg(test)]
+    pub(crate) fn count_dx_op(&self, opcode: u32) -> usize {
+        let reached = self.reached();
+        let mut count = 0usize;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                if let Op::Call(_, args) = &self.insts[i as usize].op
+                    && args.first().and_then(|&a| self.int_value(a)) == Some(opcode as i64)
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     pub fn write(&self) -> Vec<u8> {
