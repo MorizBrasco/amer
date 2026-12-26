@@ -74,10 +74,23 @@ impl PopulationState {
         self.sync_targets();
     }
 
+    /// Splits a combined `< 1.0` crowd ratio across the title's two multiplicative
+    /// getters (`crowd_cap * crowd_density`) so requesting `0.5` yields ~50%
+    /// effective pedestrians instead of `0.5 * 0.5 = 25%`. Values `>= 1.0` pass
+    /// through unchanged (`crowd_cap` is already capped at `1.0`).
+    #[inline]
+    fn split_crowd_factor(combined: f32) -> f32 {
+        if combined < 1.0 {
+            combined.max(0.0).sqrt()
+        } else {
+            combined
+        }
+    }
+
     fn sync_targets(&self) {
         if let Some(t) = self.targets.get() {
-            t.crowd_cap.store(self.effective_crowd_cap().to_bits(), Ordering::Release);
-            t.crowd.store(self.effective_crowd().to_bits(), Ordering::Release);
+            t.crowd_cap.store(Self::split_crowd_factor(self.effective_crowd_cap()).to_bits(), Ordering::Release);
+            t.crowd.store(Self::split_crowd_factor(self.effective_crowd()).to_bits(), Ordering::Release);
             t.traffic.store(self.effective_traffic().to_bits(), Ordering::Release);
         }
     }
@@ -286,17 +299,27 @@ mod tests {
         assert!((bits(&TEST_TRAFFIC) - 0.6).abs() < 1e-6);
 
         state.mark_hooked(true, true);
-        assert!((bits(&TEST_CROWD_CAP) - 0.4).abs() < 1e-6);
-        assert!((bits(&TEST_CROWD) - 0.4).abs() < 1e-6);
+        let root_04 = 0.4_f32.sqrt();
+        assert!((bits(&TEST_CROWD_CAP) - root_04).abs() < 1e-6);
+        assert!((bits(&TEST_CROWD) - root_04).abs() < 1e-6);
+        assert!((bits(&TEST_CROWD_CAP) * bits(&TEST_CROWD) - 0.4).abs() < 1e-5);
         assert!((bits(&TEST_TRAFFIC) - 0.6).abs() < 1e-6);
 
-        // Scene guard composes multiplicatively without clobbering user scales.
+        // Scene guard composes multiplicatively without clobbering user scales,
+        // and the product of crowd_cap * crowd matches the requested combined ratio.
         state.set_guard_multipliers(0.5, 0.5);
-        assert!((bits(&TEST_CROWD_CAP) - 0.2).abs() < 1e-6);
-        assert!((bits(&TEST_CROWD) - 0.2).abs() < 1e-6);
+        let root_02 = 0.2_f32.sqrt();
+        assert!((bits(&TEST_CROWD_CAP) - root_02).abs() < 1e-6);
+        assert!((bits(&TEST_CROWD) - root_02).abs() < 1e-6);
+        assert!((bits(&TEST_CROWD_CAP) * bits(&TEST_CROWD) - 0.2).abs() < 1e-5);
         assert!((bits(&TEST_TRAFFIC) - 0.3).abs() < 1e-6);
         state.set_guard_multipliers(1.0, 1.0);
-        assert!((bits(&TEST_CROWD) - 0.4).abs() < 1e-6);
+        assert!((bits(&TEST_CROWD) - root_04).abs() < 1e-6);
         assert!((bits(&TEST_TRAFFIC) - 0.6).abs() < 1e-6);
+
+        // Scales >= 1.0 leave crowd_cap at 1.0 and pass crowd through linearly.
+        state.set_crowd(Some(1.5));
+        assert!((bits(&TEST_CROWD_CAP) - 1.0).abs() < 1e-6);
+        assert!((bits(&TEST_CROWD) - 1.5).abs() < 1e-6);
     }
 }

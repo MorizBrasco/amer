@@ -210,9 +210,25 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Count of transient D3D12 driver refusals already scheduled for retry.
+    retry_count: AtomicU8,
+    /// Monotonic `host::now_ms()` timestamp before which a transient-refused
+    /// pipeline stays unqueued in backoff (`0` = no active backoff).
+    retry_after_ms: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+}
+
+/// Maximum number of bounded retries after a transient D3D12 driver PSO refusal
+/// (total attempts = `1 + MAX_DRIVER_RETRIES`) before marking permanently refused.
+const MAX_DRIVER_RETRIES: u8 = 4;
+
+/// Exponential backoff delay in milliseconds for retry attempt `attempt` (`0..MAX_DRIVER_RETRIES`):
+/// `1000, 2000, 4000, 8000` ms.
+const fn driver_retry_delay_ms(attempt: u8) -> u64 {
+    let shift = if attempt > 3 { 3 } else { attempt };
+    1_000_u64 << (shift as u32)
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -246,6 +262,8 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            retry_count: AtomicU8::new(0),
+            retry_after_ms: AtomicU64::new(0),
             base: None,
         }
     }
@@ -267,6 +285,8 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            retry_count: AtomicU8::new(0),
+            retry_after_ms: AtomicU64::new(0),
             base: Some(base.clone()),
         }
     }
@@ -408,6 +428,15 @@ impl Pending {
             done.notify_all();
             return;
         };
+        if made.is_none() && super::host::take_transient_driver_refusal() && self.schedule_driver_retry() {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+            return;
+        }
+        if made.is_some() {
+            self.retry_after_ms.store(0, Ordering::Release);
+        }
         if made.is_none() || !self.release_if_unasked(keep_resident) {
             if world && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
@@ -473,6 +502,38 @@ impl Pending {
 
     pub(super) fn needs_blob_only(&self, keep_resident: bool) -> bool {
         !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX
+    }
+
+    /// True while this pipeline is cooling down after a transient driver refusal.
+    #[inline]
+    fn in_driver_backoff(&self, now_ms: u64) -> bool {
+        let until = self.retry_after_ms.load(Ordering::Acquire);
+        until != 0 && now_ms < until
+    }
+
+    /// Re-arms this pipeline for a future retry after a transient driver refusal
+    /// up to [`MAX_DRIVER_RETRIES`] times. Returns `false` once retries are exhausted.
+    fn schedule_driver_retry(&self) -> bool {
+        let attempt = self.retry_count.fetch_add(1, Ordering::AcqRel);
+        if attempt >= MAX_DRIVER_RETRIES {
+            self.retry_after_ms.store(0, Ordering::Release);
+            return false;
+        }
+        let delay_ms = driver_retry_delay_ms(attempt);
+        let until = crate::host::now_ms().saturating_add(delay_ms);
+        {
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            self.retry_after_ms.store(until, Ordering::Release);
+            self.queue_state.store(NOT_QUEUED, Ordering::Release);
+        }
+        tracing::warn!(
+            pipeline = %self.key,
+            attempt = attempt + 1,
+            max_retries = MAX_DRIVER_RETRIES,
+            delay_ms,
+            "pipeline: driver refused PSO; scheduled bounded backoff retry"
+        );
+        true
     }
 
     /// Whether it is a compute pipeline.
@@ -1135,6 +1196,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     }
     if let Some(hp) = p.made.get_resident() {
         return Some(hp);
+    }
+    if p.in_driver_backoff(crate::host::now_ms()) {
+        return None;
     }
     if !p.made.is_resolved() {
         start(p, REQUESTED);
@@ -1817,7 +1881,7 @@ fn until_made(p: &Pending, left: Duration) {
     loop {
         boost_maker(p);
         let held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if p.made.is_resolved() {
+        if p.made.is_resolved() || p.in_driver_backoff(crate::host::now_ms()) {
             break;
         }
         let rest = left.saturating_sub(started.elapsed());
@@ -4478,5 +4542,28 @@ mod lru_eviction_tests {
         assert_eq!(custom.vram_pressure_pct, 0);
         // With vram_pressure_pct == 0, high-water mark alone governs eviction.
         assert_eq!(custom.evict_budget(1050, CALM_VRAM), 8);
+    }
+
+    #[test]
+    fn driver_retry_backoff_doubles_and_stops_at_retry_limit() {
+        assert_eq!(super::driver_retry_delay_ms(0), 1_000);
+        assert_eq!(super::driver_retry_delay_ms(1), 2_000);
+        assert_eq!(super::driver_retry_delay_ms(2), 4_000);
+        assert_eq!(super::driver_retry_delay_ms(3), 8_000);
+        assert_eq!(super::driver_retry_delay_ms(9), 8_000);
+
+        let p = super::Pending::new(Vec::new(), None);
+        assert!(!p.in_driver_backoff(0));
+        for _ in 0..super::MAX_DRIVER_RETRIES {
+            assert!(p.schedule_driver_retry());
+            assert_eq!(p.queue_state.load(std::sync::atomic::Ordering::Acquire), super::NOT_QUEUED);
+            let until = p.retry_after_ms.load(std::sync::atomic::Ordering::Acquire);
+            assert!(until > 0);
+            assert!(p.in_driver_backoff(until - 1));
+            assert!(!p.in_driver_backoff(until));
+        }
+        // Exhausting retries clears backoff so caller marks the slot permanently refused.
+        assert!(!p.schedule_driver_retry());
+        assert_eq!(p.retry_after_ms.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 }

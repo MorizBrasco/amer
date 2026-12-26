@@ -2346,12 +2346,16 @@ fn clear_pooled_rt_enabled() -> bool {
 }
 
 /// Whether title entry `r` on host texture `texture` takes it out of the
-/// undefined layout with the discard flag straight into a layout the title
-/// only reads it in, on a render target placed in an alias pool's heap
-/// (`crate::poolheap::pooled`).
+/// undefined layout with the discard flag straight into a read-only layout or
+/// unordered access, on a render target placed in an alias pool's heap
+/// (`crate::poolheap::pooled`). Compute passes that only overwrite hit pixels
+/// (e.g. water reflection ray misses) expect discarded texels to read as zero
+/// rather than stale alias-pool memory.
 fn zeroes(r: &TextureRecord, texture: &ID3D12Resource) -> bool {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    if !clear_pooled_rt_enabled() || !discarded_into_read(r.layout, r.flags) {
+    if !clear_pooled_rt_enabled()
+        || !(discarded_into_read(r.layout, r.flags) || discarded_into_uav(r.layout, r.flags))
+    {
         return false;
     }
     // SAFETY: a plain query on a live resource.
@@ -2369,6 +2373,14 @@ fn discarded_into_read(layout: [u32; 2], flags: u32) -> bool {
         && flags & 1 != 0
         && layout[1] != LAYOUT_UNDEFINED
         && !written_layout(layout[1])
+}
+
+/// An entry from the undefined layout, with the discard flag, into unordered
+/// access ([`zeroes`]).
+fn discarded_into_uav(layout: [u32; 2], flags: u32) -> bool {
+    layout[0] == LAYOUT_UNDEFINED
+        && flags & 1 != 0
+        && matches!(layout[1], LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS)
 }
 
 /// A typeless format (`DXGI_FORMAT_*_TYPELESS`), which a render target view
@@ -3163,6 +3175,11 @@ mod tests {
         }
         assert!(!discarded_into_read([LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE], 1));
         assert!(!discarded_into_read([LAYOUT_SHADER_RESOURCE, u], 1));
+        assert!(discarded_into_uav([u, LAYOUT_UNORDERED_ACCESS], 1));
+        assert!(discarded_into_uav([u, LAYOUT_DIRECT_UNORDERED_ACCESS], 1));
+        assert!(!discarded_into_uav([u, LAYOUT_UNORDERED_ACCESS], 0));
+        assert!(!discarded_into_uav([u, LAYOUT_RENDER_TARGET], 1));
+        assert!(!discarded_into_uav([LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS], 1));
         assert_eq!((SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET), (0x40, 0x8));
     }
 

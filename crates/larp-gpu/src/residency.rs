@@ -12,11 +12,13 @@
 //! Microsoft's D3D12 guidance because it is not guaranteed on all systems):
 //!
 //! - [`Priority::Critical`] (`D3D12_RESIDENCY_PRIORITY_HIGH`, `0xA001_0000`):
-//!   committed render targets, depth-stencil textures and depth twins, frame
-//!   generation and sharpening surfaces, and card-local buffer heaps (`heaps::Kind::Card`).
+//!   committed render targets, depth-stencil textures and depth twins,
+//!   committed unordered-access textures and shader-writable card buffers,
+//!   ray-tracing buffers, frame generation and sharpening surfaces, card-local
+//!   buffer heaps (`heaps::Kind::Card`), and CPU-visible VRAM (`GPU_UPLOAD` /
+//!   NVAPI CVV) allocations.
 //! - [`Priority::Elevated`] (`0x9000_0000`, midpoint between `NORMAL` and `HIGH`):
-//!   committed unordered-access textures, shader-writable card buffers, and
-//!   CPU-visible VRAM (`GPU_UPLOAD` / NVAPI CVV) allocations.
+//!   reserved intermediate tier strictly above WDDM `NORMAL` and below `HIGH`.
 //! - *(Untouched WDDM default `NORMAL`, `0x7800_0000`)*: read-only streamed and
 //!   sampled textures, so WDDM trims cold streamed textures before hot targets.
 //! - [`Priority::Low`] (`D3D12_RESIDENCY_PRIORITY_LOW`, `0x5000_0000`):
@@ -48,8 +50,8 @@ pub(crate) enum Priority {
     /// Render targets, depth-stencil buffers, frame-gen/sharpening surfaces,
     /// and card-local buffer heaps (`D3D12_RESIDENCY_PRIORITY_HIGH`).
     Critical,
-    /// Shader-writable UAV textures, card UAV buffers, and CPU-visible VRAM
-    /// buffers (strictly above WDDM `NORMAL`, below `Critical`).
+    /// Reserved intermediate tier strictly above WDDM `NORMAL` and below `Critical`.
+    #[allow(dead_code)]
     Elevated,
     /// System-memory upload, read-back, and shared staging allocations
     /// (`D3D12_RESIDENCY_PRIORITY_LOW`).
@@ -117,10 +119,8 @@ pub(crate) const fn for_texture_flags(flags: u32) -> Option<Priority> {
     const ALLOW_RENDER_TARGET: u32 = 1;
     const ALLOW_DEPTH_STENCIL: u32 = 2;
     const ALLOW_UNORDERED_ACCESS: u32 = 4;
-    if flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL) != 0 {
+    if flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS) != 0 {
         Some(Priority::Critical)
-    } else if flags & ALLOW_UNORDERED_ACCESS != 0 {
-        Some(Priority::Elevated)
     } else {
         None
     }
@@ -262,13 +262,12 @@ mod tests {
         assert_eq!(for_texture_flags(0), None);
         // Deny-shader-resource (0x8) without RT/DS/UAV -> untouched NORMAL.
         assert_eq!(for_texture_flags(0x8), None);
-        // Render target, depth-stencil, or combined with UAV -> Critical.
+        // Render target, depth-stencil, or compute UAV texture -> Critical.
         assert_eq!(for_texture_flags(0x1), Some(Priority::Critical));
         assert_eq!(for_texture_flags(0x2), Some(Priority::Critical));
+        assert_eq!(for_texture_flags(0x4), Some(Priority::Critical));
         assert_eq!(for_texture_flags(0x1 | 0x4), Some(Priority::Critical));
         assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
-        // Compute UAV-only texture -> Elevated.
-        assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
     }
 
     #[test]

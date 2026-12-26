@@ -20656,9 +20656,9 @@ impl Host {
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &reported_heap, b);
                     if let Some(heap) = &placed_heap {
-                        crate::residency::set_heap(&self.device, heap, crate::residency::Priority::Elevated);
+                        crate::residency::set_heap(&self.device, heap, crate::residency::Priority::Critical);
                     } else {
-                        crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
+                        crate::residency::set_resource(&self.device, b, crate::residency::Priority::Critical);
                     }
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
@@ -20714,7 +20714,7 @@ impl Host {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         crate::hostmem::heap(pool, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Critical);
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }
@@ -20811,7 +20811,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Critical);
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -20866,7 +20866,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Critical);
                 note_buffer("unordered access (enhanced)", b, size);
             }),
             Err(e) => {
@@ -20919,7 +20919,7 @@ impl Host {
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
-                        crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
+                        crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Critical);
                         note_buffer("unordered access", buffer, size);
                     }
                 })
@@ -20993,7 +20993,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Critical);
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -21284,6 +21284,13 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         }
         return true;
     }
+    if message == windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGING
+        && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
+        && lparam != 0
+    {
+        enforce_borderless_bounds(HWND(hwnd), lparam);
+        return false;
+    }
     if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
         let topmost = WINDOWED
             .lock()
@@ -21383,6 +21390,49 @@ impl Borderless {
     }
 }
 
+/// Computes `[x, y, width, height]` for a borderless window covering `monitor`,
+/// trimming 1 px vertically only when `short` keeps DWM in Composed Flip.
+fn borderless_rect(monitor: windows::Win32::Foundation::RECT, short: bool) -> [i32; 4] {
+    let w = (monitor.right - monitor.left).max(0);
+    let raw_h = (monitor.bottom - monitor.top).max(0);
+    let h = if short { raw_h.saturating_sub(1) } else { raw_h };
+    [monitor.left, monitor.top, w, h]
+}
+
+/// Prevents the title from shrinking a borderless fullscreen window back down
+/// to its internal render resolution (e.g. 720p/900p on a 1080p display) by
+/// clamping incoming `WM_WINDOWPOSCHANGING` geometry to the monitor bounds.
+fn enforce_borderless_bounds(hwnd: HWND, lparam: isize) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS};
+    let short = {
+        let guard = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(w) = guard.as_ref().filter(|w| w.hwnd == hwnd.0 as usize) else {
+            return;
+        };
+        w.topmost
+    };
+    // SAFETY: `lparam` is a valid mutable `WINDOWPOS` pointer for the duration
+    // of `WM_WINDOWPOSCHANGING` on the window's own thread.
+    unsafe {
+        let pos = &mut *(lparam as *mut WINDOWPOS);
+        if pos.flags.contains(SWP_NOMOVE | SWP_NOSIZE) {
+            return;
+        }
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+            return;
+        }
+        let [x, y, cx, cy] = borderless_rect(monitor.rcMonitor, short);
+        if [pos.x, pos.y, pos.cx, pos.cy] != [x, y, cx, cy] {
+            pos.x = x;
+            pos.y = y;
+            pos.cx = cx;
+            pos.cy = cy;
+        }
+    }
+}
+
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
@@ -21440,22 +21490,18 @@ fn switch_borderless(hwnd: HWND) {
             wine: on_wine(),
         }
         .stays_short();
-        let borderless_h = if short {
-            (m.bottom - m.top).saturating_sub(1)
-        } else {
-            m.bottom - m.top
-        };
-        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
+        let [bx, by, bw, bh] = borderless_rect(m, short);
+        // When `bh` is 1 px shorter than the monitor to stay in DWM Composed Flip,
         // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
         // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
         let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
         let _ = SetWindowPos(
             hwnd,
             Some(z_after),
-            m.left,
-            m.top,
-            m.right - m.left,
-            borderless_h,
+            bx,
+            by,
+            bw,
+            bh,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
@@ -21523,6 +21569,13 @@ mod alt_enter_tests {
         assert_eq!(to_windowed, 1);
         assert_eq!(after_failure, 1, "a failed switch reports the unchanged (windowed) mode");
         assert_eq!(unregistered, 0);
+    }
+
+    #[test]
+    fn borderless_rect_covers_monitor_and_honors_composed_trim() {
+        let mon = windows::Win32::Foundation::RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        assert_eq!(super::borderless_rect(mon, false), [-1920, 0, 1920, 1080]);
+        assert_eq!(super::borderless_rect(mon, true), [-1920, 0, 1920, 1079]);
     }
 }
 

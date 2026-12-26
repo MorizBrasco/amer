@@ -1266,6 +1266,19 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+thread_local! {
+    /// Set when the current thread's most recent `HostPipeline::build` failed
+    /// due to a D3D12 driver/device refusal (root signature or PSO creation
+    /// `Err`) rather than an untranslatable shader or unsupported stage.
+    static TRANSIENT_DRIVER_REFUSAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns and clears whether the last `HostPipeline::new` on this thread ended
+/// in a D3D12 driver refusal eligible for bounded backoff retry.
+pub(super) fn take_transient_driver_refusal() -> bool {
+    TRANSIENT_DRIVER_REFUSAL.replace(false)
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -1275,6 +1288,7 @@ impl HostPipeline {
     }
 
     fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool, fallback: bool) -> Option<HostPipeline> {
+        TRANSIENT_DRIVER_REFUSAL.set(false);
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -1439,6 +1453,7 @@ impl HostPipeline {
                 return Self::build(shaders, g, quad, true);
             }
             Err(e) => {
+                TRANSIENT_DRIVER_REFUSAL.set(true);
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
@@ -1503,6 +1518,7 @@ impl HostPipeline {
                     return Self::build(shaders, g, quad, true);
                 }
                 Err(e) => {
+                    TRANSIENT_DRIVER_REFUSAL.set(true);
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
                     return None;
@@ -1587,6 +1603,7 @@ impl HostPipeline {
                     return Self::build(shaders, Some(g), quad, true);
                 }
                 Err(e) => {
+                    TRANSIENT_DRIVER_REFUSAL.set(true);
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
                     return None;
@@ -1747,6 +1764,7 @@ impl HostPipeline {
                 return Self::build(shaders, Some(g), quad, true);
             }
             Fallback::Refused(e) => {
+                TRANSIENT_DRIVER_REFUSAL.set(true);
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
                 return None;

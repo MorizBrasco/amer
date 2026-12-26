@@ -641,6 +641,7 @@ fn committed_buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str)
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
+            crate::residency::set_resource(&host.device, b, crate::residency::Priority::Critical);
             crate::host::note_buffer(what, b, size);
         }),
         Err(e) => {
