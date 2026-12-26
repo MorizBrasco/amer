@@ -1124,7 +1124,25 @@ impl View {
             _ => None,
         }
     }
+
+    /// The depth+UAV texture object this unordered view names, if its colour
+    /// twin has not been materialized yet (`crate::resource::twin_waits`): the
+    /// slot stays as a matching null UAV until the first UAV barrier or draw
+    /// actually uses the twin, saving ~150-175 MiB of unused shadow-map twins.
+    fn waiting_twin(&self) -> Option<usize> {
+        match *self {
+            View::Unordered(r, _, _) if crate::resource::twin_waits(r as This) => Some(r),
+            _ => None,
+        }
+    }
 }
+
+/// Title slots (their handles) written with a `View::Unordered` of a depth+UAV
+/// texture whose colour twin has not been materialized yet. Remade immediately
+/// when `resource::ensure_twin` allocates the twin on first `LAYOUT_UNORDERED_ACCESS`
+/// barrier (`twin_made`), and cleaned up on resource release (`forget`).
+static TWIN_WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Title slots (their handles) written with a view of a texture object
 /// that had no host copy then, by texture. A title texture gets its host
@@ -1234,6 +1252,51 @@ fn wait_for(resource: usize, handle: u64) {
     }
 }
 
+/// Registers `handle` as waiting for the deferred depth twin of `resource`.
+/// Returns `true` if the twin is still unmaterialized (caller should keep the
+/// slot as a matching null UAV), or `false` if another thread materialized the
+/// twin concurrently (caller already holds the slot's stripe lock and should
+/// create the real host UAV immediately without deadlocking).
+fn wait_for_twin(resource: usize, handle: u64) -> bool {
+    {
+        let mut waiting = TWIN_WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = waiting.entry(resource).or_default();
+        if !slots.contains(&handle) {
+            slots.push(handle);
+        }
+    }
+    if crate::resource::twin_waits(resource as This) {
+        return true;
+    }
+    let mut waiting = TWIN_WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slots) = waiting.get_mut(&resource) {
+        slots.retain(|&h| h != handle);
+        if slots.is_empty() {
+            waiting.remove(&resource);
+        }
+    }
+    false
+}
+
+/// Remakes every deferred UAV descriptor slot that was waiting for the depth
+/// twin of `resource`, synchronously right after `resource::ensure_twin`
+/// publishes the twin (outside `make_lock`).
+pub(crate) fn twin_made(resource: usize) {
+    let handles = TWIN_WAITING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&resource);
+    for handle in handles.into_iter().flatten() {
+        let Some((heap, index)) = shader_slot(handle) else {
+            continue;
+        };
+        let same = matches!(view(handle), Some(View::Unordered(r, _, _)) if r == resource);
+        if same && let Some(Some(host)) = heap.host.get() {
+            host.remake(index, handle, host::By::Draw);
+        }
+    }
+}
+
 /// Makes the host slots that waited for a texture's host copy, for the
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.
@@ -1263,8 +1326,10 @@ pub(crate) fn make_waiting() {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
                 _ => false,
             };
+            // Use `By::Drain` so creating a depth texture's host copy for a DSV
+            // does not eagerly defeat deferred depth-twin creation for its UAV slots.
             if same && let Some(Some(host)) = heap.host.get() {
-                host.mirror(index, handle, true);
+                host.mirror_by(index, handle, host::By::Drain);
             }
         }
     }
@@ -1550,6 +1615,10 @@ pub(crate) fn entry_at(handle: u64) -> Option<u32> {
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     WAITING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&resource);
+    TWIN_WAITING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);

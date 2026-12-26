@@ -1217,6 +1217,27 @@ fn ask_render_scale(o: &Opt) {
 /// # Safety
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
+/// Adaptive `texture_upgrades_a_frame` (`+0x560`) when the user leaves
+/// `texture_upgrades_a_frame` at `default` (`None`):
+/// - `texture_detail = 2 levels down` (`drop >= 2`) -> `20` (1/16 mip size, 4x faster pop-in)
+/// - `texture_detail = 1 level down` (`drop == 1`) -> `10` (1/4 mip size, 2x faster pop-in)
+/// - `texture_detail = full` (`drop == 0`) -> `None` (preserve title default `5`)
+/// Any explicit user or environment override of `texture_upgrades_a_frame` always wins.
+pub(super) const fn auto_texture_upgrades_for_drop(drop: u32) -> Option<f64> {
+    match drop {
+        0 => None,
+        1 => Some(10.0),
+        _ => Some(20.0),
+    }
+}
+
+fn current_texture_drop(opts: &[Opt]) -> u32 {
+    opts.iter()
+        .find(|o| o.def.target == Target::TextureDetail)
+        .and_then(|o| o.written())
+        .map_or(0, |v| v.max(0.0) as u32)
+}
+
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
@@ -1234,12 +1255,15 @@ pub unsafe fn applying(block: *mut u8) {
         std::env::var("LARP_VOL_RAYMARCH_LOW").as_deref(),
         Ok("1" | "on" | "true" | "yes")
     );
+    let tex_drop = current_texture_drop(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
         let eff_written = if extreme_tune && o.def.key == "object_detail_distance" {
             Some(0.60)
         } else if alpha_trans_low && o.def.key == "alpha_transmission" {
             Some(0.0)
+        } else if o.def.key == "texture_upgrades_a_frame" {
+            o.written().or_else(|| auto_texture_upgrades_for_drop(tex_drop))
         } else {
             o.written()
         };
@@ -1387,6 +1411,7 @@ pub unsafe fn asking(manager: usize) {
     unsafe {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
+    let tex_drop = current_texture_drop(&s.opts);
     let mut given = Vec::new();
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
@@ -1396,8 +1421,16 @@ pub unsafe fn asking(manager: usize) {
         if o.def.key == "scaling_mode" {
             ask_render_scale(o);
         }
+        let eff = o
+            .written()
+            .or_else(|| {
+                (o.def.key == "texture_upgrades_a_frame")
+                    .then(|| auto_texture_upgrades_for_drop(tex_drop))
+                    .flatten()
+            })
+            .or(o.title);
         if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = eff
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -1584,6 +1617,61 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var(VAR) };
         got
+    }
+
+    #[test]
+    fn auto_texture_upgrades_scales_with_texture_detail_and_preserves_full() {
+        assert_eq!(super::auto_texture_upgrades_for_drop(0), None);
+        assert_eq!(super::auto_texture_upgrades_for_drop(1), Some(10.0));
+        assert_eq!(super::auto_texture_upgrades_for_drop(2), Some(20.0));
+        assert_eq!(super::auto_texture_upgrades_for_drop(3), Some(20.0));
+
+        let td = SETTINGS
+            .iter()
+            .find(|s| s.target == Target::TextureDetail)
+            .expect("texture_detail exists");
+        let up = SETTINGS
+            .iter()
+            .find(|s| s.key == "texture_upgrades_a_frame")
+            .expect("texture_upgrades_a_frame exists");
+        let idx_drop = |want: f64| td.choices.iter().position(|c| (c.value - want).abs() < 1e-6);
+        let idx_up = |want: f64| up.choices.iter().position(|c| (c.value - want).abs() < 1e-6);
+
+        let run = |td_pick: Pick, up_pick: Pick| {
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let block = copy.as_mut_ptr().cast::<u8>();
+            *state() = Some(State {
+                path: PathBuf::new(),
+                file: file::File::parse(""),
+                opts: vec![
+                    Opt { def: td, wanted: td_pick, running: td_pick, queued: None, title: None, env: None },
+                    Opt { def: up, wanted: up_pick, running: up_pick, queued: None, title: None, env: None },
+                ],
+                menu: menu::Menu::default(),
+                manager: None,
+                live: false,
+                applied: false,
+            });
+            // SAFETY: local aligned block, single test thread.
+            let after = unsafe {
+                put(block, up.target, 5.0);
+                applying(block);
+                get(block, up.target)
+            };
+            let title = state().take().and_then(|s| s.opts[1].title);
+            (after, title)
+        };
+
+        // Full textures + default upgrades -> untouched title default (5).
+        assert_eq!(run(None, None), (Some(5.0), Some(5.0)));
+        assert_eq!(run(idx_drop(0.0), None), (Some(5.0), Some(5.0)));
+        // 1 level down + default upgrades -> 10 (title default 5 still captured).
+        assert_eq!(run(idx_drop(1.0), None), (Some(10.0), Some(5.0)));
+        // 2 levels down + default upgrades -> 20 (title default 5 still captured).
+        assert_eq!(run(idx_drop(2.0), None), (Some(20.0), Some(5.0)));
+        // Explicit user override always wins even at 2 levels down.
+        assert_eq!(run(idx_drop(2.0), idx_up(5.0)), (Some(5.0), Some(5.0)));
+        assert_eq!(run(idx_drop(2.0), idx_up(40.0)), (Some(40.0), Some(5.0)));
     }
 
     #[test]

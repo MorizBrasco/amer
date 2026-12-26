@@ -13091,6 +13091,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                list.twins_submitted(this_submission);
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -14284,6 +14285,19 @@ impl HostList {
         }
     }
 
+    /// Marks every depth twin referenced by this command list as submitted in
+    /// `submission` and wakes any evicted twin via async `EnqueueMakeResident`
+    /// before `async_residency::execute` submits the list to the GPU queue.
+    fn twins_submitted(&self, submission: u64) {
+        if self.dirty_fields.load(Ordering::Relaxed) & DIRTY_TWINS == 0 {
+            return;
+        }
+        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        for twin in twins.values() {
+            twin.note_submitted(submission);
+        }
+    }
+
     /// The host layout `copy` is in at this point of the list's recording:
     /// the layouts the lists submitted so far left it in
     /// ([`crate::resource::HostTexture::layouts`]) with this list's own
@@ -14388,6 +14402,7 @@ impl HostList {
     /// The list's commands name the twin of a depth texture (a view of it,
     /// a copy): held until the list is reset, whatever the title releases.
     pub(crate) fn holds_twin(&self, twin: &std::sync::Arc<crate::resource::Twin>) {
+        twin.touch();
         self.mark_dirty(DIRTY_TWINS);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
     }
@@ -17370,6 +17385,7 @@ impl Meter {
         crate::hostmem::second();
         crate::placedrt::second();
         crate::keptagain::second();
+        crate::resource::twins_second();
         crate::corepolicy::sweep_second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -17535,9 +17551,10 @@ impl Meter {
             );
             tracing::debug!(
                 "depth textures with unordered access, so far: {du0} made, bound as depth {du1} times, cleared as depth \
-                 {du2} times, unordered views refused {du3} times; depth twins: {} alive, {} depth textures left without \
-                 one; per frame: twin copies {twin_to_depth:.1} into depth textures and {twin_to_colour:.1} into twins, \
-                 depth planes drawn from their twins {planes:.1}; depth planes not given back to a twin, so far: {}",
+                 {du2} times, unordered views refused {du3} times; depth twins: {} alive ({ev_cur} evicted, {ev_tot} \
+                 evicts, {ev_woke} wakes), {} depth textures left without one; per frame: twin copies \
+                 {twin_to_depth:.1} into depth textures and {twin_to_colour:.1} into twins, depth planes drawn from \
+                 their twins {planes:.1}; depth planes not given back to a twin, so far: {}",
                 crate::resource::TWINS[0].load(Ordering::Relaxed),
                 crate::resource::TWINS[1].load(Ordering::Relaxed),
                 crate::resource::PLANES[1].load(Ordering::Relaxed),
@@ -17545,6 +17562,9 @@ impl Meter {
                 du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
+                ev_cur = crate::resource::TWINS_EVICT_STATS[2].load(Ordering::Relaxed),
+                ev_tot = crate::resource::TWINS_EVICT_STATS[0].load(Ordering::Relaxed),
+                ev_woke = crate::resource::TWINS_EVICT_STATS[1].load(Ordering::Relaxed),
             );
             // Of every second since the last line, not the last one alone.
             let (fps, ms, [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect], busy) =
@@ -20655,10 +20675,11 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &reported_heap, b);
+                    let uav_prio = crate::residency::uav_priority();
                     if let Some(heap) = &placed_heap {
-                        crate::residency::set_heap(&self.device, heap, crate::residency::Priority::Critical);
+                        crate::residency::set_heap(&self.device, heap, uav_prio);
                     } else {
-                        crate::residency::set_resource(&self.device, b, crate::residency::Priority::Critical);
+                        crate::residency::set_resource(&self.device, b, uav_prio);
                     }
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
@@ -20714,7 +20735,7 @@ impl Host {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         crate::hostmem::heap(pool, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Critical);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::uav_priority());
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }
@@ -20811,7 +20832,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Critical);
+                crate::residency::set_resource(&self.device, b, crate::residency::uav_priority());
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -20866,7 +20887,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Critical);
+                crate::residency::set_resource(&self.device, b, crate::residency::uav_priority());
                 note_buffer("unordered access (enhanced)", b, size);
             }),
             Err(e) => {
@@ -20919,7 +20940,7 @@ impl Host {
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
-                        crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Critical);
+                        crate::residency::set_resource(&self.device, buffer, crate::residency::uav_priority());
                         note_buffer("unordered access", buffer, size);
                     }
                 })
@@ -20993,7 +21014,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Critical);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::uav_priority());
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))

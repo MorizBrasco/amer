@@ -1938,7 +1938,13 @@ impl HostHeap {
                     super::stated_late(texture);
                 }
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            let twin_deferred = if !for_draw && waiting.is_none() && !view.is_buffer() {
+                view.waiting_twin()
+                    .is_some_and(|twin_res| super::wait_for_twin(twin_res, handle))
+            } else {
+                false
+            };
+            let later = !for_draw && (view.is_buffer() || waiting.is_some() || twin_deferred);
             self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -3700,19 +3706,19 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none.
             let twin = crate::resource::twin_resource(resource)
-                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
+                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?, false)))
                 // A view of the depth plane of a texture with a stencil
                 // plane: of that plane's own twin.
                 .or_else(|| {
                     let twin = crate::resource::twin_plane_resource(resource)?;
-                    Some((twin, twin_uav(twin, desc.as_ref())?))
+                    Some((twin, twin_uav(twin, desc.as_ref())?, true))
                 });
-            let texture = match twin {
-                Some((twin, view)) => {
+            let (texture, twin_plane) = match twin {
+                Some((twin, view, is_plane)) => {
                     desc = Some(view);
-                    twin
+                    (twin, Some(is_plane))
                 }
-                None => texture,
+                None => (texture, None),
             };
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
                 return None;
@@ -3721,6 +3727,12 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 && !in_texture(texture, &view_words(d), 2, true)
             {
                 return None;
+            }
+            if let Some(is_plane) = twin_plane {
+                crate::resource::note_twin_uav_created(resource, is_plane);
+                // Ensure any async paging on a re-awakened twin completes before
+                // publishing a live descriptor visible to earlier command lists.
+                crate::async_residency::settle(texture);
             }
             // SAFETY: a live texture and a slot of our heap.
             unsafe {

@@ -2112,7 +2112,18 @@ impl Store {
     /// [`Store::drop_oldest`]'s): how many. Notifies [`keptagain::Guard`] so
     /// compaction drops never leave stale protected entries behind and rapid
     /// re-requests earn SLRU protection cleanly.
+    #[allow(dead_code)]
     fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
+        self.drop_where_above(frame, 0, which)
+    }
+
+    /// Like [`Store::drop_where`], but stops dropping kept textures once
+    /// `self.kept_bytes` reaches or falls below `floor` so sparse-heap
+    /// compaction never erodes the active 4/6 GB kept-texture working set.
+    fn drop_where_above(&mut self, frame: u64, floor: u64, which: impl Fn(&Stored) -> bool) -> u64 {
+        if self.kept_bytes <= floor {
+            return 0;
+        }
         let picked: Vec<u64> = self
             .kept
             .iter()
@@ -2123,6 +2134,9 @@ impl Store {
         let now = if again_on && !picked.is_empty() { crate::keptagain::now_ms() } else { 0 };
         let mut dropped = 0;
         for since in picked {
+            if self.kept_bytes <= floor {
+                break;
+            }
             if let Some(name) = self.kept.remove(&since) {
                 if self.drop_named(frame, name).is_some() {
                     if again_on {
@@ -2764,11 +2778,17 @@ fn compact(m: &mut Mips, cooled: &HashSet<u64>) -> Option<Vec<Group>> {
         }
     }
     // Only drop kept textures from the top `COMPACT_DROP_HEAPS` emptiest,
-    // uncooled, unblocked sparse heaps that can genuinely empty and return to D3D12.
+    // uncooled, unblocked sparse heaps that can genuinely empty and return to
+    // D3D12, while honoring the active 4/6 GB kept-texture floor so compaction
+    // cannot erode the working set down to 0 MB under constant 4 GB pressure.
     let drop_heaps = select_compact_drop_heaps(&active_sparse, &blocked_heaps, COMPACT_DROP_HEAPS);
     if !drop_heaps.is_empty() {
         let frame = crate::frame::current();
-        let dropped = m.store.drop_where(frame, |s| drop_heaps.contains(&s.hosted.heap()));
+        let floor = crate::cardmem::figures().map_or(0, |f| {
+            let dedicated = crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory());
+            kept_floor_for(kept_floor(), m.store.limit, dedicated, f.used, f.target(), f.budget)
+        });
+        let dropped = m.store.drop_where_above(frame, floor, |s| drop_heaps.contains(&s.hosted.heap()));
         COMPACTED[2].fetch_add(dropped, Relaxed);
     }
     let mut order: Vec<Group> = candidates

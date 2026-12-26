@@ -228,10 +228,11 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 const AUTO_FLOOR: u64 = 2880 << 20;
 /// The least pool budget [`auto_stream_budget`] lowers the title's to on
 /// `<= 4 GiB` cards (`physical < 5 GiB`, typical WDDM budget ~3.3 GiB):
-/// matches the proven v6.0.1 `2,880 MiB` floor so RAGE9 does not hit pager
-/// refusal storms or phone/map/autosave streaming stalls on 4 GB cards while
-/// `OVAT 1A`'s raw-VRAM brake protects against WDDM over-budget paging.
-const AUTO_FLOOR_4GB: u64 = 2880 << 20;
+/// `3,072 MiB` (~77% of the console's 3,977 MiB) prevents RAGE9 pager refusal
+/// storms and phone/map/autosave stalls on 4 GB cards where `OVAT 1A`'s
+/// raw-VRAM brake keeps elastic growth paused, while still leaving ~905 MiB
+/// below the title's own budget so RAGE9's fit trims off-camera assets.
+const AUTO_FLOOR_4GB: u64 = 3072 << 20;
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.

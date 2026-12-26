@@ -914,11 +914,19 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         }
         When::Start(why) => format!("at the next start ({why})"),
     };
+    if def.target == Target::TextureDetail && s.live {
+        if let Some(u) = s.opts.iter_mut().find(|u| u.def.key == "texture_upgrades_a_frame")
+            && u.written().is_none()
+        {
+            u.queued = Some(None);
+            QUEUED.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",
         def.key,
         was,
-        opt.text(to)
+        s.opts[o].text(to)
     );
 }
 

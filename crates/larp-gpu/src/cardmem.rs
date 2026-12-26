@@ -637,7 +637,6 @@ pub(crate) fn over_target() -> bool {
 /// Whether raw local VRAM use is within `128 MiB` of the WDDM budget
 /// (`f.used + 128 MiB > f.budget`). Tighter than [`over_target`] so cold
 /// residency demotion only engages under genuine cliff pressure.
-#[allow(dead_code)]
 pub(crate) fn near_budget() -> bool {
     figures().is_some_and(|f| f.budget > 0 && f.used.saturating_add(128 << 20) > f.budget)
 }
@@ -651,13 +650,12 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
-/// Card-copy placement ceiling: `78%` of budget on `<= 4 GiB` cards
-/// (`dedicated < 5 GiB`, near v6.0.1's `80%`) so hot vertex/index/CBV copies
-/// remain in local VRAM instead of spilling prematurely over PCIe; `80%` on
-/// `>= 6 GiB` cards.
+/// Card-copy placement ceiling: `68%` of budget on `<= 4 GiB` cards
+/// (`dedicated < 5 GiB`) so early world-load buffer `Copies` leave ~330 MiB
+/// more local VRAM headroom for streamed textures; `80%` on `>= 6 GiB` cards.
 pub(crate) fn may_place_limit(budget: u64, dedicated: u64) -> u64 {
     if dedicated > 0 && dedicated < CARD_4GB_UNDER {
-        budget / 100 * 78
+        budget / 100 * 68
     } else {
         budget / 10 * 8
     }
@@ -1186,8 +1184,8 @@ mod tests {
         assert_eq!(f4_tight.reserve_for(4 << 30), RESERVE_LEAST_4GB);
         assert_eq!(f4_tight.reserve_for(6 << 30), RESERVE_LEAST);
 
-        // may_place_limit: 78% on 4 GiB, 80% on 6 GiB+ and unknown (0).
-        assert_eq!(may_place_limit(3350 << 20, 4 << 30), (3350 << 20) / 100 * 78);
+        // may_place_limit: 68% on 4 GiB, 80% on 6 GiB+ and unknown (0).
+        assert_eq!(may_place_limit(3350 << 20, 4 << 30), (3350 << 20) / 100 * 68);
         assert_eq!(may_place_limit(5152 << 20, 6 << 30), (5152 << 20) / 10 * 8);
         assert_eq!(may_place_limit(5152 << 20, 0), (5152 << 20) / 10 * 8);
     }

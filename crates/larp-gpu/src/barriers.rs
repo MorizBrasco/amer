@@ -180,6 +180,13 @@ const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
 const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
+
+/// Whether Enhanced Barrier `layout` is an unordered-access layout (common or
+/// direct-queue).
+#[inline]
+pub(crate) const fn is_uav_layout(layout: u32) -> bool {
+    matches!(layout, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS)
+}
 const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
 const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
 const LAYOUT_DIRECT_COPY_DEST: u32 = 23;
@@ -1234,28 +1241,47 @@ impl Read {
             }
         };
         let [from, to] = r.layout;
+        let from_uav = is_uav_layout(from);
+        let to_uav = is_uav_layout(to);
         // Lazily materialize a depth texture's UAV colour twin only when an
-        // enhanced barrier actually enters or leaves UNORDERED_ACCESS (#2420).
-        if depth_unordered && (from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS)
-            && let Some(twin) = twin.or_else(|| crate::resource::ensure_twin(resource))
-        {
-            // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: emit scoped Enhanced Texture barriers on
-            // the twin resource(s) directly whenever the twin was created with
-            // Enhanced Barriers (`twin.enhanced`), instead of degrading to a
-            // global pipeline barrier.
-            if twin.enhanced {
-                self.take_twin(&twin, r.sync, r.access);
-            } else {
-                self.take(Global { sync: r.sync, access: r.access });
-            }
-            if to == LAYOUT_UNORDERED_ACCESS
-                && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
-                && r.flags & 1 == 0
-            {
-                self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+        // enhanced barrier actually enters UNORDERED_ACCESS (#2420 / V-Gold 1b),
+        // or touch an already-materialized twin leaving UNORDERED_ACCESS.
+        if depth_unordered {
+            if from_uav || to_uav {
+                if let Some(twin) = if to_uav {
+                    twin.or_else(|| crate::resource::ensure_twin(resource))
+                } else {
+                    twin
+                } {
+                    twin.note_barrier_layout(to_uav, r.sub);
+                    let will_twin_in = to_uav
+                        && !from_uav
+                        && from != LAYOUT_UNDEFINED
+                        && r.flags & 1 == 0;
+                    // Honour D3D12_TEXTURE_BARRIER_FLAG_DISCARD (bit 0) on twin_out too.
+                    let will_twin_out = !will_twin_in
+                        && from_uav
+                        && !to_uav
+                        && to != LAYOUT_UNDEFINED
+                        && r.flags & 1 == 0;
+                    if twin.enhanced {
+                        let can_copy = !(twin.through.is_some() && r.sub != WHOLE);
+                        let need_colour = twin.has_colour_uav() && !(can_copy && (will_twin_in || will_twin_out));
+                        let need_plane = twin.has_plane_uav() && !(can_copy && will_twin_out);
+                        if need_colour || need_plane {
+                            self.take_twin_planes(&twin, r.sync, r.access, need_colour, need_plane);
+                        }
+                    } else {
+                        self.take(Global { sync: r.sync, access: r.access });
+                    }
+                    if will_twin_in {
+                        self.twins.push((true, at, twin, r.sub));
+                    } else if will_twin_out {
+                        self.twins.push((false, at, twin, r.sub));
+                    }
+                }
+            } else if let Some(twin) = twin.as_ref() {
+                twin.note_barrier_layout(false, r.sub);
             }
         }
         if self.direct && zeroes(r, &copy.texture) {
@@ -1339,9 +1365,15 @@ impl Read {
         });
     }
 
-    /// Scoped Enhanced Texture barrier on `twin.colour` (and `twin.plane` if
-    /// present) replacing the legacy global barrier for `depth_and_unordered`.
-    fn take_twin(&mut self, twin: &std::sync::Arc<crate::resource::Twin>, sync: [u32; 2], access: [u32; 2]) {
+    /// Scoped Enhanced Texture barrier on selected `twin` planes (`colour` / `plane`).
+    fn take_twin_planes(
+        &mut self,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        sync: [u32; 2],
+        access: [u32; 2],
+        colour: bool,
+        plane: bool,
+    ) {
         let g = Global { sync, access };
         if !g.known() {
             #[cfg(feature = "diagnostics")]
@@ -1362,9 +1394,13 @@ impl Read {
         if !self.twin_holds.iter().any(|held| std::sync::Arc::ptr_eq(held, twin)) {
             self.twin_holds.push(twin.clone());
         }
-        self.push_twin_barrier(twin.colour.texture.as_raw(), [s0, s1], [a0, a1]);
-        if let Some(plane) = &twin.plane {
-            self.push_twin_barrier(plane.texture.as_raw(), [s0, s1], [a0, a1]);
+        if colour {
+            self.push_twin_barrier(twin.colour.texture.as_raw(), [s0, s1], [a0, a1]);
+        }
+        if plane
+            && let Some(p) = &twin.plane
+        {
+            self.push_twin_barrier(p.texture.as_raw(), [s0, s1], [a0, a1]);
         }
     }
 

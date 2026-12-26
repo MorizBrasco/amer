@@ -391,6 +391,39 @@ pub(crate) struct Twin {
     /// must therefore use purely Enhanced Texture barriers instead of legacy
     /// `ResourceBarrier`.
     pub(crate) enhanced: bool,
+    /// Last 1-second tick ([`TWIN_TICK`]) when this twin was accessed by the
+    /// renderer; cold twins untouched for [`TWIN_IDLE_SECS`] are demoted to
+    /// `Priority::Low`, and twins idle for [`TWIN_EVICT_IDLE_SECS`] outside
+    /// `LAYOUT_UNORDERED_ACCESS` with completed GPU submissions are explicitly
+    /// evicted via `ID3D12Device::Evict` until their next UAV barrier or submit.
+    last_tick: std::sync::atomic::AtomicU64,
+    /// Monotonic host submission number (`host::started() + 1` at record time,
+    /// `this_submission` at `Host::send`) last known to reference this twin.
+    /// Eviction only fires once `last_submission <= host::finished()`.
+    last_submission: std::sync::atomic::AtomicU64,
+    /// Residency state: `0` = resident Critical, `1` = demoted Low, `2` = evicted.
+    residency_state: std::sync::atomic::AtomicU8,
+    /// Flattened subresource shape `[mips, slices, planes]` of the parent depth
+    /// texture, for exact per-slice UAV-layout bitmask tracking.
+    shape: [u32; 3],
+    /// Bitmask of flattened subresources (`0..63`, bit 63 = overflow) currently
+    /// in `LAYOUT_UNORDERED_ACCESS` / `LAYOUT_DIRECT_UNORDERED_ACCESS`.
+    uav_mask: std::sync::atomic::AtomicU64,
+    /// Number of times this twin has been evicted; caps at [`TWIN_MAX_EVICTS`]
+    /// to prevent thrashing periodically reused twins.
+    evict_count: std::sync::atomic::AtomicU32,
+    /// Per-twin mutex serializing rare cold demotion/eviction and wake paths
+    /// (fast hot path stays 100% lock-free).
+    wake_lock: std::sync::Mutex<()>,
+    /// Per-plane UAV creation latches (`[0]` = `colour`, `[1]` = `plane`),
+    /// set strictly after a valid host UAV is created on that plane
+    /// (`descriptor/host.rs`). Avoids copying or running `record_plane_pass`
+    /// for planes that no shader ever bound as a UAV.
+    uav_used: [std::sync::atomic::AtomicBool; 2],
+    /// Conservative one-shot latch for `twin_in`: lets the very first
+    /// `DEPTH -> UAV` copy run when neither plane has a UAV yet (in case a
+    /// title creates a UAV lazily on frame 0), then skips unused copies.
+    in_checked: std::sync::atomic::AtomicBool,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -400,10 +433,204 @@ pub(crate) struct Twin {
     asked: [std::sync::atomic::AtomicBool; 2],
 }
 
+/// Monotonic 1-second tick counter driving active-set depth-twin demotion/eviction.
+static TWIN_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Seconds a depth twin must sit untouched before demotion to `Priority::Low`.
+const TWIN_IDLE_SECS: u64 = 3;
+/// Seconds a depth twin outside `LAYOUT_UNORDERED_ACCESS` with zero in-flight
+/// references must sit untouched before explicit `ID3D12Device::Evict`.
+const TWIN_EVICT_IDLE_SECS: u64 = 30;
+/// Maximum evictions per twin lifetime before pinning against thrashing.
+const TWIN_MAX_EVICTS: u32 = 3;
+const TWIN_STATE_CRITICAL: u8 = 0;
+const TWIN_STATE_DEMOTED: u8 = 1;
+const TWIN_STATE_EVICTED: u8 = 2;
+/// Weak registry of live depth twins for periodic cold-twin residency sweep.
+static LIVE_TWINS: std::sync::Mutex<Vec<std::sync::Weak<Twin>>> = std::sync::Mutex::new(Vec::new());
+/// Counters: `[evicted_total, woken_total, currently_evicted]`.
+pub(crate) static TWINS_EVICT_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether depth-texture UAV twin creation is deferred until the first actual
+/// `LAYOUT_UNORDERED_ACCESS` barrier or draw-time UAV bind (`LARP_DEFER_DEPTH_TWINS`,
+/// default ON; set `0|off|false|no` to revert to eager UAV-view allocation).
+pub(crate) fn defer_depth_twins_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DEFER_DEPTH_TWINS")
+            .ok()
+            .map(|v| {
+                let s = v.trim();
+                !(s == "0"
+                    || s.eq_ignore_ascii_case("off")
+                    || s.eq_ignore_ascii_case("false")
+                    || s.eq_ignore_ascii_case("no"))
+            })
+            .unwrap_or(true);
+        tracing::info!(on, "resource: true deferred depth-twin creation (LARP_DEFER_DEPTH_TWINS)");
+        on
+    })
+}
+
+/// Whether `this` is a depth+UAV texture whose colour twin has not been
+/// materialized yet and can safely stay deferred until its first UAV barrier
+/// (or draw-time bind). Textures created directly in a UAV layout do not wait.
+pub(crate) fn twin_waits(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !defer_depth_twins_enabled() || this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    r.desc.dimension != BUFFER
+        && r.desc.flags & 6 == 6
+        && !r.host.twin_refused.load(Relaxed)
+        && r.host.twin.get().is_none()
+        && !crate::barriers::is_uav_layout(r.host.layout)
+}
+
+/// Computes the updated UAV subresource bitmask for a texture of `shape`
+/// (`[mips, slices, planes]`) undergoing a barrier covering `sub`.
+/// Bits `0..63` map flattened subresources `0..63`; bit `63` is a conservative
+/// sticky overflow flag for textures with `>= 63` subresources (cleared only on
+/// a whole-resource non-UAV barrier).
+fn update_uav_mask(current: u64, shape: [u32; 3], to_uav: bool, sub: [u32; 6]) -> u64 {
+    const OVERFLOW_BIT: u64 = 1u64 << 63;
+    let total = shape[0]
+        .saturating_mul(shape[1])
+        .saturating_mul(shape[2]);
+    let whole = sub == crate::barriers::WHOLE || (sub[1] == 0 && sub[0] == u32::MAX);
+    if whole {
+        if !to_uav {
+            return 0;
+        }
+        let low = if total >= 63 {
+            !OVERFLOW_BIT
+        } else {
+            (1u64 << total) - 1
+        };
+        return if total >= 63 { low | OVERFLOW_BIT } else { low };
+    }
+    let mut mask = 0u64;
+    let limit = total.min(63);
+    for s in 0..limit {
+        if crate::barriers::subresource_in_range(shape, sub, s) {
+            mask |= 1u64 << s;
+        }
+    }
+    if to_uav {
+        let mut out = current | mask;
+        if total >= 63 {
+            out |= OVERFLOW_BIT;
+        }
+        out
+    } else {
+        current & !mask
+    }
+}
+
 impl Twin {
+    fn collect_resources(&self) -> Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+        let mut resources = Vec::with_capacity(3);
+        resources.push(self.colour.texture.clone());
+        if let Some(plane) = self.plane.as_ref() {
+            resources.push(plane.texture.clone());
+        }
+        if let Some(through) = self.through.as_ref() {
+            resources.push(through.clone());
+        }
+        resources
+    }
+
+    /// Records active use of this twin (lock-free fast path) and restores it
+    /// to local VRAM (preferring async `EnqueueMakeResident` when evicted) if
+    /// it was previously demoted or evicted while cold.
+    #[inline]
+    pub(crate) fn touch(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        self.last_tick.store(TWIN_TICK.load(Relaxed), Relaxed);
+        self.last_submission
+            .fetch_max(crate::host::started().saturating_add(1), Release);
+        if self.residency_state.load(Acquire) == TWIN_STATE_CRITICAL {
+            return;
+        }
+        self.wake_from_cold(false);
+    }
+
+    /// Called right before `Host::send` submits a command list referencing this
+    /// twin: refreshes idle timestamp, wakes an evicted twin via async
+    /// `EnqueueMakeResident` (gated before `ExecuteCommandLists`), and records
+    /// `submission` so eviction waits until `host::finished() >= submission`.
+    #[inline]
+    pub(crate) fn note_submitted(&self, submission: u64) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        self.last_tick.store(TWIN_TICK.load(Relaxed), Relaxed);
+        self.last_submission.fetch_max(submission, Release);
+        if self.residency_state.load(Acquire) == TWIN_STATE_CRITICAL {
+            return;
+        }
+        self.wake_from_cold(false);
+    }
+
+    /// Synchronous variant of [`Twin::touch`] used before writing a live UAV
+    /// descriptor so an evicted twin is resident before the descriptor becomes
+    /// visible to any in-flight command list.
+    #[inline]
+    pub(crate) fn touch_sync(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        self.last_tick.store(TWIN_TICK.load(Relaxed), Relaxed);
+        self.last_submission
+            .fetch_max(crate::host::started().saturating_add(1), Release);
+        if self.residency_state.load(Acquire) == TWIN_STATE_CRITICAL {
+            return;
+        }
+        self.wake_from_cold(true);
+    }
+
+    /// Updates per-subresource UAV-layout tracking on any barrier touching the
+    /// parent depth texture. Multi-slice shadow maps (e.g. 512x512x6 cubes)
+    /// clear their UAV bitmask cleanly once every slice leaves UAV layout.
+    #[inline]
+    pub(crate) fn note_barrier_layout(&self, to_uav: bool, sub: [u32; 6]) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let _ = self.uav_mask.fetch_update(AcqRel, Acquire, |cur| {
+            let next = update_uav_mask(cur, self.shape, to_uav, sub);
+            Some(next)
+        });
+        if to_uav {
+            self.touch();
+        }
+    }
+
+    #[cold]
+    fn wake_from_cold(&self, sync: bool) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let _guard = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.residency_state.load(Acquire);
+        if state == TWIN_STATE_CRITICAL {
+            return;
+        }
+        if let Some(host) = crate::host::host_if_initialized() {
+            let resources = self.collect_resources();
+            match state {
+                TWIN_STATE_DEMOTED => {
+                    crate::residency::repin_resident(&host.device, &resources);
+                }
+                TWIN_STATE_EVICTED => {
+                    crate::residency::wake_evicted_resources(&host.device, &resources, sync);
+                    self.evict_count.fetch_add(1, Relaxed);
+                    TWINS_EVICT_STATS[1].fetch_add(1, Relaxed);
+                    TWINS_EVICT_STATS[2].fetch_sub(1, Relaxed);
+                }
+                _ => {}
+            }
+        }
+        self.residency_state.store(TWIN_STATE_CRITICAL, Release);
+    }
+
     /// Marks this twin's colour (and optional plane) textures as referenced by
     /// a UAV barrier for diagnostics census reporting.
     pub(crate) fn note_uav(&self) {
+        self.touch();
         #[cfg(feature = "diagnostics")]
         {
             self.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -412,11 +639,188 @@ impl Twin {
             }
         }
     }
+
+    /// Records that a real host UAV was created on `self.colour`.
+    #[inline]
+    pub(crate) fn note_colour_uav(&self) {
+        self.touch();
+        self.uav_used[0].store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(feature = "diagnostics")]
+        self.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Records that a real host UAV was created on `self.plane`.
+    #[inline]
+    pub(crate) fn note_plane_uav(&self) {
+        self.touch();
+        if self.plane.is_some() {
+            self.uav_used[1].store(true, std::sync::atomic::Ordering::Release);
+            #[cfg(feature = "diagnostics")]
+            self.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Whether any shader UAV has been created on `self.colour`.
+    #[inline]
+    pub(crate) fn has_colour_uav(&self) -> bool {
+        self.uav_used[0].load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether any shader UAV has been created on `self.plane`.
+    #[inline]
+    pub(crate) fn has_plane_uav(&self) -> bool {
+        self.plane.is_some() && self.uav_used[1].load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether `twin_in` should copy `depth -> colour`: always true once a
+    /// colour UAV exists, skipped immediately if only `plane` has a UAV, and
+    /// conservatively allowed once on frame 0 before skipping unused twins.
+    #[inline]
+    pub(crate) fn should_copy_in(&self) -> bool {
+        if self.has_colour_uav() {
+            return true;
+        }
+        if self.has_plane_uav() {
+            return false;
+        }
+        !self.in_checked.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
+/// Periodic 1-second sweep (called from `host.rs`): prunes dropped twins,
+/// demotes cold depth twins idle for `>= TWIN_IDLE_SECS` to `Priority::Low`,
+/// and explicitly evicts cold twins idle for `>= TWIN_EVICT_IDLE_SECS` outside
+/// `LAYOUT_UNORDERED_ACCESS` once their last GPU submission has finished.
+pub(crate) fn twins_second() {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let now = TWIN_TICK.fetch_add(1, Relaxed) + 1;
+    let demote = crate::residency::should_demote_cold_twins();
+    let evict = crate::residency::should_evict_cold_twins();
+    let finished = crate::host::finished();
+    let mut skip_idle = 0u64;
+    let mut skip_in_uav = 0u64;
+    let mut skip_inflight = 0u64;
+    let mut skip_pinned = 0u64;
+    let (to_demote, to_evict): (Vec<std::sync::Arc<Twin>>, Vec<std::sync::Arc<Twin>>) = {
+        let Ok(mut list) = LIVE_TWINS.try_lock() else { return };
+        let mut cold_demote = Vec::new();
+        let mut cold_evict = Vec::new();
+        list.retain(|weak| {
+            let Some(twin) = weak.upgrade() else { return false };
+            let idle = now.saturating_sub(twin.last_tick.load(Relaxed));
+            let state = twin.residency_state.load(Acquire);
+            if evict && state != TWIN_STATE_EVICTED {
+                if idle < TWIN_EVICT_IDLE_SECS {
+                    skip_idle += 1;
+                    if demote && state == TWIN_STATE_CRITICAL && idle >= TWIN_IDLE_SECS {
+                        cold_demote.push(twin);
+                    }
+                } else if twin.uav_mask.load(Acquire) != 0 {
+                    skip_in_uav += 1;
+                    if demote && state == TWIN_STATE_CRITICAL {
+                        cold_demote.push(twin);
+                    }
+                } else if twin.last_submission.load(Acquire) > finished {
+                    skip_inflight += 1;
+                } else if twin.evict_count.load(Relaxed) >= TWIN_MAX_EVICTS {
+                    skip_pinned += 1;
+                    if demote && state == TWIN_STATE_CRITICAL {
+                        cold_demote.push(twin);
+                    }
+                } else {
+                    cold_evict.push(twin);
+                }
+            } else if demote && state == TWIN_STATE_CRITICAL && idle >= TWIN_IDLE_SECS {
+                cold_demote.push(twin);
+            }
+            true
+        });
+        (cold_demote, cold_evict)
+    };
+    let Some(host) = crate::host::host_if_initialized() else {
+        return;
+    };
+    if !to_demote.is_empty() {
+        let mut demoted_twins = Vec::with_capacity(to_demote.len());
+        let mut resources = Vec::with_capacity(to_demote.len() * 3);
+        for twin in &to_demote {
+            let Ok(_guard) = twin.wake_lock.try_lock() else { continue };
+            let idle = now.saturating_sub(twin.last_tick.load(Relaxed));
+            if twin.residency_state.load(Acquire) == TWIN_STATE_CRITICAL && idle >= TWIN_IDLE_SECS {
+                twin.residency_state.store(TWIN_STATE_DEMOTED, Release);
+                resources.extend(twin.collect_resources());
+                demoted_twins.push(twin);
+            }
+        }
+        if !resources.is_empty() {
+            crate::residency::set_resources_batch(&host.device, &resources, crate::residency::Priority::Low);
+            let mut reawoken = Vec::new();
+            for twin in demoted_twins {
+                if twin.residency_state.load(Acquire) == TWIN_STATE_CRITICAL {
+                    reawoken.extend(twin.collect_resources());
+                }
+            }
+            if !reawoken.is_empty() {
+                crate::residency::set_resources_batch(&host.device, &reawoken, crate::residency::Priority::Critical);
+            }
+        }
+    }
+    let mut evicted_now = 0u64;
+    let finished_now = crate::host::finished();
+    for twin in to_evict {
+        let Ok(_guard) = twin.wake_lock.try_lock() else { continue };
+        let idle = now.saturating_sub(twin.last_tick.load(Relaxed));
+        if twin.residency_state.load(Acquire) == TWIN_STATE_EVICTED
+            || idle < TWIN_EVICT_IDLE_SECS
+            || twin.uav_mask.load(Acquire) != 0
+            || twin.last_submission.load(Acquire) > finished_now
+            || twin.evict_count.load(Relaxed) >= TWIN_MAX_EVICTS
+        {
+            continue;
+        }
+        let resources = twin.collect_resources();
+        if crate::residency::evict_resources(&host.device, &resources) {
+            twin.residency_state.store(TWIN_STATE_EVICTED, Release);
+            TWINS_EVICT_STATS[0].fetch_add(1, Relaxed);
+            TWINS_EVICT_STATS[2].fetch_add(1, Relaxed);
+            evicted_now += 1;
+        }
+    }
+    let alive = TWINS[0].load(Relaxed);
+    if evicted_now > 0 {
+        tracing::info!(
+            alive,
+            evicted_now,
+            evicted_cur = TWINS_EVICT_STATS[2].load(Relaxed),
+            evicted_total = TWINS_EVICT_STATS[0].load(Relaxed),
+            woken_total = TWINS_EVICT_STATS[1].load(Relaxed),
+            skip_idle,
+            skip_in_uav,
+            skip_inflight,
+            skip_pinned,
+            "depth twins: evicted cold idle twins from local VRAM"
+        );
+    } else if alive > 0 && now.is_multiple_of(60) {
+        tracing::info!(
+            alive,
+            evicted_cur = TWINS_EVICT_STATS[2].load(Relaxed),
+            evicted_total = TWINS_EVICT_STATS[0].load(Relaxed),
+            woken_total = TWINS_EVICT_STATS[1].load(Relaxed),
+            skip_idle,
+            skip_in_uav,
+            skip_inflight,
+            skip_pinned,
+            "depth twins: residency status"
+        );
+    }
 }
 
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if self.residency_state.load(std::sync::atomic::Ordering::Relaxed) == TWIN_STATE_EVICTED {
+            TWINS_EVICT_STATS[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -450,27 +854,37 @@ pub(crate) fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
         return None;
     }
     if let Some(twin) = r.host.twin.get() {
+        twin.touch();
         return Some(twin.clone());
     }
     // Ensure the host depth texture itself exists first.
     let (host, _) = hosted(this, true)?;
-    let _guard = r.host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(twin) = r.host.twin.get() {
-        return Some(twin.clone());
-    }
-    if r.host.twin_refused.load(Relaxed) {
-        return None;
-    }
-    match twin_texture(&r.desc, &host.texture) {
-        Some(twin) => {
-            let _ = r.host.twin.set(twin.clone());
-            Some(twin)
+    let created = {
+        let _guard = r.host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(twin) = r.host.twin.get() {
+            twin.touch();
+            return Some(twin.clone());
         }
-        None => {
-            r.host.twin_refused.store(true, Relaxed);
-            None
+        if r.host.twin_refused.load(Relaxed) {
+            return None;
         }
-    }
+        let initial_in_uav = crate::barriers::is_uav_layout(r.host.layout);
+        match twin_texture(&r.desc, &host.texture, initial_in_uav) {
+            Some(twin) => {
+                let _ = r.host.twin.set(twin.clone());
+                twin
+            }
+            None => {
+                r.host.twin_refused.store(true, Relaxed);
+                return None;
+            }
+        }
+    };
+    // Remake any UAV descriptor slots that deferred waiting for this twin
+    // outside `make_lock` so `has_colour_uav()` / `has_plane_uav()` are already
+    // populated before `barriers.rs` records `twins_in` / `twins_out`.
+    crate::descriptor::twin_made(this as usize);
+    Some(created)
 }
 
 /// The twin's texture, for the unordered access views of `this`.
@@ -481,8 +895,7 @@ pub(crate) fn twin_resource<'a>(
         return None;
     }
     let twin = ensure_twin(this)?;
-    #[cfg(feature = "diagnostics")]
-    twin.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+    twin.touch_sync();
     // SAFETY: as in `host_resource`: the twin lives as long as the host
     // copy, which a depth texture keeps until the title releases it.
     Some(unsafe { &*std::ptr::from_ref(&twin.colour.texture) })
@@ -497,14 +910,27 @@ pub(crate) fn twin_plane_resource<'a>(
         return None;
     }
     let twin = ensure_twin(this)?;
-    #[cfg(feature = "diagnostics")]
-    if twin.plane.is_some() {
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
-    }
+    twin.touch_sync();
     // SAFETY: as in `twin_resource`.
     twin.plane
         .as_ref()
         .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+}
+
+/// Marks the colour or depth-plane twin of `this` as having a real host UAV
+/// created on it (called strictly after `twin_uav`, `fits`, and `in_texture`
+/// validate the view in `descriptor/host.rs`).
+pub(crate) fn note_twin_uav_created(this: This, plane: bool) {
+    if this.is_null() {
+        return;
+    }
+    if let Some((_, Some(twin))) = host_side(this) {
+        if plane {
+            twin.note_plane_uav();
+        } else {
+            twin.note_colour_uav();
+        }
+    }
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -518,6 +944,7 @@ pub(crate) fn twin_plane_resource<'a>(
 fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    initial_in_uav: bool,
 ) -> Option<std::sync::Arc<Twin>> {
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -675,15 +1102,41 @@ fn twin_texture(
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
-    Some(std::sync::Arc::new(Twin {
+    let mips = mip_count(desc).max(1) as u32;
+    let slices = if desc.dimension == TEXTURE_3D {
+        1
+    } else {
+        u32::from(desc.depth_or_array_size).max(1)
+    };
+    let planes = if stencil { 2 } else { 1 };
+    let shape = [mips, slices, planes];
+    let initial_mask = if initial_in_uav {
+        update_uav_mask(0, shape, true, crate::barriers::WHOLE)
+    } else {
+        0
+    };
+    let twin = std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         through_rows,
         plane,
         enhanced,
+        last_tick: std::sync::atomic::AtomicU64::new(TWIN_TICK.load(Relaxed)),
+        last_submission: std::sync::atomic::AtomicU64::new(crate::host::started().saturating_add(1)),
+        residency_state: std::sync::atomic::AtomicU8::new(TWIN_STATE_CRITICAL),
+        shape,
+        uav_mask: std::sync::atomic::AtomicU64::new(initial_mask),
+        evict_count: std::sync::atomic::AtomicU32::new(0),
+        wake_lock: std::sync::Mutex::new(()),
+        uav_used: Default::default(),
+        in_checked: std::sync::atomic::AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
-    }))
+    });
+    if let Ok(mut list) = LIVE_TWINS.lock() {
+        list.push(std::sync::Arc::downgrade(&twin));
+    }
+    Some(twin)
 }
 
 /// The typeless format of a format's family (itself if it has none).
@@ -4732,5 +5185,45 @@ mod resource_desc1_tests {
         mark_readback(out);
         assert!(resource(out).host.readback.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(resource_release(out), 0);
+    }
+
+    #[test]
+    fn twin_uav_mask_tracks_cube_slices_and_overflow_safely() {
+        // 512x512x6 cube shadow map: 1 mip, 6 slices, 1 plane.
+        let cube = [1u32, 6, 1];
+        let mut mask = 0u64;
+        for slice in 0..6 {
+            mask = update_uav_mask(mask, cube, true, [0, 1, slice, 1, 0, 1]);
+        }
+        assert_eq!(mask, 0b11_1111);
+        // Clearing 5 of 6 slices keeps mask non-zero (eviction blocked!).
+        for slice in 0..5 {
+            mask = update_uav_mask(mask, cube, false, [0, 1, slice, 1, 0, 1]);
+        }
+        assert_eq!(mask, 0b10_0000);
+        // Clearing the final slice yields 0 (eviction safe!).
+        mask = update_uav_mask(mask, cube, false, [0, 1, 5, 1, 0, 1]);
+        assert_eq!(mask, 0);
+
+        // WHOLE enter -> WHOLE exit clears completely.
+        mask = update_uav_mask(0, cube, true, crate::barriers::WHOLE);
+        assert_eq!(mask, 0b11_1111);
+        mask = update_uav_mask(mask, cube, false, crate::barriers::WHOLE);
+        assert_eq!(mask, 0);
+
+        // Single-subresource flattened index encoding (`sub[1] == 0`).
+        mask = update_uav_mask(0, cube, true, [3, 0, 0, 0, 0, 0]);
+        assert_eq!(mask, 1u64 << 3);
+        mask = update_uav_mask(mask, cube, false, [3, 0, 0, 0, 0, 0]);
+        assert_eq!(mask, 0);
+
+        // >= 63 subresources sets conservative overflow bit 63 until WHOLE exit.
+        let huge = [1u32, 128, 1];
+        let mut hmask = update_uav_mask(0, huge, true, [0, 1, 0, 1, 0, 1]);
+        assert_ne!(hmask & (1u64 << 63), 0);
+        hmask = update_uav_mask(hmask, huge, false, [0, 1, 0, 1, 0, 1]);
+        assert_ne!(hmask & (1u64 << 63), 0);
+        hmask = update_uav_mask(hmask, huge, false, crate::barriers::WHOLE);
+        assert_eq!(hmask, 0);
     }
 }

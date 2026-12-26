@@ -49,9 +49,9 @@ const LARGEST: u64 = 1 << 20;
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive (`>= 6 GiB`).
 const SLACK: u64 = 64 << 20;
-/// Moderate slab slack on `<= 4 GiB` cards (`dedicated < 5 GiB`) to avoid
-/// `chunks_moved` / `slab_heaps` thrashing while saving 32 MiB vs `>= 6 GiB`.
-const SLACK_4GB: u64 = 32 << 20;
+/// Tight slab slack on `<= 4 GiB` cards (`dedicated < 5 GiB`) to return 16 MiB
+/// of idle buffer slab headroom back to streamed textures (saving 48 MiB vs `>= 6 GiB`).
+const SLACK_4GB: u64 = 16 << 20;
 
 fn slack_for(dedicated: u64) -> u64 {
     if dedicated != 0 && dedicated < crate::cardmem::CARD_4GB_UNDER {
