@@ -358,13 +358,33 @@ fn snapshot_process_threads(pid: u32) -> Option<Vec<u32>> {
     Some(live)
 }
 
+/// Non-hybrid CPU affinity pinning (`LARP_COREPOLICY_NONHYBRID=1`, default OFF).
+/// Keeping homogeneous CPUs (e.g. AMD Ryzen) unrestricted matches `v6.1.0` and
+/// avoids starving driver background threads on non-hybrid architectures.
+fn non_hybrid_pin_enabled() -> bool {
+    std::env::var("LARP_COREPOLICY_NONHYBRID")
+        .ok()
+        .map(|v| {
+            let s = v.trim();
+            s == "1"
+                || s.eq_ignore_ascii_case("on")
+                || s.eq_ignore_ascii_case("true")
+                || s.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false)
+}
+
 fn worker_loop() {
     // SAFETY: pseudo-handle for this background worker thread.
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
     let topo = topology();
-    let non_hybrid_bg = if topo.is_hybrid { 0 } else { non_hybrid_background_mask(topo.all_mask) };
+    let non_hybrid_bg = if topo.is_hybrid || !non_hybrid_pin_enabled() {
+        0
+    } else {
+        non_hybrid_background_mask(topo.all_mask)
+    };
     let pid = unsafe { GetCurrentProcessId() };
     let mut seen: HashSet<u32> = HashSet::new();
     let mut unnamed_once: HashSet<u32> = HashSet::new();

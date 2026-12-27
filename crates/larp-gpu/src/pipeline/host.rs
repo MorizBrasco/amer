@@ -2148,9 +2148,11 @@ fn bindings_as(
         };
         let t = &translated.host;
         let hash_u64 = u64::from_str_radix(&shader.hash, 16).ok();
+        let rt_missed = larp_shader::emit::sites::missed();
         let has_native_rtas = t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s));
         let native_heap_views = hash_u64.is_some_and(larp_shader::emit::sites::heap_views);
-        let walks_listed = !has_native_rtas
+        let walks_listed = !rt_missed
+            && !has_native_rtas
             && !native_heap_views
             && hash_u64.is_some_and(larp_shader::emit::sites::listed);
         let mut stage = Stage {
@@ -2161,8 +2163,9 @@ fn bindings_as(
             root_uavs: Vec::new(),
             nvapi_extn_param: None,
             walks_listed,
-            heap_structures: (!stage_fallback && crate::shader_replace::heap_structures(&shader.hash))
-                || (!walks_listed && native_heap_views && larp_shader::emit::sites::host_ray_queries()),
+            heap_structures: !rt_missed
+                && ((!stage_fallback && crate::shader_replace::heap_structures(&shader.hash))
+                    || (!walks_listed && native_heap_views && larp_shader::emit::sites::host_ray_queries())),
             quad,
             lists,
             fallback: stage_fallback,

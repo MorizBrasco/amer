@@ -1254,6 +1254,13 @@ impl Read {
                     twin
                 } {
                     twin.note_barrier_layout(to_uav, r.sub);
+                    // Always pin the twin onto this command list's `twin_holds`
+                    // (even on UNDEFINED/DISCARD or non-enhanced global barrier
+                    // paths) so `HostList::twins_submitted` records its exact
+                    // submission fence.
+                    if !self.twin_holds.iter().any(|held| std::sync::Arc::ptr_eq(held, &twin)) {
+                        self.twin_holds.push(twin.clone());
+                    }
                     let will_twin_in = to_uav
                         && !from_uav
                         && from != LAYOUT_UNDEFINED
