@@ -451,23 +451,31 @@ static LIVE_TWINS: std::sync::Mutex<Vec<std::sync::Weak<Twin>>> = std::sync::Mut
 pub(crate) static TWINS_EVICT_STATS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Parses `LARP_DEFER_DEPTH_TWINS`: defaults to **OFF** (eager depth-twin
+/// allocation, matching `v6.1.0` for maximum cross-GPU/driver safety); set
+/// `1|on|true|yes` to opt into deferred twin creation.
+fn parse_defer_depth_twins(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(s)
+            if s == "1"
+                || s.eq_ignore_ascii_case("on")
+                || s.eq_ignore_ascii_case("true")
+                || s.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Whether depth-texture UAV twin creation is deferred until the first actual
 /// `LAYOUT_UNORDERED_ACCESS` barrier or draw-time UAV bind (`LARP_DEFER_DEPTH_TWINS`,
-/// default ON; set `0|off|false|no` to revert to eager UAV-view allocation).
+/// default OFF; set `1|on|true|yes` to opt in).
 pub(crate) fn defer_depth_twins_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_DEFER_DEPTH_TWINS")
-            .ok()
-            .map(|v| {
-                let s = v.trim();
-                !(s == "0"
-                    || s.eq_ignore_ascii_case("off")
-                    || s.eq_ignore_ascii_case("false")
-                    || s.eq_ignore_ascii_case("no"))
-            })
-            .unwrap_or(true);
-        tracing::info!(on, "resource: true deferred depth-twin creation (LARP_DEFER_DEPTH_TWINS)");
+        let on = parse_defer_depth_twins(std::env::var("LARP_DEFER_DEPTH_TWINS").ok().as_deref());
+        tracing::info!(on, "resource: deferred depth-twin creation (LARP_DEFER_DEPTH_TWINS)");
         on
     })
 }
@@ -712,12 +720,12 @@ pub(crate) fn twins_second() {
             if evict && state != TWIN_STATE_EVICTED {
                 if idle < TWIN_EVICT_IDLE_SECS {
                     skip_idle += 1;
-                    if demote && state == TWIN_STATE_CRITICAL && idle >= TWIN_IDLE_SECS {
+                    if demote && state == TWIN_STATE_CRITICAL && idle >= TWIN_IDLE_SECS && twin.last_submission.load(Acquire) <= finished {
                         cold_demote.push(twin);
                     }
                 } else if twin.uav_mask.load(Acquire) != 0 {
                     skip_in_uav += 1;
-                    if demote && state == TWIN_STATE_CRITICAL {
+                    if demote && state == TWIN_STATE_CRITICAL && twin.last_submission.load(Acquire) <= finished {
                         cold_demote.push(twin);
                     }
                 } else if twin.last_submission.load(Acquire) > finished {
@@ -727,10 +735,14 @@ pub(crate) fn twins_second() {
                     if demote && state == TWIN_STATE_CRITICAL {
                         cold_demote.push(twin);
                     }
+                } else if state == TWIN_STATE_CRITICAL {
+                    // Demote first so concurrent `touch()`/`note_submitted()` callers
+                    // serialize through `wake_lock` before any opt-in `Evict` fires.
+                    cold_demote.push(twin);
                 } else {
                     cold_evict.push(twin);
                 }
-            } else if demote && state == TWIN_STATE_CRITICAL && idle >= TWIN_IDLE_SECS {
+            } else if demote && state == TWIN_STATE_CRITICAL && idle >= TWIN_IDLE_SECS && twin.last_submission.load(Acquire) <= finished {
                 cold_demote.push(twin);
             }
             true
@@ -770,7 +782,7 @@ pub(crate) fn twins_second() {
     for twin in to_evict {
         let Ok(_guard) = twin.wake_lock.try_lock() else { continue };
         let idle = now.saturating_sub(twin.last_tick.load(Relaxed));
-        if twin.residency_state.load(Acquire) == TWIN_STATE_EVICTED
+        if twin.residency_state.load(Acquire) != TWIN_STATE_DEMOTED
             || idle < TWIN_EVICT_IDLE_SECS
             || twin.uav_mask.load(Acquire) != 0
             || twin.last_submission.load(Acquire) > finished_now
@@ -5225,5 +5237,17 @@ mod resource_desc1_tests {
         assert_ne!(hmask & (1u64 << 63), 0);
         hmask = update_uav_mask(hmask, huge, false, crate::barriers::WHOLE);
         assert_eq!(hmask, 0);
+    }
+
+    #[test]
+    fn defer_depth_twins_defaults_off_unless_opted_in() {
+        assert!(!parse_defer_depth_twins(None));
+        assert!(!parse_defer_depth_twins(Some("")));
+        assert!(!parse_defer_depth_twins(Some("0")));
+        assert!(!parse_defer_depth_twins(Some("off")));
+        assert!(parse_defer_depth_twins(Some("1")));
+        assert!(parse_defer_depth_twins(Some("on")));
+        assert!(parse_defer_depth_twins(Some("TRUE")));
+        assert!(parse_defer_depth_twins(Some(" yes ")));
     }
 }

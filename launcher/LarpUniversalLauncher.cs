@@ -31,8 +31,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Moriz Brasco / AMER")]
 [assembly: AssemblyProduct("AMER")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Moriz Brasco — GNU GPL-3.0-or-later")]
-[assembly: AssemblyVersion("6.1.3.0")]
-[assembly: AssemblyFileVersion("6.1.3.0")]
+[assembly: AssemblyVersion("6.1.4.0")]
+[assembly: AssemblyFileVersion("6.1.4.0")]
 
 namespace AmerLauncher
 {
@@ -1833,7 +1833,7 @@ namespace AmerLauncher
     // ========================================================================
     class LauncherForm : Form
     {
-        private const string AppVersion = "6.1.3";
+        private const string AppVersion = "6.1.4";
         private readonly string _larpRoot, _configPath;
         private readonly NativeApi.GpuInfo _gpu;
         private readonly Size _nativeRes;
@@ -3073,8 +3073,17 @@ namespace AmerLauncher
             var updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (preset == "stock")
             {
+                if (EffectiveVramMode() == "4 GB")
+                {
+                    DialogResult dr = MessageBox.Show(
+                        string.Format("Stock Default restores Full textures and stock shadows, which can exceed 4 GB VRAM ({0} {1:F1} GB) and cause severe paging or crashes.\nApply anyway?", _gpu.Name, _gpu.VramGB),
+                        "AMER — Graphics Preset", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                    if (dr != DialogResult.Yes) return;
+                }
                 foreach (SettingDef d in SettingsCatalog.MainGraphicsDefs)
                     updates[d.Key] = "default";
+                updates["bvh_quality"] = "default";
+                updates["rt_lod_light_shadows"] = "default";
                 updates["hair_gpu_memory_budget"] = "default";
                 updates["people_texture_limit"] = "default";
                 updates["people_props_texture_limit"] = "default";
@@ -5469,8 +5478,6 @@ namespace AmerLauncher
             {
                 env["LARP_RT_MISS"] = "1";
                 env["LARP_AMBIENT"] = "0.65";
-                env["LARP_AMBIENT_MOST"] = "2.0";
-                env["LARP_AMBIENT_CALM"] = "0.70";
                 env["LARP_AMBIENT_ONCE"] = "0";
                 env["LARP_AMBIENT_ASIDE"] = "1";
                 env["LARP_RAYMISS_KEEP"] = "0";
@@ -5761,8 +5768,6 @@ namespace AmerLauncher
             {
                 env["LARP_RT_MISS"] = "1";
                 env["LARP_AMBIENT"] = "0.65";
-                env["LARP_AMBIENT_MOST"] = "2.0";
-                env["LARP_AMBIENT_CALM"] = "0.70";
                 env["LARP_AMBIENT_ONCE"] = "0";
                 env["LARP_AMBIENT_ASIDE"] = "1";
                 env["LARP_RAYMISS_KEEP"] = "0";
@@ -6777,12 +6782,7 @@ namespace AmerLauncher
 
         private static int ComputeDstorageWorkers(int logicalCores)
         {
-            var ms = NativeApi.GetMemoryStatus();
-            double totalRamGb = ms.ullTotalPhys / (1024.0 * 1024.0 * 1024.0);
-            int ramCap = totalRamGb >= 28.0 ? 8
-                : totalRamGb >= 20.0 ? 6
-                : 4;
-            return Math.Max(2, Math.Min(ramCap, logicalCores / 2));
+            return Math.Max(2, Math.Min(4, logicalCores / 3));
         }
 
         private static long GetFreeDiskGb(string path)

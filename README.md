@@ -5,7 +5,7 @@
 # AMER
 
 Custom Windows compatibility layer and native launcher by Moriz Brasco.<br/>
-Latest release: [**AMER v6.1.3**](https://github.com/MorizBrasco/amer/releases/tag/v6.1.3) — Texture loading fixes and better VRAM headroom for long sessions (**4 GB / 6 GB / 8 GB+**, RT ON & RT OFF / Legacy). **No shader recompile needed from v6.1.0 – v6.1.2.**<br/>
+Latest release: [**AMER v6.1.4**](https://github.com/MorizBrasco/amer/releases/tag/v6.1.4) — Stability hotfix for GPU crashes and RT OFF / Legacy lighting fixes (RT ON & RT OFF / Legacy). **No shader recompile needed from v6.1.0 – v6.1.3.**<br/>
 Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 
 [English](#english) | [Bahasa Indonesia](#bahasa-indonesia) | [Performance](#performance) | [Build](#building-from-source) | [Fluxer](https://fluxer.gg/NloyFNpm) | [Credits](CREDITS.md) | [GPL-3.0](LICENSE)
@@ -40,14 +40,20 @@ Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 
 > **NVIDIA note:** drivers **616.92** and **617.42** are the most stable versions tested so far (**621.x** currently has known DXGI crash and Frame Generation issues).
 
+### What's New in v6.1.4
+
+- Fixed random GPU hung crashes (`0x887A0006`) during gameplay (RT ON & RT OFF / Legacy).
+- Fixed overly bright TVs/indoor lights and shadow handling in **RT OFF / Legacy** mode.
+- Launcher `v6.1.4` with cleaner `Stock Default` preset reset. *(No shader recompile needed from `v6.1.0` – `v6.1.3`.)*
+
+<details>
+<summary><b>Previous releases (v6.0.0 – v6.1.3)</b></summary>
+
 ### What's New in v6.1.3
 
 - Fixed slow texture loading, especially on **4 GB GPUs**.
 - Better VRAM headroom during long play sessions (RT ON & RT OFF / Legacy).
 - Launcher `v6.1.3` with updated presets and smoother asset streaming. *(No shader recompile needed from `v6.1.0` – `v6.1.2`.)*
-
-<details>
-<summary><b>Previous releases (v6.0.0 – v6.1.2)</b></summary>
 
 ### What's New in v6.1.2
 
@@ -190,14 +196,20 @@ Recommended on 12–16 GB RAM PCs before compiling shaders or playing to avoid o
 
 > **Catatan NVIDIA:** driver **616.92** dan **617.42** paling stabil sejauh ini (**621.x** masih sering kena crash DXGI dan masalah Frame Generation).
 
+### Yang Baru di v6.1.4
+
+- Perbaikan crash GPU acak (`0x887A0006`) saat bermain (RT ON & RT OFF / Legacy).
+- Perbaikan TV/lampu ruangan terlalu silau serta bayangan di mode **RT OFF / Legacy**.
+- Launcher `v6.1.4` dengan perbaikan reset preset `Stock Default`. *(Tidak perlu recompile shader dari `v6.1.0` – `v6.1.3`.)*
+
+<details>
+<summary><b>Rilis sebelumnya (v6.0.0 – v6.1.3)</b></summary>
+
 ### Yang Baru di v6.1.3
 
 - Perbaikan loading tekstur, terutama di **GPU 4 GB**.
 - VRAM lebih lega saat sesi main panjang (RT ON & RT OFF / Legacy).
 - Launcher `v6.1.3` dengan pembaruan preset dan streaming aset lebih lancar. *(Tidak perlu recompile shader dari `v6.1.0` – `v6.1.2`.)*
-
-<details>
-<summary><b>Rilis sebelumnya (v6.0.0 – v6.1.2)</b></summary>
 
 ### Yang Baru di v6.1.2
 
