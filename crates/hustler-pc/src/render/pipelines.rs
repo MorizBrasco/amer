@@ -1200,10 +1200,43 @@ struct Recipe {
     nvapi_extn: bool,
 }
 
+/// Shattering glass pixel shader that triggers `0x887A0006` TDR on NVIDIA RTX 50 (Blackwell) cards
+/// (ka1qux `clancy-larp` `905af51`, ported via Suspect Native v3.2.0). Never skipped on RTX 20/30/40, AMD, or Intel.
+const BROKEN_GLASS: u64 = 0xaad4_4729_dfb5_ab59;
+
+fn rtx50_glass_fix_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_RTX50_GLASS_FIX")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+fn left_out_for_card(pixel_hash: Option<u64>, blackwell: bool, enabled: bool) -> bool {
+    enabled && blackwell && pixel_hash == Some(BROKEN_GLASS)
+}
+
 impl Recipe {
     /// The pipeline, and whether the driver had made it before and only had to be given that back.
     fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>) -> Result<(ID3D12PipelineState, bool), Refused> {
         let make = || {
+            let pixel_hash = match &self.programs.pixel {
+                Pixel::Of(p) => Some(p.hash),
+                _ => None,
+            };
+            if left_out_for_card(pixel_hash, super::card::is_blackwell(), rtx50_glass_fix_enabled()) {
+                return Err(Refused {
+                    why: "RTX 50 broken-glass shader skipped to prevent 0x887A0006 (LARP_RTX50_GLASS_FIX=0 to re-enable)".to_owned(),
+                    passes: false,
+                });
+            }
             let (first, pixel) = self.programs.code(pack)?;
             let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false)) };
             let name = self.name_with(&first, pixel.as_deref());
@@ -2970,5 +3003,14 @@ pub(crate) mod tests {
         assert_eq!(drawn_trimmed, drawn_untrimmed, "trimmed pipeline output must match untrimmed bit-for-bit");
         assert!(drawn_trimmed[0][0] > 0.45 && drawn_trimmed[0][0] < 0.70, "unexpected depth value: {drawn_trimmed:?}");
         assert_eq!(complaints(&device), Vec::<String>::new());
+    }
+
+    #[test]
+    fn rtx_50_cards_alone_skip_broken_glass_shader() {
+        assert!(left_out_for_card(Some(BROKEN_GLASS), true, true));
+        assert!(!left_out_for_card(Some(BROKEN_GLASS), false, true));
+        assert!(!left_out_for_card(Some(BROKEN_GLASS), true, false));
+        assert!(!left_out_for_card(Some(BROKEN_GLASS ^ 1), true, true));
+        assert!(!left_out_for_card(None, true, true));
     }
 }

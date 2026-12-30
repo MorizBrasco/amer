@@ -87,6 +87,7 @@ pub(super) struct Card {
     pub(super) name: String,
     pub(super) memory: u64,
     pub(super) vendor: u32,
+    pub(super) blackwell: bool,
     /// (Kept, so that the samplers keep their places.)
     _samplers: Vec<ID3D12RootSignature>,
 }
@@ -125,6 +126,11 @@ pub(crate) fn is_nvidias() -> bool {
 }
 
 /// So much of what Windows gives us is left free, or the card's memory is short.
+/// Whether the active graphics adapter is an NVIDIA RTX 50 (Blackwell) GPU.
+pub(super) fn is_blackwell() -> bool {
+    get().is_some_and(|c| c.blackwell)
+}
+
 const SHORT: u64 = 768 << 20;
 const SHORT_TIGHT: u64 = 384 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
@@ -136,7 +142,9 @@ fn short_margin() -> u64 {
 
 /// A frame ended: whether the card's memory is short is looked at anew, adaptive streaming pressure steps, and the elastic streamed budget ticks.
 pub(super) fn look() {
+    let now = Instant::now();
     let mem = memory_used();
+    super::governor::frame(now, mem);
     let short = mem.is_some_and(|[used, room]| used + short_margin() > room);
     if short {
         WAS_SHORT.store(true, Relaxed);
@@ -164,7 +172,7 @@ const KEPT: Duration = Duration::from_secs(5);
 /// Whether memory nothing has been in since then goes back to the card. (By the clock and not by frames alone: those are longest when there is not
 /// enough memory.)
 pub(super) fn is_done_with(since: Instant) -> bool {
-    short() || since.elapsed() >= KEPT
+    short() || super::governor::urgent() || since.elapsed() >= KEPT
 }
 
 /// Who makes memory of the card that the processor writes in place.
@@ -236,7 +244,8 @@ pub(super) fn is_uma() -> bool {
 pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
     let strayed = super::strayed::bytes();
     let moved = if strayed < super::strayed::WORTH_A_WORD { String::new() } else { format!(" ({} MiB of the card's moved out by Windows)", strayed >> 20) };
-    format!("{} of {} MiB on the card, {} beside it{moved}", used >> 20, room >> 20, beside >> 20)
+    let wddm = super::governor::line().map_or_else(String::new, |line| format!("; {line}"));
+    format!("{} of {} MiB on the card, {} beside it{moved}{wddm}", used >> 20, room >> 20, beside >> 20)
 }
 
 /// What this process has of one kind of memory, and what Windows gives it.
@@ -394,7 +403,11 @@ pub(super) fn make() -> Result<(), String> {
             version.join("."),
             in_place(&device)
         );
-        let _ = CARD.set(Card { device, graphics, name, memory: said.DedicatedVideoMemory as u64, vendor: said.VendorId, _samplers: samplers });
+        let blackwell = said.VendorId == driver_profile::NVIDIA && super::mfg::classify_adapter_description(&name) == super::mfg::Arch::Blackwell;
+        if blackwell {
+            tracing::info!("PC renderer: RTX 50 (Blackwell) detected: skipping broken-glass crash pass (LARP_RTX50_GLASS_FIX=0 to re-enable)");
+        }
+        let _ = CARD.set(Card { device, graphics, name, memory: said.DedicatedVideoMemory as u64, vendor: said.VendorId, blackwell, _samplers: samplers });
         if is_tight() {
             reserve_local_vram(&card);
         }

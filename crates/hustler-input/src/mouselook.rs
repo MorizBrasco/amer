@@ -1164,6 +1164,11 @@ pub fn map_active() -> bool {
     }
 }
 
+/// The camera of the title's map while it is open and updating, else 0.
+pub(crate) fn live_map_camera() -> usize {
+    if map_active() { LIVE_MAP_CAM.load(Ordering::Acquire) } else { 0 }
+}
+
 fn forget_map() {
     LIVE_MAP_HANDLER.store(0, Ordering::Release);
     LIVE_MAP_CAM.store(0, Ordering::Release);

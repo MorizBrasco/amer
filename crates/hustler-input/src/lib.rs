@@ -14,6 +14,7 @@ mod frame;
 mod haptics;
 mod joined;
 mod keys;
+mod mapmark;
 mod menuhover;
 mod menumouse;
 mod menuprompts;
@@ -97,6 +98,7 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
         prompts::install(&image);
         playstation::install_hook(base, image.info().size_of_image as usize);
         haptics::install(base);
+        mapmark::install(base);
         mouselook::install_asked(base);
         uiscreens::install(base);
         vehicle::install(base);

@@ -195,6 +195,22 @@ fn told(g: &rr::Guides) -> [(&'static CStr, *mut c_void); 11] {
     ]
 }
 
+/// `LARP_PC_DLSS_RESET_RETIRE=0` disables immediate retirement of completed old NGX handles before creating a replacement.
+fn reset_retire_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_PC_DLSS_RESET_RETIRE")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 impl Dlss {
     pub(super) fn begin(device: &ID3D12Device, models: &Path) -> Result<Dlss, String> {
         let ngx = Ngx::begin(device, models)?;
@@ -235,6 +251,11 @@ impl Dlss {
             Some(n) => n,
             None if self.refused[kind as usize] == Some(made_for) => return Err(format!("{} cannot be made for these sizes", kind.name())),
             None => {
+                // Retire already-finished stale NGX features before allocating a new resolution/mode
+                // handle to avoid transient ~300 MiB VRAM spikes during live mode/res switches.
+                if reset_retire_enabled() && crate::render::device().is_some_and(|d| unsafe { d.GetDeviceRemovedReason() }.is_ok()) {
+                    self.tidy(|k| k == kind, crate::render::through);
+                }
                 // SAFETY: by contract.
                 let made = unsafe { self.make(list, made_for) };
                 self.refused[kind as usize] = made.is_err().then_some(made_for);

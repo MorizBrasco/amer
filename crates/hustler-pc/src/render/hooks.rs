@@ -169,7 +169,7 @@ fn with(ctx: usize, compute: bool, what: &'static str, f: impl FnOnce(&mut Recor
 }
 
 /// Whether the card is through with every list that was begun before `when`.
-pub(super) fn through(when: std::time::Instant) -> bool {
+pub(crate) fn through(when: std::time::Instant) -> bool {
     STATE.get().is_none_or(|s| s.lists.through(when))
 }
 

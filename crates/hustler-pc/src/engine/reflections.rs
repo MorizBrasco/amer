@@ -223,6 +223,44 @@ extern "system" fn end(a: usize, b: usize, c: usize, d: usize) -> u64 {
     }
 }
 
+extern "system" fn tiles_only_reset(a: usize, b: usize, c: usize, d: usize) -> u64 {
+    static SAID: AtomicU8 = AtomicU8::new(0);
+    let base = BASE.load(Acquire);
+    // SAFETY: as in [`reset`], without modifying `WAY` or `every_point` when Ray Reconstruction is off.
+    unsafe {
+        let left = all_apart(base, &mut OWN.lock().unwrap_or_else(PoisonError::into_inner));
+        if left > 0 && SAID.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1)).is_ok() {
+            tracing::info!("the light that surfaces give back: {left} tiles were in two lists, as the finest quality has them, and left the first");
+        }
+        std::mem::transmute::<usize, Theirs>(RESET_WAS.load(Acquire))(a, b, c, d)
+    }
+}
+
+/// Installs only the reflection-tile separation hooks (`RESET` & `END`) when Ray Reconstruction is off,
+/// preventing corrupted tile squares after switching down from Ultra GI without touching RR settings.
+///
+/// # Safety
+/// See [`super::install`]. Must never be called alongside [`install`].
+pub(super) unsafe fn install_tiles_only(base: usize) -> Result<(), String> {
+    let ours = [
+        (&END, end as *const () as usize, &END_WAS, "the end of what gathers the light"),
+        (&RESET, tiles_only_reset as *const () as usize, &RESET_WAS, "the beginning of what gathers the light"),
+    ];
+    for (f, .., what) in &ours {
+        // SAFETY: by contract; the first bytes of a function of the engine's.
+        let there = unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) };
+        if there != f.entry {
+            return Err(format!("the engine: {what} at +{:#x} is other code: {there:02x?}", f.rva));
+        }
+    }
+    BASE.store(base, Release);
+    for (f, ours, was, what) in ours {
+        // SAFETY: by contract; both hand on what they were given.
+        unsafe { super::before(base, f, ours, was, what)? };
+    }
+    Ok(())
+}
+
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {

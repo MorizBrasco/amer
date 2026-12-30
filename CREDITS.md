@@ -1,17 +1,42 @@
-# Credits
+# Credits & Copyright
 
-* **Hustler**, the PC renderer and system: CoinTosser, and those who worked on its `main` after version d148.
-* **VODKA**, which it began from (v0.7.0): skuza and contributors. **larp**, which that began from: its authors and contributors.
-* **larp more-better** 0.7.0: the rules by which the game's own ray tracing becomes ray queries of Direct3D (`crates/larp-shader/src/emit/sites`).
-* The corrections of the graphics programs in the first lines of `CHANGELOG.md`: contributors of Hustler (FTP and others), after work in **larp more-better** (ZakME, Pina Colada, Bionov) and **DropItLikeItsHot** (RicerBoy and contributors).
-* **larp-dilih** 1.2.2 and **Darner**: frame generation and Reflex (`crates/hustler-pc/src/render/framegen.rs`, `streamline.rs`).
-* **HD4s0**: Windows 10, and Windows 11 before 24H2 (`crates/hustler-pc/src/render/nvapi.rs` and where it is used, `apps/shadermaker/build.rs`).
-* **outcome** (VI-Ultrawide 0.1.9): pictures that are not 16:9 (`crates/larp-ultrawide`); the bars of cutscenes after DriveLab and weedude12.
-* **808squigg** (Fidelity, its branch for Hustler): Ray Reconstruction (`crates/fidelity-shader`, `crates/hustler-pc/src/render/rr`, `render/fidelity`, `render/parts.rs`, `render/water.rs`, `shaders/fidelity`), with those whom Fidelity's own credits name for parts of it.
-* **Thanontos** (CNF - Inevitable Build 1.0.17): the sharp edges of the sun's shadows.
-* **fxceless** (bbc-mods): the entries in the pause menu (`crates/bbc-mods`).
-* `apps/shadermaker` and `crates/larp-gpu/src/packmake.rs`: made for this release.
+## AMER Project
 
-All of these are GPL-3.0-or-later or GPL-3.0. What came from where in detail stands in the comments of the source and in `CHANGELOG.md`; those notes were kept.
+- **[MorizBrasco/amer](https://github.com/MorizBrasco/amer)** (GNU GPL v3.0 or later)
+  Copyright (C) 2026 **Moriz Brasco**.
+  Original AMER Launcher (`AmerLauncher.exe`), dual-engine Native PC & Classic optimizations, VRAM & shader pool management, unified Frame Generation & Game Filter integrations, AAA in-game F9/F10 menus, keybind & mod management, and release packaging.
+  Any fork, copy, or redistribution of AMER code or binaries must preserve this attribution, `NOTICE`, `CREDITS.md`, and `LICENSE` per **GNU GPL v3.0 (Sections 4, 5 & 7b)**.
 
-Libraries: libdeflate 1.27 (MIT), Opus 1.5.2 (BSD-3-Clause), D3D12 Memory Allocator (MIT, AMD), and the Rust crates in `THIRD-PARTY-LICENSES.txt`.
+AMER is built on top of the work of upstream developers and community contributors. Full credit goes to the projects and authors below.
+
+## Upstream Foundations
+
+- **[larpcity/larp](https://github.com/larpcity/larp)** (GNU GPL v3.0) — Core compatibility runtime, DirectX 12 backend, and shader translator. Original commit authorship is preserved in Git history.
+- **Hustler** (GNU GPL v3.0) — Native PC renderer, system layer, and program builder by **CoinTosser** and contributors.
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GNU GPL v3.0) — Runtime optimizations, shader fixes, and launcher UX inspiration.
+
+## Community Projects & Contributors
+
+- **larp more-better** (ZakME, Pina Colada, Bionov) & **DropItLikeItsHot** (RicerBoy and contributors) (GNU GPL v3.0) — Native ray-query rules and shader fixes.
+- **Fidelity** by **808squigg** and contributors (GNU GPL v3.0) — DLSS Ray Reconstruction guide integration for the Native PC renderer.
+- **larp-dilih** & **Darner** (GNU GPL v3.0) — Frame Generation, NVIDIA Reflex, and panel blending work.
+- **Polka**, **Tequila**, **Suspect Native** (`DKSus17/Suspect`), **PengVIn** contributors, & **ka1qux** (`clancy-larp`) (GNU GPL v3.0) — Compute shader optimizations, mesh output trimming, VRAM residency management, stability guards, and engine/GPU compatibility fixes.
+- **HD4s0** (GNU GPL v3.0) — Windows 10 and pre-24H2 Windows 11 compatibility improvements.
+- **outcome** (VI-Ultrawide), **DriveLab**, & **weedude12** (GNU GPL v3.0) — Non-16:9 ultrawide aspect ratio and cutscene support.
+- **Thanontos** (GNU GPL v3.0) — Sun shadow edge sharpness improvements.
+- **fxceless** (bbc-mods, GNU GPL v3.0) — Pause menu mod entries.
+- **[flirsys/larp-fox](https://github.com/flirsys/larp-fox)** (GNU GPL v3.0) — Shader optimizations.
+- **[CheatoOfficial/pascalvodka](https://github.com/CheatoOfficial/pascalvodka)**, **[cicicitroen/pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10)**, **[DanShag/deVIant](https://github.com/DanShag/deVIant)**, **[paulotoddy234-coder/larp-pascal-gtx1050ti](https://github.com/paulotoddy234-coder/larp-pascal-gtx1050ti)**, and **[cgz12345/larp-nomesh-patch](https://github.com/cgz12345/larp-nomesh-patch)** (GNU GPL v3.0) — No-RT and legacy GTX GPU compatibility work (including contributors `beloooo` and `avatarmanz`).
+- **meshemu** — Mesh-shader compatibility layer by **JamieTheAnything** and **JimmyMcThiccus** (GNU GPL v3.0), bundling Microsoft DirectX Shader Compiler (`dxcompiler.dll`, LLVM/MIT/Microsoft licenses included alongside the binary).
+
+## Third-Party Libraries
+
+- **SDL3** (`SDL3.dll`) — zlib License (https://libsdl.org/)
+- **DirectX 12 Agility SDK** (`D3D12Core.dll`) — Microsoft Corporation
+- **AMD D3D12 Memory Allocator (D3D12MA)** — MIT License
+- **libdeflate 1.27** — MIT License
+- **Opus 1.5.2** (Xiph.Org) — BSD-3-Clause License
+- **NVIDIA DLSS / AMD FSR / Intel XeSS** — Proprietary vendor libraries owned by NVIDIA, AMD, and Intel; downloaded on demand by the launcher with SHA-256 verification and not redistributed in release archives.
+- **[dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker)** (MIT License) — Optional Multi-Frame Generation unlocker; downloaded on demand with SHA-256 verification and not redistributed in release archives.
+
+If any attribution was missed, please open an issue on [MorizBrasco/amer](https://github.com/MorizBrasco/amer) and it will be added right away.

@@ -170,6 +170,14 @@ extern "system" fn end(at: *mut *mut Its, _memory: *const c_void) -> u32 {
     rr::anew("the engine gives its upscaler up");
     // SAFETY: of `make`, and ended once.
     drop(unsafe { Box::from_raw(its) });
+    // Immediately retire any finished stale NGX features when the engine tears down its upscaler context.
+    if crate::render::device().is_some_and(|d| unsafe { d.GetDeviceRemovedReason() }.is_ok()) {
+        if let Ok(mut dlss) = DLSS.try_lock()
+            && let Some(dlss) = dlss.as_mut()
+        {
+            dlss.tidy(|_| false, crate::render::through);
+        }
+    }
     DONE
 }
 

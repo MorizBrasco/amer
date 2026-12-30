@@ -128,6 +128,7 @@ pub(super) fn shown() {
         SHOWN.one(took);
         if world_drawn() {
             crate::engine::jobs::frame(took);
+            crate::engine::object_room::look();
         }
         rate.slow.frame(so_far(), took, usual);
         let past = rate.one(now, drawn);
@@ -142,6 +143,12 @@ pub(super) fn shown() {
     if let Some(past) = past {
         let memory = super::card::memory();
         tracing::info!("{past}{}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
+        if let Some(line) = crate::engine::object_room::line() {
+            tracing::info!("{line}");
+        }
+        if let Some(line) = crate::engine::water_order::line() {
+            tracing::info!("{line}");
+        }
         slow.iter().for_each(|long| tracing::info!("{long}"));
         let mut times: Vec<_> = SHOWN.back().take(past.frames as usize).map(ms).collect();
         crate::session::figures(&mut times, past.gone, past.draws, memory);

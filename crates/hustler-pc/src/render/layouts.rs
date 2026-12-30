@@ -572,6 +572,7 @@ impl Tracker {
 
     fn entry(&mut self, tex: &Arc<Tex>) -> &mut State {
         if !self.states.contains_key(&tex.id) {
+            tex.touch();
             // A shared texture created lazily mid-segment (after an overlapping alias was already
             // recorded into `self.states`) did not exist when that alias ran `gives_up(over)`, so
             // it is absent from `self.taken`. Checking `self.states` once on first insertion keeps
@@ -913,6 +914,7 @@ impl Tracker {
 
     /// A command of ours (a copy) takes the part at home; [`Self::after_visit`] says that it is over.
     pub(crate) fn visit(&mut self, tex: &Arc<Tex>, range: Range) {
+        tex.touch();
         self.takes(tex, false, Who::Engine);
         if let Some(state) = self.states.get_mut(&tex.id) {
             Self::turn(&mut self.pending, &mut self.memory, &mut self.deferred_twins, state, range, |_| Layout::Home);

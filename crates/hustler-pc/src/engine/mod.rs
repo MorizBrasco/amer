@@ -10,19 +10,31 @@ use std::sync::atomic::AtomicUsize;
 
 use larp_game::hooks::{Function, Hooks};
 
+mod addon_records;
 mod batches;
 pub mod budget;
 pub mod crowds;
 pub mod effects;
+mod entity_components;
+mod event_pool;
 pub mod first_person;
+mod gone_child;
 mod hair;
+mod image;
+mod interior_bounds;
 mod beside;
 pub(crate) mod camera;
 pub(crate) mod jobs;
+mod kind_lookup;
 mod latency;
 mod loading_frame;
+mod model_check;
+pub(crate) mod object_room;
 pub(crate) mod order;
+mod page_transitions;
+mod patch_pair;
 pub(crate) mod pool;
+mod pool_full;
 pub(crate) mod pressure;
 pub mod rain;
 mod rain_range;
@@ -30,17 +42,35 @@ mod ranges;
 pub(crate) mod reflections;
 pub(crate) mod rt_tune;
 pub(crate) mod sceneguard;
+mod script_rate;
 mod secondary_cull;
+mod shared_pages;
 mod small;
 pub mod sun_shadow;
 mod tables;
 mod textures;
 pub mod threads;
+mod title_code;
 pub(crate) mod upscaler;
+mod vehicle_lod_distances;
 pub mod view_angle;
+mod visible;
+pub(crate) mod water_order;
 mod weather;
 
 pub use small::leave_out_levels;
+
+fn enabled(name: &str) -> bool {
+    !matches!(
+        std::env::var(name)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
 
 /// Where the engine has its functions and data.
 pub fn places() -> Result<&'static Hooks, String> {
@@ -99,6 +129,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     let hooks = places()?;
     // SAFETY: by contract.
     unsafe {
+        visible::install(crate::title::BUILD, base)?;
+        shared_pages::install(crate::title::BUILD, base);
         ranges::install(base, hooks)?;
         tables::install(base, hooks)?;
         textures::install(base)?;
@@ -108,6 +140,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         jobs::install(base)?;
         loading_frame::install(base, hooks)?;
         batches::install(base)?;
+        object_room::install(base)?;
         order::install(base, hooks)?;
         pool::install(base);
         effects::install(base)?;
@@ -118,15 +151,31 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         crowds::install(base, hooks)?;
         rain_range::install(base, hooks)?;
         latency::install(base, hooks)?;
+        water_order::install(base)?;
         secondary_cull::install(base, hooks);
         rt_tune::install(base);
-        // (Without it Ray Reconstruction has the reflections as the game traces them.)
-        if crate::render::rr::on()
-            && let Err(why) = reflections::install(base)
-        {
+        // (With Ray Reconstruction on: full-res reflections + tile separation;
+        //  with Ray Reconstruction off: tile separation only so switching down from Ultra GI never corrupts tiles.)
+        if crate::render::rr::on() {
+            if let Err(why) = reflections::install(base) {
+                tracing::warn!("{why}");
+            }
+        } else if let Err(why) = reflections::install_tiles_only(base) {
             tracing::warn!("{why}");
         }
     }
+    // Suspect/PengVIn/Kelvaroq/Clancy/Coroq engine crash & stability guards (`LARP_PC_GAME_GUARDS=0` / `LARP_SCRIPT_RATE=0` opt-out).
+    event_pool::install(base);
+    vehicle_lod_distances::install(base);
+    interior_bounds::install(base);
+    entity_components::install(base);
+    page_transitions::install(base);
+    model_check::install(base);
+    kind_lookup::install(base);
+    addon_records::install(base);
+    gone_child::install(base);
+    pool_full::install(base);
+    script_rate::install(base);
     // (These two only if they are asked for: `LARP_WEATHER_FIX=1`, `LARP_RAIN_FIX=1` or the setting.)
     weather::install(base);
     rain::install(base, weather::installed());

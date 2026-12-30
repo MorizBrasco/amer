@@ -202,6 +202,8 @@ pub(crate) struct Tex {
     pub(crate) place: u64,
     /// Persistent descriptor slots currently or previously showing this texture.
     slots: Mutex<Vec<ShownSlot>>,
+    /// Lock-free last-written frame & WDDM minimum-priority flag for committed targets (`stale`).
+    used: super::stale::Used,
     /// Render-graph lifetime shared heap slot (`LARP_POOL_SHARE`).
     /// MUST remain the last field so `resource` drops before the backing `ID3D12Heap`.
     pub(crate) share: Option<Held>,
@@ -222,6 +224,32 @@ fn twin_format(format: u32, plane: u32) -> u32 {
 }
 
 impl Tex {
+    /// Committed D3D12 resources owned exclusively by this texture (never `SharedPool` or legacy alias pool).
+    fn committed_resources(&self) -> Vec<&ID3D12Resource> {
+        if self.bytes == 0 || self.share.is_some() || self.pooled {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(3);
+        out.push(&self.resource);
+        if let Some(lt) = &self.lazy_twins {
+            for cell in &lt.twins {
+                if let Some(Some(r)) = cell.get() {
+                    out.push(r);
+                }
+            }
+        }
+        out
+    }
+
+    /// Records that this texture is active in the current frame; restores `HIGH` residency priority
+    /// if a committed target was previously demoted to `MINIMUM` by [`super::stale`].
+    #[inline]
+    pub(crate) fn touch(&self) {
+        if self.bytes != 0 && self.share.is_none() && !self.pooled && self.used.again() {
+            super::stale::count(&self.committed_resources(), false);
+        }
+    }
+
     pub(crate) fn depth(&self) -> bool {
         self.flags & DEPTH != 0
     }
@@ -991,6 +1019,7 @@ impl Textures {
             object: 0,
             place: 0,
             slots: Mutex::default(),
+            used: super::stale::Used::now(),
             share,
         })
     }
@@ -1301,6 +1330,57 @@ impl Textures {
         // (Freed outside the lock.)
         drop(done);
         self.shared.frame();
+        self.mark_stale();
+    }
+
+    /// Demotes provably stale committed render/depth targets to `D3D12_RESIDENCY_PRIORITY_MINIMUM`
+    /// without calling `Evict()` or replacing handles, and never touches `SharedPool` allocations.
+    fn mark_stale(&self) {
+        let Some(now) = super::stale::frame() else { return };
+        let committed: Vec<Arc<Tex>> = self
+            .by_object
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|t| t.bytes != 0 && t.share.is_none() && !t.pooled)
+            .cloned()
+            .collect();
+        if committed.is_empty() {
+            return;
+        }
+        let lies: Vec<super::stale::Lies> = committed
+            .iter()
+            .map(|t| super::stale::Lies {
+                at: t.place,
+                bytes: t.bytes,
+                size: [u64::from(t.title.width), u64::from(t.title.height)],
+                last: t.used.last(),
+            })
+            .collect();
+        let over = super::stale::over_with(&lies, now);
+        let newly_stale: Vec<&Arc<Tex>> = committed
+            .iter()
+            .zip(&over)
+            .filter(|(t, is_over)| **is_over && t.used.goes_first())
+            .map(|(t, _)| t)
+            .collect();
+        if newly_stale.is_empty() {
+            return;
+        }
+        let resources: Vec<&ID3D12Resource> = newly_stale.iter().flat_map(|t| t.committed_resources()).collect();
+        super::stale::count(&resources, true);
+        // If another thread touched one while priority was being lowered, restore HIGH immediately.
+        for t in &newly_stale {
+            if now.saturating_sub(t.used.last()) < super::stale::OLD_PICTURE && t.used.is_least() && t.used.again() {
+                super::stale::count(&t.committed_resources(), false);
+            }
+        }
+        let bytes: u64 = newly_stale.iter().map(|t| t.total_bytes()).sum();
+        tracing::info!(
+            "PC renderer: stale committed targets demoted to MINIMUM residency priority: {} targets ({} MiB)",
+            newly_stale.len(),
+            bytes >> 20,
+        );
     }
 
     /// The log hears of a frame in which the game made its pictures anew (after some of its settings changed): both the old and the new ones take
