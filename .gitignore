@@ -1,0 +1,23 @@
+# Rust & C++ build artifacts
+**/target/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+
+# Runtime / local data (never commit)
+bin/
+cache/
+data/
+data-series-s/
+logs/
+saves/
+saves-backups/
+*.pack
+*.log
+*.bak
+game-dir.txt
+made.txt

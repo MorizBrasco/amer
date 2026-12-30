@@ -1,0 +1,23 @@
+[package]
+name = "hustler-shadermaker"
+description = "Makes render.pack on the player's own PC, from the player's own copy of the game (docs/PC_RENDER.md)."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "shadermaker"
+path = "src/main.rs"
+
+[dependencies]
+blake3.workspace = true
+larp-game.workspace = true
+larp-gpu = { workspace = true, features = ["packmaker"] }
+memchr.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Networking_WinHttp", "Win32_Security_Cryptography"] }
+zlib-rs.workspace = true
+
+[lints]
+workspace = true

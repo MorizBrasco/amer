@@ -1,0 +1,12 @@
+[package]
+name = "bbc-mods"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Pause-menu entries with rows of ours in the game's own Settings screen; from fxceless's bbc-mods (github.com/fxceless/bbc-mods)"
+publish = false
+
+[dependencies]
+tracing.workspace = true
+larp-loader.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Memory"] }

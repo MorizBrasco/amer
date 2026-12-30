@@ -1,0 +1,5 @@
+
+# git sync (SYNC.md): run by sh on every system
+tools/sync.sh text eol=lf
+tools/gitconfig text eol=lf
+tools/hooks/* text eol=lf

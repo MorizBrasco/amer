@@ -1,0 +1,59 @@
+# A scene: one step a line, run in order once the world is up (the player ped exists and the world has run a few
+# seconds). Ported from PengVIn (GPL-3, config/scenes/downtown.txt); the steps and their grammar are its.
+#   go NAME X Y Z [HEADING|-]   the engine's teleport there (Z at the feet, or air / air:H), then a wait until the place has loaded
+#                               and the picture's camera is there: it stays where the save was loaded until the player first moves, so
+#                               the player is walked until it follows, then put back on the spot; a camera left behind loses the run.
+#                               With a heading the camera is put straight behind the player
+#   camera X Y Z PITCH HEADING [FIELD-OF-VIEW]
+#                               pictures from a camera of the scene's own there (degrees; heading 0 is north, 90 west; field of view 50)
+#                               until the next `go` or `camera off`: the same view in every run, for comparing two builds
+#   fly SECONDS X Y Z PITCH HEADING [FIELD-OF-VIEW]
+#                               the scene's camera goes there in that long, evenly, from where it stands (a `camera` comes first). One
+#                               line after another is a flight: it takes as long as its lines say, whatever the frame rate, and the log
+#                               says when it begins and ends. tools/route2scene.py makes one from a route of prior-base's benchmark,
+#                               tools/bench.py gives its frame rate from the log and a PresentMon file
+#   touch off|on                off: a touch of pad, keys or mouse hands nothing over (see below), so a flight that is measured is not
+#                               begun again, and the title ends with the scene; on: as it is without this step
+#   focus on|off                on: the title loads the world around the scene's camera, wherever it stands or flies, and the player is held
+#                               where they are; so no `go` is needed, and a flight may leave the player kilometres behind. off: around
+#                               the player, as it is without this step
+#   population natural|off|fixed [SEED]
+#                               who is in the streets: whom the title puts there (as without this step), nobody, or the same as in the last
+#                               run with that seed: all go, the title's random numbers begin at the seed, the streets are filled at once
+#   zone NAME                   what the log calls the flights from here on (else the name of the last `go`)
+#   clock H:MM                  the world clock; it does not end a flight that it stands in
+#   weather NAME                a weather by the title's name, like am_sunny, or by the number that is that name's hash
+#   wait SECONDS                nothing for that long
+#   ready SECONDS               until the PC renderer has every pipeline it asked for, at most that long
+#   shot NAME                   a frame shown from now on, written in full size to NAME.png in the shots folder
+#   freeze [on|off]             stands the world still (time and wind stopped, the frame still drawn) or lets it run; it waits for a save
+#                               the title is writing
+#   player hide|show            hides the player, whose idle pose differs run to run
+#   key NAME [TIMES]            presses a key as the player would (up, down, left, right, enter, escape, tab, pageup, pagedown, delete, f9,
+#                               f10): for the panels over the picture, which alone hear of it while a scene runs
+#   set KEY VALUE               one of the settings of settings.ini gets another value while the title runs; the file stays as it is
+#   halves [on|off]             two threads record the lighting, or one does (needs a start with LARP_PC_JOB_HALVES=1): for comparing both in a world that stands
+#                               still
+#   empty [on|off]              no pedestrians or traffic: those within 300 m go, and no new ones come. Only at a scene's beginning: later, beside
+#                               another script of the title's, it has crashed the title once
+# Whoever sits there can take over at any time: pads, keys and the mouse always reach the title. From the first touch to
+# ten seconds after the last one the scene's camera, stopped time and hidden player are let go, and the title does not end
+# before a minute without a touch. The log says so: a picture from then shows their view. The title's idle camera is sent away.
+#
+# Run with (an exact build 1.0.2.1 only; any other build logs why the scene was not run and plays as usual):
+#   set LARP_SCENE=WORK\ref\hustler\docs\scenes\test-spot.txt
+#   set LARP_SCENE_END=quit        (or stay, the default: the run goes on after the last step)
+#   set LARP_SCENE_SHOTS=<folder>  (default: the folder of LARP_LOG_FILE, else a scenes folder beside the title's temp folder)
+# The log's "scene:" lines say each step, and the player's place at the end of the run.
+#
+# The test spot. These are PengVIn's downtown coordinates (the first stop of its tour), NOT yet the street the
+# test route reaches: read that street off a run's "scene: the player ends at x=.. y=.. z=.." line (run once with
+# only the `go` line, or with LARP_SCENE_END=stay after the route) and replace the three numbers.
+go testspot -652.87 -182.82 2.39 -
+clock 12:00
+weather am_sunny
+empty on
+player hide
+freeze on
+wait 5
+shot testspot-noon

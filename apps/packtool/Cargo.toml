@@ -1,0 +1,18 @@
+[package]
+name = "hustler-packtool"
+description = "Opens, checks, unpacks and builds render.pack and render.pipelines, the two files the game's PC program draws with (docs/PC_RENDER.md)."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "packtool"
+path = "src/main.rs"
+
+[dependencies]
+blake3.workspace = true
+
+[lints]
+workspace = true
