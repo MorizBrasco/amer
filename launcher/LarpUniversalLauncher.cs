@@ -31,8 +31,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Moriz Brasco / AMER")]
 [assembly: AssemblyProduct("AMER")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Moriz Brasco — GNU GPL-3.0-or-later")]
-[assembly: AssemblyVersion("7.0.0.0")]
-[assembly: AssemblyFileVersion("7.0.0.0")]
+[assembly: AssemblyVersion("7.0.1.0")]
+[assembly: AssemblyFileVersion("7.0.1.0")]
 
 namespace AmerLauncher
 {
@@ -206,6 +206,15 @@ namespace AmerLauncher
             public uint Flags;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DXGI_QUERY_VIDEO_MEMORY_INFO
+        {
+            public ulong Budget;
+            public ulong CurrentUsage;
+            public ulong AvailableForReservation;
+            public ulong CurrentReservation;
+        }
+
         [DllImport("dxgi.dll")]
         private static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr ppFactory);
 
@@ -215,15 +224,30 @@ namespace AmerLauncher
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int GetDesc1Delegate(IntPtr adapter, out DXGI_ADAPTER_DESC1 desc);
 
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int QueryVideoMemoryInfoDelegate(IntPtr adapter3, uint nodeIndex, uint memorySegmentGroup, out DXGI_QUERY_VIDEO_MEMORY_INFO info);
+
         public class GpuInfo
         {
             public string Name = "Unknown GPU";
             public uint VendorId = 0;
             public ulong VramBytes = 0;
+            public ulong WddmBudgetBytes = 0;
+            public string DriverVersion = "";
+            public int NvidiaDriverMajor = 0;
             public double VramGB { get { return VramBytes / (1024.0 * 1024.0 * 1024.0); } }
+            public double WddmBudgetGB
+            {
+                get
+                {
+                    if (WddmBudgetBytes > 0) return WddmBudgetBytes / (1024.0 * 1024.0 * 1024.0);
+                    return VramGB > 0.5 ? VramGB * 0.87 : 5.03;
+                }
+            }
             public bool IsNvidia { get { return VendorId == 0x10DE; } }
             public bool IsAmd { get { return VendorId == 0x1002; } }
             public bool IsIntel { get { return VendorId == 0x8086; } }
+            public bool IsNvidia621Driver { get { return IsNvidia && NvidiaDriverMajor == 621; } }
             public bool IsNvidiaAdaOrNewer
             {
                 get
@@ -304,6 +328,7 @@ namespace AmerLauncher
                                 best.Name = (desc.Description ?? "GPU").Trim();
                                 best.VendorId = desc.VendorId;
                                 best.VramBytes = vram;
+                                best.WddmBudgetBytes = QueryAdapterWddmBudgetBytes(adapter);
                             }
                         }
                     }
@@ -312,7 +337,125 @@ namespace AmerLauncher
             }
             catch { }
             finally { if (factory != IntPtr.Zero) Marshal.Release(factory); }
+            if (best.IsNvidia)
+            {
+                int drvMajor;
+                string drvVer = DetectNvidiaDriverVersion(best.Name, out drvMajor);
+                best.DriverVersion = drvVer ?? "";
+                best.NvidiaDriverMajor = drvMajor;
+            }
             return best;
+        }
+
+        private static ulong QueryAdapterWddmBudgetBytes(IntPtr adapter)
+        {
+            if (adapter == IntPtr.Zero) return 0;
+            Guid iidAdapter3 = new Guid("645967A4-1392-4310-A798-8053CE3E93FD");
+            IntPtr adapter3 = IntPtr.Zero;
+            try
+            {
+                if (Marshal.QueryInterface(adapter, ref iidAdapter3, out adapter3) == 0 && adapter3 != IntPtr.Zero)
+                {
+                    IntPtr vtbl3 = Marshal.ReadIntPtr(adapter3);
+                    QueryVideoMemoryInfoDelegate queryMem = (QueryVideoMemoryInfoDelegate)Marshal.GetDelegateForFunctionPointer(
+                        Marshal.ReadIntPtr(vtbl3, 14 * IntPtr.Size), typeof(QueryVideoMemoryInfoDelegate));
+                    DXGI_QUERY_VIDEO_MEMORY_INFO info;
+                    if (queryMem(adapter3, 0, 0, out info) == 0)
+                        return info.Budget;
+                }
+            }
+            catch { }
+            finally
+            {
+                if (adapter3 != IntPtr.Zero) Marshal.Release(adapter3);
+            }
+            return 0;
+        }
+
+        public static string FormatNvidiaDriverVersion(string rawVersion, out int major)
+        {
+            major = 0;
+            if (string.IsNullOrWhiteSpace(rawVersion)) return "";
+            string s = rawVersion.Trim();
+            string[] parts = s.Split('.');
+            if (parts.Length == 4)
+            {
+                int p2, p3;
+                if (int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out p2)
+                    && int.TryParse(parts[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out p3)
+                    && p2 >= 11 && p2 <= 29 && p3 >= 0 && p3 <= 9999)
+                {
+                    major = (p2 - 10) * 100 + (p3 / 100);
+                    int minor = p3 % 100;
+                    return string.Format(CultureInfo.InvariantCulture, "{0}.{1:00}", major, minor);
+                }
+            }
+            else if (parts.Length == 2)
+            {
+                int p0, p1;
+                if (int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out p0)
+                    && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out p1)
+                    && p0 >= 300 && p0 <= 1999 && p1 >= 0 && p1 <= 99)
+                {
+                    major = p0;
+                    return string.Format(CultureInfo.InvariantCulture, "{0}.{1:00}", p0, p1);
+                }
+            }
+            return "";
+        }
+
+        public static string DetectNvidiaDriverVersion(string preferredGpuName, out int major)
+        {
+            major = 0;
+            const string DisplayClassKey = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+            string fallbackVer = "";
+            int fallbackMajor = 0;
+            try
+            {
+                using (RegistryKey cls = Registry.LocalMachine.OpenSubKey(DisplayClassKey, false))
+                {
+                    if (cls == null) return "";
+                    string[] subNames = cls.GetSubKeyNames();
+                    for (int i = 0; i < subNames.Length; i++)
+                    {
+                        if (subNames[i].Length != 4 || !char.IsDigit(subNames[i][0])) continue;
+                        try
+                        {
+                            using (RegistryKey sub = cls.OpenSubKey(subNames[i], false))
+                            {
+                                if (sub == null) continue;
+                                string matchId = (sub.GetValue("MatchingDeviceId") as string) ?? "";
+                                string provider = (sub.GetValue("ProviderName") as string) ?? "";
+                                bool isNv = matchId.IndexOf("VEN_10DE", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || provider.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0;
+                                if (!isNv) continue;
+
+                                string rawVer = (sub.GetValue("DriverVersion") as string) ?? "";
+                                int parsedMajor;
+                                string formatted = FormatNvidiaDriverVersion(rawVer, out parsedMajor);
+                                if (string.IsNullOrEmpty(formatted)) continue;
+
+                                string desc = ((sub.GetValue("DriverDesc") as string) ?? "").Trim();
+                                if (!string.IsNullOrEmpty(preferredGpuName) && !string.IsNullOrEmpty(desc)
+                                    && desc.Equals(preferredGpuName.Trim(), StringComparison.OrdinalIgnoreCase))
+                                {
+                                    major = parsedMajor;
+                                    return formatted;
+                                }
+                                if (string.IsNullOrEmpty(fallbackVer))
+                                {
+                                    fallbackVer = formatted;
+                                    fallbackMajor = parsedMajor;
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            major = fallbackMajor;
+            return fallbackVer;
         }
     }
 
@@ -916,7 +1059,7 @@ namespace AmerLauncher
             new KeybindDef("Movement", "Move / Steer Left", "Strafe left or steer left.", "MoveLeft", "move_left", "A", "A"),
             new KeybindDef("Movement", "Move / Steer Right", "Strafe right or steer right.", "MoveRight", "move_right", "D", "D"),
             new KeybindDef("Movement", "Sprint", "Hold or tap to sprint on foot.", "A", "crouch", "Shift, Enter", "SHIFT"),
-            new KeybindDef("Movement", "Jump / Climb", "Jump, vault, and climb.", "X", "sprint", "Space", "SPACE"),
+            new KeybindDef("Movement", "Jump / Climb", "Jump, vault, and climb.", "X", "sprint", "Space, X", "SPACE"),
             new KeybindDef("Movement", "Crouch / Stealth", "Toggle crouch or stealth.", "LS", "reload", "Ctrl", "CTRL"),
             new KeybindDef("Movement", "Walk Slowly", "Hold to walk slowly on foot.", null, "walk", null, "ALT"),
 
@@ -1028,6 +1171,28 @@ namespace AmerLauncher
             File.WriteAllLines(path, lines.ToArray(), new UTF8Encoding(false));
         }
 
+        public static bool IsKeyboardMouseEnabled(Dictionary<string, string> ini, bool isNativePc)
+        {
+            if (ini == null) return true;
+            string v;
+            if (!ini.TryGetValue(isNativePc ? "Enabled" : "enabled", out v) || string.IsNullOrWhiteSpace(v))
+                return true;
+            string t = v.Trim();
+            return !(t == "0" || t.Equals("false", StringComparison.OrdinalIgnoreCase) || t.Equals("off", StringComparison.OrdinalIgnoreCase));
+        }
+
+        public static void SetKeyboardMouseEnabledBoth(string larpRoot, bool enabled)
+        {
+            string v = enabled ? "1" : "0";
+            Dictionary<string, string> nat = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            nat["Enabled"] = v;
+            UpsertKeys(GetBindingsPath(larpRoot, true), nat, true);
+
+            Dictionary<string, string> cls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            cls["enabled"] = v;
+            UpsertKeys(GetBindingsPath(larpRoot, false), cls, false);
+        }
+
         public static void ApplyGtaRdrPreset(string path, bool isNativePc, bool preserveSens = true)
         {
             string dir = Path.GetDirectoryName(path);
@@ -1037,6 +1202,7 @@ namespace AmerLauncher
             StringBuilder sb = new StringBuilder();
             if (isNativePc)
             {
+                string kbmEnabled = IsKeyboardMouseEnabled(prev, true) ? "1" : "0";
                 string sens = prev.ContainsKey("Sensitivity") ? prev["Sensitivity"] : "0.135";
                 string aimSens = prev.ContainsKey("AimSensitivity") ? prev["AimSensitivity"] : "0.0015";
                 string invY = prev.ContainsKey("InvertY") ? prev["InvertY"] : "0";
@@ -1049,6 +1215,7 @@ namespace AmerLauncher
                 sb.AppendLine("# AMER Native PC Keybindings (GTA V / RDR2 PC Default Preset)");
                 sb.AppendLine("# Editable easily in AMER Launcher -> Settings -> Controls, or live via F10 -> Controls.");
                 sb.AppendLine("# Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F8 = auto-center, [/] = AimSensitivity");
+                sb.AppendLine("Enabled = " + kbmEnabled);
                 sb.AppendLine("Sensitivity = " + sens);
                 sb.AppendLine("NativeAim = 1");
                 sb.AppendLine("AimSensitivity = " + aimSens);
@@ -1074,6 +1241,7 @@ namespace AmerLauncher
             }
             else
             {
+                string kbmEnabled = IsKeyboardMouseEnabled(prev, false) ? "1" : "0";
                 string sens = prev.ContainsKey("sensitivity") ? prev["sensitivity"] : "1.50";
                 string invY = prev.ContainsKey("invert_y") ? prev["invert_y"] : "0";
                 string kbDrv = prev.ContainsKey("keyboard_driving") ? prev["keyboard_driving"] : "1";
@@ -1081,6 +1249,7 @@ namespace AmerLauncher
 
                 sb.AppendLine("# AMER Classic Keybindings (GTA V / RDR2 PC Default Preset)");
                 sb.AppendLine("# Editable easily in AMER Launcher -> Settings -> Controls, or live via F10 -> Controls.");
+                sb.AppendLine("enabled = " + kbmEnabled);
                 sb.AppendLine("profile = custom");
                 sb.AppendLine("sensitivity = " + sens);
                 sb.AppendLine("invert_y = " + invY);
@@ -1188,9 +1357,9 @@ namespace AmerLauncher
             return false;
         }
 
-        public static void SyncBindingToBoth(string larpRoot, KeybindDef def, string rawVal, bool sourceIsNative = true)
+        public static string SyncBindingToBoth(string larpRoot, KeybindDef def, string rawVal, bool sourceIsNative = true)
         {
-            if (def == null) return;
+            if (def == null) return "none";
             bool isTriggerPair = string.Equals(def.NativeKey, "RT", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(def.NativeKey, "LT", StringComparison.OrdinalIgnoreCase);
             bool hasMouseTok = IsMouseTokenList(rawVal);
@@ -1200,6 +1369,8 @@ namespace AmerLauncher
             bool writeNative = !string.IsNullOrEmpty(def.NativeKey) && (!isTriggerPair || sourceIsNative || hasMouseTok);
             bool writeClassic = !string.IsNullOrEmpty(def.ClassicKey) && (!isTriggerPair || !sourceIsNative || !hasMouseTok);
 
+            string savedNat = null;
+            string savedCls = null;
             if (writeNative)
             {
                 string natVal = FormatTokensForEngine(rawVal, true);
@@ -1207,17 +1378,25 @@ namespace AmerLauncher
                     natVal = EnsureNativeMenuAltKey(natVal, "Enter");
                 else if (string.Equals(def.NativeKey, "B", StringComparison.OrdinalIgnoreCase))
                     natVal = EnsureNativeMenuAltKey(natVal, "Backspace");
+                else if (string.Equals(def.NativeKey, "X", StringComparison.OrdinalIgnoreCase))
+                    natVal = EnsureNativeMenuAltKey(natVal, "X");
+                else if (string.Equals(def.NativeKey, "DpadRight", StringComparison.OrdinalIgnoreCase))
+                    natVal = EnsureNativeMenuAltKey(natVal, "Right");
+                savedNat = natVal;
                 var uNat = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 uNat[def.NativeKey] = natVal;
                 UpsertKeys(GetBindingsPath(larpRoot, true), uNat, true);
             }
             if (writeClassic)
             {
+                string clsVal = FormatTokensForEngine(rawVal, false);
+                savedCls = clsVal;
                 var uCls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 uCls["profile"] = "custom";
-                uCls[def.ClassicKey] = FormatTokensForEngine(rawVal, false);
+                uCls[def.ClassicKey] = clsVal;
                 UpsertKeys(GetBindingsPath(larpRoot, false), uCls, false);
             }
+            return (sourceIsNative ? savedNat : savedCls) ?? FormatTokensForEngine(rawVal, sourceIsNative);
         }
 
         public static string KeyToToken(Keys keyCode, bool isNativePc)
@@ -3401,20 +3580,21 @@ namespace AmerLauncher
             g.Clear(Parent != null ? Parent.BackColor : Pal.BgElevated);
 
             double safeTotal = Math.Max(2.0, TotalGb);
-            double frac = Math.Max(0.05, Math.Min(1.15, UsedGb / safeTotal));
-            Color barCol = frac > 0.92 ? Pal.Danger : (frac > 0.78 ? Pal.Warn : Pal.Ok);
+            double frac = Math.Max(0.05, Math.Min(1.25, UsedGb / safeTotal));
+            bool isOver = UsedGb > safeTotal + 0.05;
+            Color barCol = isOver ? Pal.Danger : (frac > 0.92 ? Pal.Warn : Pal.Ok);
 
             if (CompactMode)
             {
                 RectangleF boxC = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
                 using (SolidBrush bgC = new SolidBrush(Color.FromArgb(20, 23, 31))) Gfx.FillRound(g, bgC, boxC, 6 * Dpi);
-                using (Pen bdC = new Pen(Color.FromArgb(40, 46, 60), 1f)) Gfx.DrawRound(g, bdC, boxC, 6 * Dpi);
+                using (Pen bdC = new Pen(isOver ? Pal.Danger : Color.FromArgb(40, 46, 60), 1f)) Gfx.DrawRound(g, bdC, boxC, 6 * Dpi);
 
                 float padX = 10f * Dpi;
                 float innerW = Math.Max(40f, Width - padX * 2f);
                 using (Font fLbl = UiFont.Semi(7.3f))
-                using (SolidBrush bLbl = new SolidBrush(Pal.FgMuted))
-                    g.DrawString("VRAM", fLbl, bLbl, padX, 4f * Dpi);
+                using (SolidBrush bLbl = new SolidBrush(isOver ? Pal.Danger : Pal.FgMuted))
+                    g.DrawString(isOver ? "VRAM !" : "VRAM", fLbl, bLbl, padX, 4f * Dpi);
 
                 string numC = string.Format("{0:F1} / {1:F1} GB", UsedGb, safeTotal);
                 using (Font fNum = UiFont.Semi(8.0f))
@@ -4055,7 +4235,7 @@ namespace AmerLauncher
     // ========================================================================
     class LauncherForm : Form
     {
-        private const string AppVersion = "7.0.0";
+        private const string AppVersion = "7.0.1";
         private readonly string _larpRoot, _configPath;
         private readonly NativeApi.GpuInfo _gpu;
         private readonly Size _nativeRes;
@@ -4088,6 +4268,10 @@ namespace AmerLauncher
         private AppUpdater.ReleaseInfo _pendingUpdate = null;
         private string _missingAction = "";
         private int? _nvShaderHeapMb = null;
+        private string _nvShaderHeapMissingExes = "";
+        private bool _nvDriverWarned = false;
+        private double _estimatedVramGb = 0.0;
+        private double _wddmBudgetGb = 5.03;
         private bool _pagefilePrompted = false;
         private bool _diskSuboptPrompted = false;
         private System.Windows.Forms.Timer _diskWatchTimer;
@@ -4180,7 +4364,8 @@ namespace AmerLauncher
 
         // Controls & Keybind Editor
         private SegmentedControl _segPrompts, _segCtrlTarget, _segAutoCenter;
-        private ToggleSwitch _tgDualSense, _tgInvertY, _tgKbDriving, _tgWheelSwitch;
+        private ToggleSwitch _tgKbmEnabled, _tgDualSense, _tgInvertY, _tgKbDriving, _tgWheelSwitch;
+        private Label _lblKbmToggle, _lblCtrlHint;
         private ModernDropdown _ddAimSens;
         private ModernDropdown _ddSprintMode;
         private FlowLayoutPanel _ctrlListHost;
@@ -4191,8 +4376,8 @@ namespace AmerLauncher
         private TextBox _txtAdvSearch;
         private readonly List<SettingRowPanel> _iniRows = new List<SettingRowPanel>();
         private readonly Dictionary<string, AccentButton> _advCatButtons = new Dictionary<string, AccentButton>();
-        private Label _lblGameDirVal, _lblNvHeapVal, _lblPagefileVal, _lblDiskVal, _lblAdvUpdateVal;
-        private AccentButton _btnNvHeap, _btnPagefile, _btnAdvCheckUpdate;
+        private Label _lblGameDirVal, _lblNvHeapVal, _lblNvDriverVal, _lblPagefileVal, _lblDiskVal, _lblAdvUpdateVal;
+        private AccentButton _btnNvHeap, _btnNvDriverInfo, _btnPagefile, _btnAdvCheckUpdate;
 
         // Logs
         private TextBox _txtConsole;
@@ -5339,6 +5524,12 @@ namespace AmerLauncher
                 if (File.Exists(bindPath))
                 {
                     Dictionary<string, string> bindIni = KeybindManager.ReadIni(bindPath);
+                    if (!KeybindManager.IsKeyboardMouseEnabled(bindIni, isNative))
+                    {
+                        items.Add(PlaySettingHudItem.Row("Keyboard & Mouse", "Off", "ctrl", 1));
+                    }
+                    else
+                    {
                     string sensRaw;
                     string sensDisp = "Default";
                     if (isNative)
@@ -5378,6 +5569,7 @@ namespace AmerLauncher
                         int showLim = Math.Min(6, customBinds.Count);
                         for (int i = 0; i < showLim; i++)
                             items.Add(PlaySettingHudItem.Row("  " + customBinds[i].Key, UiFont.FormatLabel(customBinds[i].Value), "ctrl", 1));
+                    }
                     }
                 }
             }
@@ -5453,6 +5645,13 @@ namespace AmerLauncher
             _btnNvHeap.Click += (s, e) => ApplyNvShaderHeap();
             nvHeapBox.Controls.AddRange(new Control[] { _lblNvHeapVal, _btnNvHeap });
 
+            Panel nvDrvBox = new Panel { Size = Z(290, 30), BackColor = Color.Transparent };
+            _lblNvDriverVal = new Label { Text = "Checking...", Location = P(0, 6), Size = Z(172, 20), AutoEllipsis = true, TextAlign = ContentAlignment.MiddleRight, Font = UiFont.Text(8.2f) };
+            _mutedLabels.Add(_lblNvDriverVal);
+            _btnNvDriverInfo = new AccentButton("Driver Info") { Location = P(180, 0), Size = Z(110, 30) };
+            _btnNvDriverInfo.Click += (s, e) => ShowNvDriverInfoDialog();
+            nvDrvBox.Controls.AddRange(new Control[] { _lblNvDriverVal, _btnNvDriverInfo });
+
             Panel pagefileBox = new Panel { Size = Z(290, 30), BackColor = Color.Transparent };
             _lblPagefileVal = new Label { Text = "Checking...", Location = P(0, 6), Size = Z(134, 20), AutoEllipsis = true, TextAlign = ContentAlignment.MiddleRight, Font = UiFont.Text(8.2f) };
             _mutedLabels.Add(_lblPagefileVal);
@@ -5503,7 +5702,8 @@ namespace AmerLauncher
             AddRow(flp, "Upscaler Files", "DLSS, FSR, and XeSS support libraries.", rtBox);
             if (_gpu.IsNvidia && NeedsExternalMfg()) AddRow(flp, "Multi-Frame Gen Unlocker", "Required for 3x–6x DLSS Frame Gen on RTX 20/30 cards.", mfgBox);
             AddRow(flp, "High-Performance GPU", "Ensure Windows runs the game on your dedicated graphics card.", gpuBox);
-            if (_gpu.IsNvidia) AddRow(flp, "Shader Cache Limit", "Raise NVIDIA shader memory limit to prevent crashes.", nvHeapBox);
+            if (_gpu.IsNvidia) AddRow(flp, "Shader Cache Limit", "Raise NVIDIA shader memory limit across Classic & Native PC to prevent crashes.", nvHeapBox);
+            if (_gpu.IsNvidia) AddRow(flp, "NVIDIA Driver", "Recommended: 616.92 or 617.42 (621.x has known crashes & visual artifacts).", nvDrvBox);
             AddRow(flp, "Virtual Memory", "Keep enough Windows virtual memory for large city loads.", pagefileBox);
             AddRow(flp, "Free Disk Space", "Recommended free space for shader and streaming cache.", diskBox);
             AddRow(flp, "Import Saves", "Copy save files from another folder (backs up existing saves).", savesBox);
@@ -5523,13 +5723,84 @@ namespace AmerLauncher
             // Descriptions are now rendered directly inline on full-width setting rows.
         }
 
+        public static double EstimateVramUsageGb(
+            bool isNativePc, bool isRtOn, int width, int height, double scale,
+            string consoleProfile, string frameGen, string fgBackend,
+            bool dlssRrActive, bool strictTiledAlias,
+            string vramTier, int tuneIdx,
+            string textureDetail, string directionalShadow, string crowdDensity,
+            string bvhQuality, string lodScale)
+        {
+            double est = isNativePc ? 4.20 : (isRtOn ? 4.25 : 4.05);
+
+            double mpix = Math.Max(0.25, (Math.Max(640, width) * (double)Math.Max(360, height)) / 2073600.0);
+            double clampedScale = Math.Max(0.33, Math.Min(1.0, scale));
+            est += Math.Max(0.15, mpix * clampedScale * 0.70);
+
+            if (!string.IsNullOrEmpty(consoleProfile) && !consoleProfile.Equals("series-s", StringComparison.OrdinalIgnoreCase))
+                est += 0.45;
+            if (dlssRrActive)
+                est += 0.35;
+
+            if (!string.IsNullOrEmpty(frameGen) && !frameGen.Equals("off", StringComparison.OrdinalIgnoreCase))
+            {
+                string fb = (fgBackend ?? "").Trim().ToLowerInvariant();
+                if (fb == "mvfg") est += 0.05;
+                else if (fb == "fsr") est += 0.25;
+                else if (fb == "xess") est += 0.35;
+                else est += 0.45;
+            }
+            if (!isNativePc && strictTiledAlias)
+                est += 0.25;
+
+            if (!string.IsNullOrEmpty(textureDetail))
+            {
+                if (textureDetail.IndexOf("2", StringComparison.Ordinal) >= 0) est -= 0.45;
+                else if (textureDetail.IndexOf("1", StringComparison.Ordinal) >= 0) est -= 0.22;
+            }
+
+            bool hasLowBvhOrLod = (!string.IsNullOrEmpty(bvhQuality) && bvhQuality.Equals("low", StringComparison.OrdinalIgnoreCase));
+            if (!hasLowBvhOrLod && !string.IsNullOrEmpty(lodScale))
+            {
+                double lodParsed;
+                if (double.TryParse(lodScale, NumberStyles.Float, CultureInfo.InvariantCulture, out lodParsed) && lodParsed <= 0.6)
+                    hasLowBvhOrLod = true;
+            }
+
+            if (isNativePc)
+            {
+                if (tuneIdx >= 2 || (tuneIdx >= 1 && string.Equals(vramTier, "4 GB", StringComparison.OrdinalIgnoreCase)))
+                    est -= 0.12; // 300m BVH clamp (~100-150 MiB)
+                if (hasLowBvhOrLod)
+                    est -= 0.10;
+            }
+            else
+            {
+                if (tuneIdx > 0 && string.Equals(vramTier, "4 GB", StringComparison.OrdinalIgnoreCase)) est -= 0.35;
+                else if (tuneIdx > 0 && string.Equals(vramTier, "6 GB", StringComparison.OrdinalIgnoreCase)) est -= 0.25;
+                if (hasLowBvhOrLod)
+                    est -= 0.10;
+            }
+            if (tuneIdx >= 2)
+                est -= 0.10; // Dynamic Scene Guard
+
+            if (!string.IsNullOrEmpty(directionalShadow))
+            {
+                if (directionalShadow.Equals("ultra", StringComparison.OrdinalIgnoreCase)) est += 0.40;
+                else if (directionalShadow.Equals("high", StringComparison.OrdinalIgnoreCase)) est += 0.20;
+            }
+            if (!string.IsNullOrEmpty(crowdDensity))
+            {
+                if (crowdDensity.StartsWith("150", StringComparison.Ordinal)) est += 0.28;
+                else if (crowdDensity.StartsWith("125", StringComparison.Ordinal)) est += 0.16;
+            }
+
+            return Math.Round(Math.Max(2.2, est), 2);
+        }
+
         private void UpdateVramMeter()
         {
-            if (_vramMeter == null) return;
-            double totalGb = _gpu != null && _gpu.VramGB > 0.5 ? _gpu.VramGB : 6.0;
-            double est = 3.55; // Base RAGE9 scene + world assets
-
-            // Resolution & render scale
+            double budgetGb = _gpu != null ? _gpu.WddmBudgetGB : 5.03;
             int rw = _nativeRes.Width, rh = _nativeRes.Height;
             if (!string.IsNullOrEmpty(_cfg.Resolution) && !_cfg.Resolution.Equals("Auto", StringComparison.OrdinalIgnoreCase))
             {
@@ -5541,44 +5812,45 @@ namespace AmerLauncher
             double parsedScale;
             if (double.TryParse(_cfg.UpscalerScale, NumberStyles.Float, CultureInfo.InvariantCulture, out parsedScale))
                 scale = Math.Max(0.33, Math.Min(1.0, parsedScale));
-            double mpix = (rw * rh) / 2073600.0; // relative to 1080p
-            est += Math.Max(0.15, mpix * scale * 0.65);
 
-            if (string.Equals(_cfg.Console, "series-x", StringComparison.OrdinalIgnoreCase)) est += 0.55;
-            if (IsEffectiveNativePc() || IsEffectiveRtOn()) est += 0.45;
-            if (_cfg.DlssRr && IsRtxHardwareCapable() && HasDlssRrDll()) est += 0.35;
-            if (_cfg.FrameGen != "off") est += 0.42;
-            if (!IsEffectiveNativePc() && _cfg.StrictTiledAlias) est += 0.25;
-
+            bool isNative = IsEffectiveNativePc();
+            bool isRtOn = isNative || IsEffectiveRtOn();
+            string fgBack = isNative ? EffectiveNativeFgBackend() : EffectiveFgBackend();
+            bool rrActive = _cfg.DlssRr && IsRtxHardwareCapable() && HasDlssRrDll();
             string vramTier = EffectiveVramMode();
             int tuneIdx = DetectTuningStopIndex();
-            if (tuneIdx > 0 && vramTier == "4 GB") est -= 1.05;
-            else if (tuneIdx > 0 && vramTier == "6 GB") est -= 0.45;
-            if (tuneIdx == 2) est -= 0.15; // Dynamic Scene Guard trims peak crowd/traffic memory
 
             Dictionary<string, string> ini = GameSettingsIni.Load(GameSettingsIni.GetPath(_larpRoot));
-            string tex;
-            if (ini.TryGetValue("texture_detail", out tex))
-            {
-                if (tex.IndexOf("2", StringComparison.Ordinal) >= 0) est -= 0.70;
-                else if (tex.IndexOf("1", StringComparison.Ordinal) >= 0) est -= 0.35;
-            }
-            string ds;
-            if (ini.TryGetValue("directional_shadow_quality", out ds))
-            {
-                if (ds.Equals("ultra", StringComparison.OrdinalIgnoreCase)) est += 0.45;
-                else if (ds.Equals("high", StringComparison.OrdinalIgnoreCase)) est += 0.22;
-            }
-            string crowdVal;
-            if (ini.TryGetValue("crowd_density", out crowdVal) && crowdVal.StartsWith("125", StringComparison.Ordinal)) est += 0.18;
-            else if (ini.TryGetValue("crowd_density", out crowdVal) && crowdVal.StartsWith("150", StringComparison.Ordinal)) est += 0.30;
-            est = Math.Max(2.2, est);
+            string tex = ""; ini.TryGetValue("texture_detail", out tex);
+            string ds = ""; ini.TryGetValue("directional_shadow_quality", out ds);
+            string crowdVal = ""; ini.TryGetValue("crowd_density", out crowdVal);
+            string bvhVal = ""; ini.TryGetValue("bvh_quality", out bvhVal);
+            string lodVal = "";
+            if (!ini.TryGetValue("lod_scale", out lodVal)) ini.TryGetValue("object_detail_distance", out lodVal);
 
-            double ratio = est / Math.Max(2.0, totalGb);
+            double est = EstimateVramUsageGb(
+                isNative, isRtOn, rw, rh, scale,
+                _cfg.Console, _cfg.FrameGen, fgBack,
+                rrActive, _cfg.StrictTiledAlias,
+                vramTier, tuneIdx,
+                tex, ds, crowdVal, bvhVal, lodVal);
+
+            _estimatedVramGb = est;
+            _wddmBudgetGb = Math.Max(2.0, budgetGb);
+
+            if (_vramMeter == null) return;
+            bool isOver = _estimatedVramGb > _wddmBudgetGb + 0.05;
+            double ratio = _estimatedVramGb / _wddmBudgetGb;
             _vramMeter.GpuLabel = (_gpu != null ? _gpu.Name.Replace("NVIDIA GeForce ", "") : "GPU");
-            _vramMeter.UsedGb = est;
-            _vramMeter.TotalGb = totalGb;
-            _vramMeter.TierTag = ratio > 0.92 ? "Tight" : (ratio > 0.78 ? "Balanced" : "Optimal");
+            _vramMeter.UsedGb = _estimatedVramGb;
+            _vramMeter.TotalGb = _wddmBudgetGb;
+            _vramMeter.TierTag = isOver ? "Over VRAM" : (ratio > 0.92 ? "Tight" : "OK");
+            if (_toolTip != null)
+            {
+                _toolTip.SetToolTip(_vramMeter, string.Format(CultureInfo.InvariantCulture,
+                    "Estimated VRAM: ~{0:F2} GB vs Windows WDDM budget {1:F2} GB ({2}).\nActual usage varies by ±0.3 GB depending on city density and background apps.",
+                    _estimatedVramGb, _wddmBudgetGb, _vramMeter.TierTag));
+            }
             _vramMeter.Invalidate();
         }
 
@@ -5991,18 +6263,59 @@ namespace AmerLauncher
             AccentButton btnIni = new AccentButton("Open File") { Location = P(180, 6), Size = Z(92, 30) };
             btnIni.Click += (s, e) => OpenControlsIni(IsEffectiveNativePc());
 
-            Label lblHint = new Label
+            _lblKbmToggle = new Label
+            {
+                Text = "Keyboard & Mouse",
+                UseMnemonic = false,
+                AutoSize = true,
+                Font = UiFont.Semi(9.0f),
+                Cursor = Cursors.Hand
+            };
+            _tgKbmEnabled = new ToggleSwitch(_dpi) { Checked = true };
+            string kbmTip = "Built-in Keyboard & Mouse input. Turn off for third-party input mods (e.g. TrueKeys) or controller-only play. Restart game to apply.";
+            _toolTip.SetToolTip(_lblKbmToggle, kbmTip);
+            _toolTip.SetToolTip(_tgKbmEnabled, kbmTip);
+            _lblKbmToggle.Click += (s, e) => { if (_tgKbmEnabled.Enabled) _tgKbmEnabled.Checked = !_tgKbmEnabled.Checked; };
+            _tgKbmEnabled.CheckedChanged += (s, e) =>
+            {
+                if (_loadingUi) return;
+                bool on = _tgKbmEnabled.Checked;
+                try
+                {
+                    KeybindManager.SetKeyboardMouseEnabledBoth(_larpRoot, on);
+                    _lblHeroStatus.Text = on
+                        ? "Built-in Keyboard & Mouse enabled (restart game if already running)."
+                        : "Built-in Keyboard & Mouse disabled for external mods / controller-only (restart game to apply).";
+                    RefreshKeybindEditor();
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(this, "Failed to update Keyboard & Mouse setting:\n" + ex.Message, "AMER — Controls", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            };
+
+            _lblCtrlHint = new Label
             {
                 Text = "Synced automatically across Native & Classic  \u00B7  Click to bind  \u00B7  Right-click to clear",
+                UseMnemonic = false,
                 Location = P(2, 41),
-                Size = Z(560, 18),
+                Size = Z(680, 18),
                 AutoEllipsis = true,
                 Font = UiFont.Text(8.2f),
                 Tag = "muted"
             };
-            _mutedLabels.Add(lblHint);
+            _mutedLabels.Add(_lblCtrlHint);
 
-            bar.Controls.AddRange(new Control[] { btnPresetGta, btnIni, lblHint });
+            Action layoutCtrlBar = () =>
+            {
+                int rightEdge = Math.Max(S(460), bar.ClientSize.Width - S(6));
+                _tgKbmEnabled.Location = new Point(rightEdge - _tgKbmEnabled.Width, S(10));
+                _lblKbmToggle.Location = new Point(_tgKbmEnabled.Left - _lblKbmToggle.PreferredWidth - S(10), S(12));
+                _lblCtrlHint.Width = Math.Max(S(420), bar.ClientSize.Width - S(8));
+            };
+            bar.Resize += (s, e) => layoutCtrlBar();
+            bar.Controls.AddRange(new Control[] { btnPresetGta, btnIni, _lblKbmToggle, _tgKbmEnabled, _lblCtrlHint });
+            layoutCtrlBar();
 
             CardPanel card = MakeCard(false, S(380));
             card.Dock = DockStyle.Fill;
@@ -6080,6 +6393,7 @@ namespace AmerLauncher
                 Dictionary<string, string> u = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 u[key] = string.IsNullOrWhiteSpace(value) ? "none" : value.Trim();
                 if (!isNativePc && !key.Equals("sensitivity", StringComparison.OrdinalIgnoreCase)
+                    && !key.Equals("enabled", StringComparison.OrdinalIgnoreCase)
                     && !key.Equals("invert_y", StringComparison.OrdinalIgnoreCase)
                     && !key.Equals("keyboard_driving", StringComparison.OrdinalIgnoreCase)
                     && !key.Equals("vehicle_auto_center", StringComparison.OrdinalIgnoreCase))
@@ -6129,6 +6443,23 @@ namespace AmerLauncher
             }
         }
 
+        private void UpdateControlsHint(bool kbmOn)
+        {
+            if (_lblCtrlHint == null) return;
+            if (kbmOn)
+            {
+                _lblCtrlHint.Text = "Synced automatically across Native & Classic  \u00B7  Click to bind  \u00B7  Right-click to clear";
+                _lblCtrlHint.Tag = "muted";
+                if (_pal != null) _lblCtrlHint.ForeColor = _pal.FgMuted;
+            }
+            else
+            {
+                _lblCtrlHint.Text = "Keyboard & Mouse input disabled (external input mods / controller only)  \u00B7  Restart game to apply";
+                _lblCtrlHint.Tag = "status_warn";
+                if (_pal != null) _lblCtrlHint.ForeColor = _pal.Warn;
+            }
+        }
+
         private void RefreshKeybindEditor()
         {
             if (_ctrlListHost == null) return;
@@ -6136,6 +6467,7 @@ namespace AmerLauncher
             KeybindManager.EnsureExistsWithPreset(_larpRoot, isNative);
             string iniPath = KeybindManager.GetBindingsPath(_larpRoot, isNative);
             Dictionary<string, string> ini = KeybindManager.ReadIni(iniPath);
+            bool kbmOn = KeybindManager.IsKeyboardMouseEnabled(ini, isNative);
 
             _loadingUi = true;
             _ctrlListHost.SuspendLayout();
@@ -6146,6 +6478,9 @@ namespace AmerLauncher
                     if (c != null && c.Parent != null) c.Parent.Controls.Remove(c);
                 }
                 ClearAndDisposeControls(_ctrlListHost.Controls);
+
+                if (_tgKbmEnabled != null) _tgKbmEnabled.Checked = kbmOn;
+                UpdateControlsHint(kbmOn);
 
                 _segPrompts.SelectedValue = _cfg.Prompts;
                 _tgDualSense.Checked = _cfg.DualSense;
@@ -6182,6 +6517,13 @@ namespace AmerLauncher
                     string wsVal;
                     _tgWheelSwitch.Checked = !ini.TryGetValue("WheelWeaponSwitch", out wsVal) || (wsVal != "0" && !wsVal.Equals("false", StringComparison.OrdinalIgnoreCase));
                 }
+
+                _ddAimSens.Enabled = kbmOn;
+                _tgInvertY.Enabled = kbmOn;
+                _tgKbDriving.Enabled = kbmOn;
+                _segAutoCenter.Enabled = kbmOn;
+                _ddSprintMode.Enabled = kbmOn;
+                _tgWheelSwitch.Enabled = kbmOn;
 
                 AddRow(_ctrlListHost, "Button Prompts", "Controller or keyboard icons shown in-game.", _segPrompts);
                 if (!isNative) AddRow(_ctrlListHost, "DualSense Features", "PS5 adaptive triggers and haptics.", _tgDualSense);
@@ -6221,7 +6563,7 @@ namespace AmerLauncher
                         curVal = defVal ?? "none";
 
                     bool isUnbound = string.IsNullOrWhiteSpace(curVal) || string.Equals(curVal, "none", StringComparison.OrdinalIgnoreCase);
-                    AccentButton btnBind = new AccentButton(isUnbound ? "Unbound" : curVal) { Size = Z(156, 30), KeycapStyle = true, Tag = curVal };
+                    AccentButton btnBind = new AccentButton(isUnbound ? "Unbound" : curVal) { Size = Z(156, 30), KeycapStyle = true, Tag = curVal, Enabled = kbmOn };
                     KeybindDef capDef = def;
                     string capLabel = def.Label;
                     bool capNative = isNative;
@@ -6234,10 +6576,10 @@ namespace AmerLauncher
                             if (dr == DialogResult.OK && !string.IsNullOrEmpty(dlg.CapturedToken))
                             {
                                 string tok = dlg.CapturedToken;
-                                btnBind.Tag = tok;
-                                btnBind.Text = string.Equals(tok, "none", StringComparison.OrdinalIgnoreCase) ? "Unbound" : tok;
+                                string saved = KeybindManager.SyncBindingToBoth(_larpRoot, capDef, tok, capNative);
+                                btnBind.Tag = saved;
+                                btnBind.Text = string.Equals(saved, "none", StringComparison.OrdinalIgnoreCase) ? "Unbound" : saved;
                                 btnBind.Invalidate();
-                                KeybindManager.SyncBindingToBoth(_larpRoot, capDef, tok, capNative);
                                 RefreshPlaySettingsSummary();
                             }
                             else if (dr == DialogResult.Retry && dlg.WantsManualText)
@@ -6246,10 +6588,10 @@ namespace AmerLauncher
                                 if (manual != null)
                                 {
                                     string clean = string.IsNullOrWhiteSpace(manual) ? "none" : manual.Trim();
-                                    btnBind.Tag = clean;
-                                    btnBind.Text = string.Equals(clean, "none", StringComparison.OrdinalIgnoreCase) ? "Unbound" : clean;
+                                    string saved = KeybindManager.SyncBindingToBoth(_larpRoot, capDef, clean, capNative);
+                                    btnBind.Tag = saved;
+                                    btnBind.Text = string.Equals(saved, "none", StringComparison.OrdinalIgnoreCase) ? "Unbound" : saved;
                                     btnBind.Invalidate();
-                                    KeybindManager.SyncBindingToBoth(_larpRoot, capDef, clean, capNative);
                                     RefreshPlaySettingsSummary();
                                 }
                             }
@@ -6884,6 +7226,7 @@ namespace AmerLauncher
             if (_subUp != null) _subUp.Visible = _activeSettingsSub == "up";
             if (_subGfx != null) _subGfx.Visible = _activeSettingsSub == "gfx";
             if (_subCtrl != null) _subCtrl.Visible = _activeSettingsSub == "ctrl";
+            if (_activeSettingsSub == "ctrl" && _ctrlListHost != null) _ctrlListHost.AutoScrollPosition = Point.Empty;
             if (_subMods != null) _subMods.Visible = _activeSettingsSub == "mods";
             if (_subAdv != null) _subAdv.Visible = _activeSettingsSub == "adv";
             if (_tabGen != null) { _tabGen.Primary = _activeSettingsSub == "gen"; _tabGen.Invalidate(); }
@@ -7624,6 +7967,19 @@ namespace AmerLauncher
                     : (_nvShaderHeapMb.HasValue
                         ? (_nvShaderHeapMb.Value >= 1024 ? _nvShaderHeapMb.Value + " MiB (OK)" : _nvShaderHeapMb.Value + " MiB (Default)")
                         : "Checking...");
+                _toolTip.SetToolTip(_lblNvHeapVal, !string.IsNullOrEmpty(_nvShaderHeapMissingExes)
+                    ? "Needs 1024+ MiB shader heap: " + _nvShaderHeapMissingExes
+                    : "NVIDIA Shader Heap checked across installed AMER engines (Classic & Native PC).");
+            }
+            if (_lblNvDriverVal != null)
+            {
+                if (!_gpu.IsNvidia) _lblNvDriverVal.Text = "N/A";
+                else if (string.IsNullOrEmpty(_gpu.DriverVersion)) _lblNvDriverVal.Text = "Unknown";
+                else if (_gpu.IsNvidia621Driver) _lblNvDriverVal.Text = _gpu.DriverVersion + " (Unstable)";
+                else _lblNvDriverVal.Text = _gpu.DriverVersion + " (OK)";
+                _toolTip.SetToolTip(_lblNvDriverVal, _gpu.IsNvidia621Driver
+                    ? "NVIDIA 621.x drivers have known crashes and visual artifacts. Rollback to 617.42 or 616.92."
+                    : "Detected NVIDIA driver version. Recommended: 616.92 or 617.42.");
             }
             if (_lblSavesVal != null)
                 _lblSavesVal.Text = HasAnyFile(Path.Combine(_larpRoot, @"data\7952987A\saves")) ? "Saves present" : "Empty";
@@ -7668,7 +8024,10 @@ namespace AmerLauncher
             bool needFgDll = (fgBack == "dlss" || fgBack == "dlss-mfg") && (!hasDlssFg || (isNativePc && !hasStreamline) || (fgBack == "dlss-mfg" && NeedsExternalMfg() && !hasStreamline));
             bool needXess = !isNativePc && string.Equals(_cfg.Upscaler, "xess", StringComparison.OrdinalIgnoreCase) && !hasXess;
             bool needXessFg = string.Equals(fgBack, "xess", StringComparison.OrdinalIgnoreCase) && !hasXessFg;
+            UpdateVramMeter();
             bool needNvHeap = _gpu.IsNvidia && _nvShaderHeapMb.HasValue && _nvShaderHeapMb.Value < 1024;
+            bool warnNvDriver = _gpu.IsNvidia621Driver;
+            bool overVramBudget = _estimatedVramGb > _wddmBudgetGb + 0.05;
 
             List<string> issueNames = new List<string>();
             if (!hasGame) issueNames.Add("Game Folder");
@@ -7676,6 +8035,7 @@ namespace AmerLauncher
                 issueNames.Add(needDlss ? "DLSS Files" : (needMfg ? "MFG Unlocker" : (needFgDll ? "DLSS FG Files" : (needFsr ? "FSR Files" : "XeSS Files"))));
             if (!hasGpuPref) issueNames.Add("High-Perf GPU");
             if (needNvHeap) issueNames.Add("NVIDIA Shader Heap");
+            if (warnNvDriver) issueNames.Add("NVIDIA Driver " + _gpu.DriverVersion);
             if (pfMissing || pfLowCommit) issueNames.Add("Windows Pagefile");
             if (lowDiskCrit) issueNames.Add("Low Disk Space");
             if (needsPreload) issueNames.Add("Compile Shaders");
@@ -7686,6 +8046,7 @@ namespace AmerLauncher
             SetSetupStatusTag(_lblMfgVal, needMfg ? (bool?)true : (hasMfg ? (bool?)false : null));
             SetSetupStatusTag(_lblGpuPrefVal, !hasGpuPref);
             SetSetupStatusTag(_lblNvHeapVal, _gpu.IsNvidia && _nvShaderHeapMb.HasValue ? (bool?)needNvHeap : null);
+            SetSetupStatusTag(_lblNvDriverVal, _gpu.IsNvidia && !string.IsNullOrEmpty(_gpu.DriverVersion) ? (bool?)warnNvDriver : null);
             SetSetupStatusTag(_lblPagefileVal, pfMissing || pfLowCommit);
             SetSetupStatusTag(_lblDiskVal, (lowDiskCrit || lowDiskSubopt) ? (bool?)true : (bool?)false);
             SetSetupStatusTag(_lblCacheVal, hasExe ? (bool?)needsPreload : null);
@@ -7724,6 +8085,8 @@ namespace AmerLauncher
             else if (pfLowCommit) { _missingAction = "pagefile_low"; _btnMissingFix.Text = "Fix Pagefile"; }
             else if (!hasGpuPref) { _missingAction = "gpu_pref"; _btnMissingFix.Text = "Set High-Perf GPU"; }
             else if (lowDiskCrit) { _missingAction = "disk_low"; _btnMissingFix.Text = "Clean Disk Space"; }
+            else if (warnNvDriver) { _missingAction = "nv_driver"; _btnMissingFix.Text = "Driver Info"; }
+            else if (overVramBudget) { _missingAction = "over_vram"; _btnMissingFix.Text = "Open Settings"; }
             else if (needsPreload) { _missingAction = "preload"; }
 
             bool busy = _downloadingRuntimes || (_activeProc != null && !_activeProc.HasExited);
@@ -7740,7 +8103,16 @@ namespace AmerLauncher
             else if (_missingAction == "mfg_unlocker") _lblHeroStatus.Text = "Download MFG Unlocker to use DLSS Multi-Frame Gen.";
             else if (_missingAction == "dlss_fg") _lblHeroStatus.Text = "Frame Gen files missing \u2014 click " + _btnMissingFix.Text + ".";
             else if (_missingAction == "pagefile_missing" || _missingAction == "pagefile_low") _lblHeroStatus.Text = pfHeroMsg;
-            else if (_missingAction == "nv_heap") _lblHeroStatus.Text = "NVIDIA Shader Cache limit is low \u2014 click Fix Shader Heap.";
+            else if (_missingAction == "nv_heap")
+                _lblHeroStatus.Text = string.IsNullOrEmpty(_nvShaderHeapMissingExes)
+                    ? "NVIDIA Shader Cache limit is low \u2014 click Fix Shader Heap."
+                    : "NVIDIA Shader Cache limit is low (" + _nvShaderHeapMissingExes + ") \u2014 click Fix Shader Heap.";
+            else if (_missingAction == "nv_driver")
+                _lblHeroStatus.Text = "NVIDIA Driver " + _gpu.DriverVersion + " has known bugs/crashes \u2014 rollback to 617.42 or 616.92.";
+            else if (_missingAction == "over_vram")
+                _lblHeroStatus.Text = string.Format(CultureInfo.InvariantCulture,
+                    "Settings exceed GPU VRAM budget (~{0:F1} / {1:F1} GB) \u2014 lower resolution/upscaler or use Classic No-RT.",
+                    _estimatedVramGb, _wddmBudgetGb);
             else if (_missingAction == "gpu_pref") _lblHeroStatus.Text = "High-Performance GPU is not set \u2014 click Set High-Perf GPU.";
             else if (_missingAction == "disk_low")
                 _lblHeroStatus.Text = string.Format(CultureInfo.InvariantCulture, "Drive {0} is low ({1:F1} GB free). Free 10+ GB for smoother loading.", rootDriveLabel, freeDiskExact);
@@ -7805,6 +8177,8 @@ namespace AmerLauncher
             if (_missingAction == "fsr") { StartRuntimeDownload(false, false, true, false); return; }
             if (_missingAction == "xess") { StartRuntimeDownload(false, false, false, true); return; }
             if (_missingAction == "nv_heap") { ApplyNvShaderHeap(); return; }
+            if (_missingAction == "nv_driver") { ShowNvDriverInfoDialog(); return; }
+            if (_missingAction == "over_vram") { SwitchPage("Settings"); SwitchSettingsSub("up"); return; }
             if (_missingAction == "pagefile_missing" || _missingAction == "pagefile_low") { ApplyPagefileFix(); return; }
             if (_missingAction == "gpu_pref") { ApplyWindowsHighPerfGpuPref(); return; }
             if (_missingAction == "disk_low") { OpenDiskCleanupHelper(); return; }
@@ -8165,39 +8539,9 @@ namespace AmerLauncher
                 if (dr == DialogResult.Cancel) return;
                 if (dr == DialogResult.Yes) { HandleMissingFixClick(); return; }
             }
-            else if (!precompile && _missingAction == "nv_heap")
+            else if (!precompile && !ConfirmSystemHealthBeforeLaunch())
             {
-                DialogResult dr = MessageBox.Show(
-                    "NVIDIA Shader Heap is at the 512 MiB driver default, which can cause 0x887A0005 Device Lost crashes.\n" +
-                    "Raise it for AMER now (1 Admin UAC prompt)?\n\n" +
-                    "Yes = Fix now\nNo = Launch anyway",
-                    "AMER — NVIDIA Shader Heap",
-                    MessageBoxButtons.YesNoCancel,
-                    MessageBoxIcon.Warning);
-                if (dr == DialogResult.Cancel) return;
-                if (dr == DialogResult.Yes) { ApplyNvShaderHeap(); }
-            }
-            else if (!precompile && (_missingAction == "pagefile_missing" || (_missingAction == "pagefile_low" && !_pagefilePrompted)))
-            {
-                bool isMissing = _missingAction == "pagefile_missing";
-                _pagefilePrompted = true;
-                var msCheck = NativeApi.GetMemoryStatus();
-                long physMb = (long)(msCheck.ullTotalPhys >> 20);
-                long commitMb = (long)(msCheck.ullTotalPageFile >> 20);
-                if (isMissing || physMb <= 13312)
-                {
-                    DialogResult dr = MessageBox.Show(
-                        (isMissing
-                            ? "No Windows Paging File is active. AMER needs virtual memory commit headroom and will crash or freeze without a pagefile.\n\n"
-                            : string.Format("Your PC has {0:F1} GB RAM and a {1:F1} GB Windows commit limit. Low commit headroom (< 28 GB) can cause shader-compile stalls or OOM.\n\n", physMb / 1024.0, commitMb / 1024.0)) +
-                        "Configure a 24–32 GB Windows Paging File now (1 Admin UAC prompt; restart required afterwards)?\n\n" +
-                        "Yes = Fix Pagefile\nNo = Launch anyway",
-                        "AMER — Windows Paging File",
-                        MessageBoxButtons.YesNoCancel,
-                        MessageBoxIcon.Warning);
-                    if (dr == DialogResult.Cancel) return;
-                    if (dr == DialogResult.Yes) { ApplyPagefileFix(); }
-                }
+                return;
             }
 
             string cacheSubDir = isLegacyBin ? @"cache\legacy" : "cache";
@@ -8553,6 +8897,10 @@ namespace AmerLauncher
                     MessageBoxIcon.Warning);
                 if (dr == DialogResult.Cancel) return;
                 if (dr == DialogResult.Yes) { HandleMissingFixClick(); return; }
+            }
+            else if (!precompile && !ConfirmSystemHealthBeforeLaunch())
+            {
+                return;
             }
 
             string cacheSubDir = @"cache\native";
@@ -9219,18 +9567,128 @@ namespace AmerLauncher
             MessageBox.Show("Windows High-Performance GPU preference applied for AMER binaries.", "AMER", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
+        private bool ConfirmSystemHealthBeforeLaunch()
+        {
+            if (_gpu.IsNvidia && _nvShaderHeapMb.HasValue && _nvShaderHeapMb.Value < 1024)
+            {
+                string scope = string.IsNullOrEmpty(_nvShaderHeapMissingExes) ? "AMER" : _nvShaderHeapMissingExes;
+                DialogResult dr = MessageBox.Show(
+                    "NVIDIA Shader Heap is at the 512 MiB driver default for " + scope + ", which can cause 0x887A0005 Device Lost crashes.\n" +
+                    "Raise it for all AMER engines (Classic & Native PC) now (1 Admin UAC prompt)?\n\n" +
+                    "Yes = Fix now\nNo = Launch anyway",
+                    "AMER — NVIDIA Shader Heap",
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Warning);
+                if (dr == DialogResult.Cancel) return false;
+                if (dr == DialogResult.Yes) { ApplyNvShaderHeap(); }
+            }
+
+            if (_gpu.IsNvidia621Driver && !_nvDriverWarned)
+            {
+                _nvDriverWarned = true;
+                DialogResult dr = MessageBox.Show(
+                    "NVIDIA Driver " + _gpu.DriverVersion + " detected.\n\n" +
+                    "Driver branch 621.x has known crashes and visual artifacts (such as blocky sky/clouds) in GTA VI.\n" +
+                    "Recommended NVIDIA driver: 617.42 or 616.92.\n\n" +
+                    "Launch anyway?",
+                    "AMER — NVIDIA Driver Warning",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (dr != DialogResult.Yes) return false;
+            }
+
+            UpdateVramMeter();
+            if (_estimatedVramGb > _wddmBudgetGb + 0.05)
+            {
+                string extraTip = (_gpu != null && _gpu.Is4GbVram && IsEffectiveNativePc())
+                    ? "\n• On 4 GB GPUs, switch Engine to Classic (No-RT / Legacy) or lower Resolution to 1600x900 / 1280x720"
+                    : "";
+                DialogResult dr = MessageBox.Show(
+                    string.Format(CultureInfo.InvariantCulture,
+                        "Estimated VRAM usage (~{0:F1} GB) exceeds your GPU's Windows VRAM budget (~{1:F1} GB).\n\n" +
+                        "Running over the VRAM budget causes heavy PCIe paging stutter (8–15 FPS) and slow texture loading.\n\n" +
+                        "Tips:\n" +
+                        "• Lower Upscaler Mode (e.g. Performance) or Resolution\n" +
+                        "• Turn off Frame Generation or Ray Reconstruction if tight{2}\n\n" +
+                        "Launch anyway?",
+                        _estimatedVramGb, _wddmBudgetGb, extraTip),
+                    "AMER — Over VRAM Budget Warning",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (dr != DialogResult.Yes) return false;
+            }
+
+            if (_missingAction == "pagefile_missing" || (_missingAction == "pagefile_low" && !_pagefilePrompted))
+            {
+                bool isMissing = _missingAction == "pagefile_missing";
+                _pagefilePrompted = true;
+                var msCheck = NativeApi.GetMemoryStatus();
+                long physMb = (long)(msCheck.ullTotalPhys >> 20);
+                long commitMb = (long)(msCheck.ullTotalPageFile >> 20);
+                if (isMissing || physMb <= 13312)
+                {
+                    DialogResult dr = MessageBox.Show(
+                        (isMissing
+                            ? "No Windows Paging File is active. AMER needs virtual memory commit headroom and will crash or freeze without a pagefile.\n\n"
+                            : string.Format("Your PC has {0:F1} GB RAM and a {1:F1} GB Windows commit limit. Low commit headroom (< 28 GB) can cause shader-compile stalls or OOM.\n\n", physMb / 1024.0, commitMb / 1024.0)) +
+                        "Configure a 24–32 GB Windows Paging File now (1 Admin UAC prompt; restart required afterwards)?\n\n" +
+                        "Yes = Fix Pagefile\nNo = Launch anyway",
+                        "AMER — Windows Paging File",
+                        MessageBoxButtons.YesNoCancel,
+                        MessageBoxIcon.Warning);
+                    if (dr == DialogResult.Cancel) return false;
+                    if (dr == DialogResult.Yes) { ApplyPagefileFix(); }
+                }
+            }
+            return true;
+        }
+
+        private void ShowNvDriverInfoDialog()
+        {
+            if (!_gpu.IsNvidia)
+            {
+                MessageBox.Show("NVIDIA Driver check applies only to NVIDIA GPUs.", "AMER — NVIDIA Driver", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            string cur = string.IsNullOrEmpty(_gpu.DriverVersion) ? "Unknown" : _gpu.DriverVersion;
+            if (_gpu.IsNvidia621Driver)
+            {
+                MessageBox.Show(
+                    "Detected NVIDIA Driver: " + cur + " (Unstable branch 621.x)\n\n" +
+                    "NVIDIA 621.x drivers have known Device Lost crashes and shader/visual artifacts (such as blocky sky/clouds).\n\n" +
+                    "Recommended action:\n" +
+                    "1. Install NVIDIA driver 617.42 or 616.92 (clean install).\n" +
+                    "2. Re-open AMER Launcher and verify the Setup tab shows OK.",
+                    "AMER — NVIDIA Driver Warning",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+            else
+            {
+                MessageBox.Show(
+                    "Detected NVIDIA Driver: " + cur + "\n\n" +
+                    "Status: OK (not on the problematic 621.x branch).\n" +
+                    "Recommended versions: 616.92 or 617.42.",
+                    "AMER — NVIDIA Driver",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+        }
+
         private void StartNvHeapCheckAsync()
         {
             if (!_gpu.IsNvidia) return;
             Thread t = new Thread(() =>
             {
-                int? mb = QueryNvShaderHeapSync();
+                string missingExes;
+                int? mb = QueryNvShaderHeapSync(out missingExes);
                 if (!IsHandleCreated || IsDisposed) return;
                 try
                 {
                     BeginInvoke(new Action(() =>
                     {
                         _nvShaderHeapMb = mb;
+                        _nvShaderHeapMissingExes = missingExes ?? "";
                         RefreshReadiness();
                     }));
                 }
@@ -9239,16 +9697,71 @@ namespace AmerLauncher
             t.Start();
         }
 
+        private static string BuildNvProfileExtraExeArgs(string larpRoot, bool includeAllKnown)
+        {
+            List<string> args = new List<string>();
+            if (includeAllKnown || File.Exists(ResolveNativeExe(larpRoot)))
+                args.Add("--exe AmerHustler.exe");
+            if (includeAllKnown || File.Exists(Path.Combine(larpRoot, @"bin\legacy\larp-legacy.exe")))
+                args.Add("--exe larp-legacy.exe");
+            return string.Join(" ", args);
+        }
+
+        private static int? ParseNvProfileMinHeapMb(string stdout, out string missingExesSummary)
+        {
+            missingExesSummary = "";
+            if (string.IsNullOrWhiteSpace(stdout)) return null;
+            int? minMb = null;
+            List<string> missing = new List<string>();
+            string[] lines = stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.Length == 0) continue;
+                int colon = line.IndexOf(':');
+                string exeName = colon > 0 ? line.Substring(0, colon).Trim() : "";
+                int parsed = -1;
+                Match m = Regex.Match(line, @"shader heap\s+(\d+)\s+MiB", RegexOptions.IgnoreCase);
+                if (m.Success)
+                {
+                    int val;
+                    if (int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out val))
+                        parsed = val;
+                }
+                else if (line.IndexOf("not set", StringComparison.OrdinalIgnoreCase) >= 0 || line.IndexOf("512 MiB", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    parsed = 512;
+                }
+                if (parsed > 0)
+                {
+                    if (!minMb.HasValue || parsed < minMb.Value) minMb = parsed;
+                    if (parsed < 1024 && !string.IsNullOrEmpty(exeName) && !missing.Contains(exeName))
+                        missing.Add(exeName);
+                }
+            }
+            missingExesSummary = string.Join(", ", missing);
+            return minMb;
+        }
+
         private int? QueryNvShaderHeapSync()
         {
+            string ignored;
+            return QueryNvShaderHeapSync(out ignored);
+        }
+
+        private int? QueryNvShaderHeapSync(out string missingExesSummary)
+        {
+            missingExesSummary = "";
             string larpExe = ResolveStandardExe(_larpRoot);
             if (!_gpu.IsNvidia || !File.Exists(larpExe)) return null;
+            string extra = BuildNvProfileExtraExeArgs(_larpRoot, false);
+            string args = string.IsNullOrEmpty(extra) ? "nv-profile" : ("nv-profile " + extra);
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo
                 {
                     FileName = larpExe,
-                    Arguments = "nv-profile",
+                    Arguments = args,
                     WorkingDirectory = _larpRoot,
                     UseShellExecute = false,
                     CreateNoWindow = true,
@@ -9259,14 +9772,7 @@ namespace AmerLauncher
                 {
                     string stdout = p.StandardOutput.ReadToEnd();
                     p.WaitForExit(3000);
-                    Match m = Regex.Match(stdout, @"shader heap\s+(\d+)\s+MiB", RegexOptions.IgnoreCase);
-                    if (m.Success)
-                    {
-                        int parsed;
-                        if (int.TryParse(m.Groups[1].Value, out parsed)) return parsed;
-                    }
-                    if (stdout.IndexOf("not set", StringComparison.OrdinalIgnoreCase) >= 0 || stdout.IndexOf("512 MiB", StringComparison.OrdinalIgnoreCase) >= 0)
-                        return 512;
+                    return ParseNvProfileMinHeapMb(stdout, out missingExesSummary);
                 }
             }
             catch { }
@@ -9280,12 +9786,14 @@ namespace AmerLauncher
             if (!File.Exists(larpExe)) { MessageBox.Show("bin\\AmerAsli.exe / bin\\larp.exe not found.", "AMER", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
 
             int targetMb = _gpu.IsMidOrLowVram ? 1024 : 2048;
+            string extra = BuildNvProfileExtraExeArgs(_larpRoot, true);
+            string args = "nv-profile --mb " + targetMb.ToString(CultureInfo.InvariantCulture) + (string.IsNullOrEmpty(extra) ? "" : (" " + extra));
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo
                 {
                     FileName = larpExe,
-                    Arguments = "nv-profile --mb " + targetMb.ToString(CultureInfo.InvariantCulture),
+                    Arguments = args,
                     WorkingDirectory = _larpRoot,
                     UseShellExecute = true,
                     Verb = "runas",
@@ -9308,10 +9816,12 @@ namespace AmerLauncher
                 return;
             }
 
-            _nvShaderHeapMb = QueryNvShaderHeapSync();
+            string missingExes;
+            _nvShaderHeapMb = QueryNvShaderHeapSync(out missingExes);
+            _nvShaderHeapMissingExes = missingExes ?? "";
             RefreshReadiness();
             if (_nvShaderHeapMb.HasValue && _nvShaderHeapMb.Value >= 1024)
-                MessageBox.Show(string.Format("NVIDIA Shader Heap set to {0} MiB for AMER.", _nvShaderHeapMb.Value), "AMER", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(string.Format("NVIDIA Shader Heap set to {0} MiB for all AMER engines (Classic & Native PC).", _nvShaderHeapMb.Value), "AMER", MessageBoxButtons.OK, MessageBoxIcon.Information);
             else
                 MessageBox.Show("NVIDIA Shader Heap was not updated. Please ensure you accepted the Administrator prompt.", "AMER", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
@@ -10519,6 +11029,7 @@ namespace AmerLauncher
                             SyncEngineSpecificControls();
                             RefreshHeroCaptionAndTheme();
                             RefreshReadiness();
+                            StartNvHeapCheckAsync();
                             AppendLog("[SETUP] Native PC setup complete (AmerHustler.exe & render.pack ready).");
                             MessageBox.Show(
                                 "Native PC setup is complete!\n\nAmerHustler.exe and render.pack were built locally from your game folder. Click PLAY or Compile Shaders to get started.",

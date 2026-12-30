@@ -20,7 +20,7 @@ AMER is built on top of the work of upstream developers and community contributo
 - **larp more-better** (ZakME, Pina Colada, Bionov) & **DropItLikeItsHot** (RicerBoy and contributors) (GNU GPL v3.0) — Native ray-query rules and shader fixes.
 - **Fidelity** by **808squigg** and contributors (GNU GPL v3.0) — DLSS Ray Reconstruction guide integration for the Native PC renderer.
 - **larp-dilih** & **Darner** (GNU GPL v3.0) — Frame Generation, NVIDIA Reflex, and panel blending work.
-- **Polka** & **Tequila** (GNU GPL v3.0) — Compute shader optimizations, mesh output trimming, and memory management contributions.
+- **Polka**, **Tequila**, **Suspect Native** (`DKSus17/Suspect`), **PengVIn** contributors, & **ka1qux** (`clancy-larp`) (GNU GPL v3.0) — Compute shader optimizations, mesh output trimming, VRAM residency management, stability guards, and engine/GPU compatibility fixes.
 - **HD4s0** (GNU GPL v3.0) — Windows 10 and pre-24H2 Windows 11 compatibility improvements.
 - **outcome** (VI-Ultrawide), **DriveLab**, & **weedude12** (GNU GPL v3.0) — Non-16:9 ultrawide aspect ratio and cutscene support.
 - **Thanontos** (GNU GPL v3.0) — Sun shadow edge sharpness improvements.
