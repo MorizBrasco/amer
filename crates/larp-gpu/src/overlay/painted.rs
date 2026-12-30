@@ -7,6 +7,7 @@
 //! VIctory and Darner (`painted/*`).
 
 mod canvas;
+mod full;
 mod paint;
 mod small;
 
@@ -19,7 +20,9 @@ use std::time::{Duration, Instant};
 use paint::Snapshot;
 
 /// How often the panel is painted anew.
-const EVERY: Duration = Duration::from_millis(500);
+const EVERY: Duration = Duration::from_millis(250);
+/// Recent frames retained for the F9 Full frametime bar graph.
+const GRAPH_BARS: usize = 120;
 /// What the 1 % low is of.
 const MINUTE_MS: f64 = 60_000.0;
 /// After the panel opens, frames are not counted for this long (the first frames after a load or
@@ -36,6 +39,8 @@ struct Recorder {
     start: Instant,
     /// The last minute's counted frames: when each ended (ms since `start`) and its time.
     minute: VecDeque<(f64, f32)>,
+    /// Recent frametimes (ms) for the F9 Full bar graph.
+    recent: VecDeque<f32>,
     /// The presents' count and the time at the last paint, and the title's frames since.
     counts: (u64, f64, u32),
     last_paint: f64,
@@ -46,17 +51,17 @@ struct Recorder {
 
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 
-/// One of the title's frames reached the host's present, while the small panel shows.
+/// One of the title's frames reached the host's present, while F9 Compact or Full shows.
 pub(super) fn frame(presents: u64) {
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-    // The size is read again under the lock that hiding the panel takes: a present that read it
-    // before F9 turned the panel off must not make a record (and a thread) anew.
-    if super::perf::size() != super::perf::Size::Small {
+    let size = super::perf::size();
+    if size == super::perf::Size::Off {
         return;
     }
     let r = held.get_or_insert_with(|| Recorder {
         start: Instant::now(),
         minute: VecDeque::new(),
+        recent: VecDeque::with_capacity(GRAPH_BARS + 1),
         counts: (presents, 0.0, 0),
         last_paint: -1e9,
         last_frame: None,
@@ -64,57 +69,66 @@ pub(super) fn frame(presents: u64) {
     });
     let at = Instant::now();
     let now = at.duration_since(r.start).as_secs_f64() * 1000.0;
-    // (The time since the last frame: none at the first.)
     let ms = r
         .last_frame
         .replace(at)
         .map_or(0.0, |last| at.duration_since(last).as_secs_f32() * 1000.0);
     r.counts.2 += 1;
-    if ms > 0.0 && now >= WARM_MS {
-        r.minute.push_back((now, ms));
-        while r.minute.front().is_some_and(|f| now - f.0 > MINUTE_MS) {
-            r.minute.pop_front();
+    if ms > 0.0 {
+        r.recent.push_back(ms);
+        while r.recent.len() > GRAPH_BARS {
+            r.recent.pop_front();
+        }
+        if now >= WARM_MS {
+            r.minute.push_back((now, ms));
+            while r.minute.front().is_some_and(|f| now - f.0 > MINUTE_MS) {
+                r.minute.pop_front();
+            }
         }
     }
-    // (Not at the first frames: a rate over a few milliseconds is not one.)
     if now - r.last_paint < EVERY.as_secs_f64() * 1000.0 || now - r.counts.1 < MIN_RATE_MS {
         return;
     }
     r.last_paint = now;
-    let snapshot = r.snapshot(now, presents);
+    let snapshot = r.snapshot(now, presents, size == super::perf::Size::Medium);
     let _ = r.to_paint.send(snapshot);
 }
 
-/// F9 or the menu changed the panel's size to `size`: the record goes with the panel.
+/// F9 or the menu changed the panel's size to `size`.
 pub(super) fn sized(size: super::perf::Size) {
-    // Under the record's lock, with the painting thread's showing the picture: what it paints for
-    // the size left is not shown after this.
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-    if size != super::perf::Size::Small {
-        *held = None;
-    }
     if size == super::perf::Size::Off {
+        *held = None;
         super::hide_corner();
+    } else if let Some(r) = held.as_mut() {
+        // Trigger immediate repaint on Small <-> Medium switch while preserving history.
+        r.last_paint = -1e9;
     }
 }
 
 impl Recorder {
-    fn snapshot(&mut self, now: f64, presents: u64) -> Snapshot {
-        // Rates over the last paint's while.
+    fn snapshot(&mut self, now: f64, presents: u64, full: bool) -> Snapshot {
         let (presents0, at0, frames) = self.counts;
         let secs = ((now - at0) / 1000.0).max(0.001);
         let title = f64::from(frames) / secs;
         let screen = (presents - presents0) as f64 / secs;
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
-        let (times, _, amd, streamline) = super::perf::generation();
+        let (times, fg_name, amd, streamline) = super::perf::generation();
         let (_, height) = output();
+        let (low1_ms, low01_ms, max_ms) = lows.map_or((0.0, 0.0, 0.0), |[a, b, c]| (f64::from(a), f64::from(b), f64::from(c)));
+        let [_, _, _, waiting] = if full { crate::pipeline::host_counts() } else { [0; 4] };
         Snapshot {
+            full,
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
-            low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
+            low1_fps: if low1_ms > 0.0 { 1000.0 / low1_ms } else { 0.0 },
+            low1_ms,
+            low01_fps: if low01_ms > 0.0 { 1000.0 / low01_ms } else { 0.0 },
+            low01_ms,
+            max_ms,
             generation: (times, amd),
-            // (Through Streamline our presents are the title's: the generated ones are its own.)
+            fg_name,
             screen_fps: if times > 1 && streamline {
                 title * f64::from(times)
             } else if times > 1 {
@@ -123,7 +137,12 @@ impl Recorder {
                 title
             },
             counted: lows.is_some(),
-
+            recent_ms: if full { self.recent.iter().copied().collect() } else { Vec::new() },
+            gpu_busy: if full { super::perf::gpu_busy() } else { None },
+            vram: if full { super::perf::live_vram_bytes() } else { None },
+            ram_bytes: if full { crate::host::private_bytes() } else { 0 },
+            compiling: waiting,
+            specs: if full { super::perf::hardware_specs_lines() } else { Default::default() },
             height,
         }
     }
@@ -157,40 +176,76 @@ fn paint_loop(from: Receiver<Snapshot>) {
         if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             continue;
         }
-        let mut canvas = small::paint(&s, s.height);
-        let base_op = (super::panels::opacity() * 0.92).clamp(0.0, 0.88);
-        // S6 Edge-Fade Vignette: soft elliptical Capcom Wine shadow fading cleanly to 0 at all edges.
+        let mut canvas = if s.full {
+            full::paint(&s, s.height)
+        } else {
+            small::paint(&s, s.height)
+        };
         let colour = super::panels::background();
-        let (w_f, h_f) = (canvas.w.max(2) as f32, canvas.h.max(2) as f32);
-        let (cx, cy) = (w_f * 0.5, h_f * 0.5);
-        for (y, row) in canvas.px.chunks_exact_mut((canvas.w * 4) as usize).enumerate() {
-            let dy = (y as f32 + 0.5 - cy) / (h_f * 0.5);
-            let fy = y as f32 / (h_f - 1.0);
-            for (x, p) in row.chunks_exact_mut(4).enumerate() {
-                let dx = (x as f32 + 0.5 - cx) / (w_f * 0.5);
-                let dist = (dx * dx + dy * dy).sqrt();
-                let falloff = (1.0 - dist).clamp(0.0, 1.0).powf(1.65);
-                let s_op = base_op * falloff;
-                if s_op <= 0.0 {
-                    continue;
+        if s.full {
+            // AMER 7.0 crisp flat Obsidian card + 1px hairline border (#383C47), matched with Native PC F9 Full.
+            let s_op = super::panels::opacity().clamp(0.72, 0.96);
+            let (w_u, h_u) = (canvas.w as usize, canvas.h as usize);
+            let border = [56.0f32, 60.0, 71.0];
+            for (y, row) in canvas.px.chunks_exact_mut(w_u * 4).enumerate() {
+                let fy = y as f32 / (h_u.max(2) - 1) as f32;
+                let on_y_edge = y == 0 || y + 1 == h_u;
+                for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                    let on_edge = on_y_edge || x == 0 || x + 1 == w_u;
+                    let a = f32::from(p[3]) / 255.0;
+                    if on_edge && a < 0.85 {
+                        for i in 0..3 {
+                            p[i] = (border[i] * s_op).round().min(255.0) as u8;
+                        }
+                        p[3] = (s_op * 255.0).round().min(255.0) as u8;
+                        continue;
+                    }
+                    let fx = x as f32 / (w_u.max(2) - 1) as f32;
+                    let under = s_op * (1.0 - a);
+                    for i in 0..3 {
+                        let top = colour[0][i] + (colour[1][i] - colour[0][i]) * fx;
+                        let bottom = colour[2][i] + (colour[3][i] - colour[2][i]) * fx;
+                        let at = top + (bottom - top) * fy;
+                        p[i] = (f32::from(p[i]) + under * at).round().min(255.0) as u8;
+                    }
+                    p[3] = ((a + under) * 255.0).round().min(255.0) as u8;
                 }
-                let fx = x as f32 / (w_f - 1.0);
-                let a = f32::from(p[3]) / 255.0;
-                let under = s_op * (1.0 - a);
-                for i in 0..3 {
-                    let top = colour[0][i] + (colour[1][i] - colour[0][i]) * fx;
-                    let bottom = colour[2][i] + (colour[3][i] - colour[2][i]) * fx;
-                    let at = top + (bottom - top) * fy;
-                    p[i] = (f32::from(p[i]) + under * at).round().min(255.0) as u8;
+            }
+        } else {
+            // S6 Edge-Fade Vignette: soft elliptical shadow fading cleanly to 0 at all edges (zero hard box).
+            let base_op = (super::panels::opacity() * 0.92).clamp(0.0, 0.88);
+            let (w_f, h_f) = (canvas.w.max(2) as f32, canvas.h.max(2) as f32);
+            let (cx, cy) = (w_f * 0.5, h_f * 0.5);
+            for (y, row) in canvas.px.chunks_exact_mut((canvas.w * 4) as usize).enumerate() {
+                let dy = (y as f32 + 0.5 - cy) / (h_f * 0.5);
+                let fy = y as f32 / (h_f - 1.0);
+                for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                    let dx = (x as f32 + 0.5 - cx) / (w_f * 0.5);
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let falloff = (1.0 - dist).clamp(0.0, 1.0).powf(1.65);
+                    let s_op = base_op * falloff;
+                    if s_op <= 0.0 {
+                        continue;
+                    }
+                    let fx = x as f32 / (w_f - 1.0);
+                    let a = f32::from(p[3]) / 255.0;
+                    let under = s_op * (1.0 - a);
+                    for i in 0..3 {
+                        let top = colour[0][i] + (colour[1][i] - colour[0][i]) * fx;
+                        let bottom = colour[2][i] + (colour[3][i] - colour[2][i]) * fx;
+                        let at = top + (bottom - top) * fy;
+                        p[i] = (f32::from(p[i]) + under * at).round().min(255.0) as u8;
+                    }
+                    p[3] = ((a + under) * 255.0).round().min(255.0) as u8;
                 }
-                p[3] = ((a + under) * 255.0).round().min(255.0) as u8;
             }
         }
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
         let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-        if held.is_some() && super::perf::size() == super::perf::Size::Small {
+        let cur = super::perf::size();
+        if held.is_some() && ((s.full && cur == super::perf::Size::Medium) || (!s.full && cur == super::perf::Size::Small)) {
             super::show_painted_in_corner(shows(strip));
         }
     }
@@ -198,6 +253,7 @@ fn paint_loop(from: Receiver<Snapshot>) {
 
 /// The background's colour gradient under a premultiplied picture `w` wide, `strength(row)` (0 to
 /// 1) at each row.
+#[cfg(test)]
 fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
     // The colour chosen in the menu, at the picture's corners (top left, top right, bottom left,
     // bottom right).
@@ -260,6 +316,7 @@ mod tests {
         Recorder {
             start: Instant::now(),
             minute: (0..frames).map(|i| (i as f64, 10.0)).collect(),
+            recent: VecDeque::new(),
             counts: (0, 0.0, 0),
             last_paint: -1e9,
             last_frame: None,
@@ -270,13 +327,13 @@ mod tests {
     /// The 1 % low is shown from 100 frames and includes the whole slow tail.
     #[test]
     fn low_needs_enough_frames() {
-        assert!(!recorder_with(0).snapshot(1000.0, 0).counted);
-        assert!(!recorder_with(1).snapshot(1000.0, 0).counted);
-        assert!(!recorder_with(99).snapshot(1000.0, 0).counted);
-        assert!(recorder_with(100).snapshot(1000.0, 0).counted);
+        assert!(!recorder_with(0).snapshot(1000.0, 0, false).counted);
+        assert!(!recorder_with(1).snapshot(1000.0, 0, false).counted);
+        assert!(!recorder_with(99).snapshot(1000.0, 0, false).counted);
+        assert!(recorder_with(100).snapshot(1000.0, 0, false).counted);
         let mut r = recorder_with(200);
         r.minute[0].1 = 90.0;
-        assert_eq!(r.snapshot(2000.0, 0).low1_fps, 20.0);
+        assert_eq!(r.snapshot(2000.0, 0, false).low1_fps, 20.0);
     }
 
     /// The panel over a grey picture, at several screens' sizes, written where
@@ -298,9 +355,11 @@ mod tests {
                 frame_ms: 16.7,
                 low1_fps: 56.0,
                 generation: (2, false),
+                fg_name: "XeSS",
                 screen_fps: 120.0,
                 counted: true,
                 height: h,
+                ..Default::default()
             };
             let mut canvas = small::paint(&s, h);
             shade(&mut canvas.px, canvas.w, |_| {

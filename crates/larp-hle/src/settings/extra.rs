@@ -147,8 +147,8 @@ pub(super) const STARTS: &[Start] = &[
         key: "panel_corner",
         store: Store::Menu,
         values: &[
-            ("top-left", "look.corner.top_left"),
             ("top-right", "look.corner.top_right"),
+            ("top-left", "look.corner.top_left"),
             ("bottom-left", "look.corner.bottom_left"),
             ("bottom-right", "look.corner.bottom_right"),
         ],

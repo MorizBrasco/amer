@@ -6,7 +6,7 @@
 
 use super::super::panels::{self, Part};
 use super::canvas::{Align, Canvas};
-use super::paint::{O_FG, O_LABEL, O_NATIVE, O_WHITE, Snapshot};
+use super::paint::{O_S6_FG, O_S6_LABEL, O_S6_NATIVE, O_S6_WHITE, Snapshot};
 
 /// The reference's height: layouts are drawn for a screen of this many pixels and scaled to the
 /// screen's own.
@@ -39,15 +39,15 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     // Row 1: large output FPS + smaller native (in parens) + muted "fps"
     let mut x = pad_x;
     if fg_on {
-        x += c.text(x * k, pad_top * k, 37.0 * k, 700, O_FG, 1.0, Align::Left, &format!("{:.0}", s.screen_fps)) / k;
+        x += c.text(x * k, pad_top * k, 37.0 * k, 700, O_S6_FG, 1.0, Align::Left, &format!("{:.0}", s.screen_fps)) / k;
         x += 8.0;
-        x += c.text(x * k, (pad_top + 13.5) * k, 21.0 * k, 600, O_NATIVE, 1.0, Align::Left, &format!("({:.0})", s.fps)) / k;
+        x += c.text(x * k, (pad_top + 13.5) * k, 21.0 * k, 600, O_S6_NATIVE, 1.0, Align::Left, &format!("({:.0})", s.fps)) / k;
         x += 7.0;
-        x += c.text(x * k, (pad_top + 18.0) * k, 17.5 * k, 400, O_LABEL, 1.0, Align::Left, "fps") / k;
+        x += c.text(x * k, (pad_top + 18.0) * k, 17.5 * k, 400, O_S6_LABEL, 1.0, Align::Left, "fps") / k;
     } else {
-        x += c.text(x * k, pad_top * k, 37.0 * k, 700, O_NATIVE, 1.0, Align::Left, &format!("{:.0}", s.fps)) / k;
+        x += c.text(x * k, pad_top * k, 37.0 * k, 700, O_S6_NATIVE, 1.0, Align::Left, &format!("{:.0}", s.fps)) / k;
         x += 8.0;
-        x += c.text(x * k, (pad_top + 18.0) * k, 17.5 * k, 400, O_LABEL, 1.0, Align::Left, "fps") / k;
+        x += c.text(x * k, (pad_top + 18.0) * k, 17.5 * k, 400, O_S6_LABEL, 1.0, Align::Left, "fps") / k;
     }
     let mut max_x = x;
 
@@ -73,9 +73,9 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
             s.frame_ms
         };
         let mut sx = pad_x + 12.0;
-        sx += c.text(sx * k, (sub_y - 0.5) * k, 17.5 * k, 600, O_WHITE, 1.0, Align::Left, &format!("{:.1}", shown_ms)) / k;
+        sx += c.text(sx * k, (sub_y - 0.5) * k, 17.5 * k, 600, O_S6_WHITE, 1.0, Align::Left, &format!("{:.1}", shown_ms)) / k;
         sx += 5.5;
-        sx += c.text(sx * k, (sub_y + 2.0) * k, 15.5 * k, 400, O_LABEL, 1.0, Align::Left, "ms") / k;
+        sx += c.text(sx * k, (sub_y + 2.0) * k, 15.5 * k, 400, O_S6_LABEL, 1.0, Align::Left, "ms") / k;
         max_x = max_x.max(sx);
     }
 

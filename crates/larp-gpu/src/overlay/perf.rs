@@ -58,6 +58,13 @@ fn toggles() -> u32 {
     TOGGLES.load(Ordering::Acquire)
 }
 
+/// Live dedicated VRAM usage `[used_bytes, budget_bytes]` for the F10 settings menu meter.
+pub fn live_vram_bytes() -> Option<[u64; 2]> {
+    crate::host::host()
+        .and_then(|h| h.video_memory_groups())
+        .map(|g| [g[0][1], g[0][0]])
+}
+
 /// The panel's size now.
 pub fn size() -> Size {
     Size::of(toggles())
@@ -132,6 +139,7 @@ pub fn set_size(size: Size) {
 
 /// Sessions of the panel so far: one more each time it shows after being off, so that its history
 /// starts anew then but not from size to size.
+#[allow(dead_code)]
 fn session(t: u32) -> u32 {
     // Each round of three presses is one session; the start size counts as the first round's.
     t / 3
@@ -174,6 +182,22 @@ pub(crate) fn presented() {
 /// known), and the megabytes of title memory a frame copied.
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Last-second GPU busy percentage (0..100), if available.
+pub(super) fn gpu_busy() -> Option<f32> {
+    let v = f32::from_bits(BUSY.load(Ordering::Relaxed));
+    (!v.is_nan()).then_some(v.clamp(0.0, 100.0))
+}
+
+/// Compact 3-line hardware summary `[CPU, GPU (VRAM), RAM]` for the unified F9 Full card.
+pub(super) fn hardware_specs_lines() -> [String; 3] {
+    let s = sampler::hardware_specs();
+    [
+        s.first().map(|x| x.0.clone()).unwrap_or_default(),
+        s.get(1).map(|x| x.0.clone()).unwrap_or_default(),
+        s.get(2).map(|x| x.0.clone()).unwrap_or_default(),
+    ]
+}
 
 /// The frame line's figures of the second just counted (`host`'s meter).
 pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
@@ -219,6 +243,7 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
     }
 }
 
+#[allow(dead_code)]
 mod sampler {
     use std::collections::VecDeque;
     use std::sync::{Mutex, MutexGuard};
@@ -226,7 +251,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
+    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, toggles};
 
     /// The panel's width in characters with English labels: its values are
     /// laid against it, and [`Panel::fit`] widens the panel when a
@@ -281,54 +306,8 @@ mod sampler {
         if size == Size::Off {
             return;
         }
-        if size == Size::Small {
-            // (The small panel is painted: its record is `painted`'s.)
-            super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
-            return;
-        }
-        let mut held = lock();
-        let t = TOGGLES.load(Ordering::Acquire);
-        if Size::of(t) != Size::Medium {
-            return;
-        }
-        let now = Instant::now();
-        if held.as_ref().is_none_or(|s| s.session != session(t)) {
-            *held = Some(Sampler {
-                session: session(t),
-                last: now,
-                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
-                minute: VecDeque::new(),
-                minute_ms: 0.0,
-                refreshed: None,
-                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
-                columns: COLUMNS,
-            });
-        }
-        let s = held.as_mut().expect("made above");
-        if s.refreshed.is_some() {
-            let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
-            s.times.push_back(ms);
-            while s.times.len() > graph(s.columns) {
-                s.times.pop_front();
-            }
-            s.minute.push_back(ms);
-            s.minute_ms += ms;
-            while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
-                s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
-            }
-        }
-        s.last = now;
-        if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
-            return;
-        }
-        s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
-        if s.presents.len() > PRESENT_SAMPLES {
-            s.presents.pop_front();
-        }
-        let panel = s.panel().fit(s.columns);
-        s.columns = panel.columns;
-        super::super::show_in_corner(panel);
+        // Both F9 Compact (Small) and F9 Full (Medium) use the unified GDI anti-aliased renderer.
+        super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -391,9 +370,9 @@ mod sampler {
         }
     }
 
-    /// The rate frame generation presents at (green) and the title's native rate (warm yellow).
-    const GENERATED: [u8; 3] = [140, 224, 168];
-    const NATIVE_FPS: [u8; 3] = [242, 201, 76];
+    /// AMER 7.0 HUD readout tones: Emerald FG output + crisp white native FPS.
+    const GENERATED: [u8; 3] = [52, 211, 153];
+    const NATIVE_FPS: [u8; 3] = [245, 246, 248];
 
     /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
     /// together, and the card's memory no pool names.
@@ -557,7 +536,7 @@ mod sampler {
         "RAM".to_owned()
     }
 
-    fn hardware_specs() -> &'static [(String, Tone)] {
+    pub(super) fn hardware_specs() -> &'static [(String, Tone)] {
         static SPECS: std::sync::OnceLock<Vec<(String, Tone)>> = std::sync::OnceLock::new();
         SPECS.get_or_init(|| {
             let cpu = query_cpu_name();
@@ -639,7 +618,7 @@ mod sampler {
             let amer_header = Row {
                 band: Band::Plain,
                 spans: vec![
-                    span(0, "AMER", Tone::Rgb([232, 140, 166])),
+                    span(0, "AMER", Tone::Rgb([217, 33, 54])),
                     right(header_ms, Tone::Value),
                 ],
             };

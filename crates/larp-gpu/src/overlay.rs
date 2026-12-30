@@ -240,6 +240,7 @@ pub(crate) fn show_painted_in_corner(painter: Painter) {
 
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
+#[allow(dead_code)]
 pub(crate) fn show_in_corner(panel: Panel) {
     put(Place::Corner, panel);
 }
@@ -306,22 +307,22 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [18, 9, 14];
-const BORDER: [u8; 3] = [88, 36, 54];
-const TITLE_BAND: [u8; 3] = [34, 14, 24];
-const SELECTED_BAND: [u8; 3] = [82, 24, 46];
-const RULE: [u8; 3] = [66, 36, 48];
-const MARK: [u8; 3] = [244, 240, 242];
+const BACKGROUND: [u8; 3] = [11, 12, 15];    // #0B0C0F Obsidian
+const BORDER: [u8; 3] = [56, 60, 71];        // #383C47 Strong border
+const TITLE_BAND: [u8; 3] = [19, 21, 26];    // #13151A Panel header
+const SELECTED_BAND: [u8; 3] = [26, 29, 36]; // #1A1D24 Selected row
+const RULE: [u8; 3] = [35, 38, 46];          // #23262E Hairline divider
+const MARK: [u8; 3] = [245, 246, 248];       // #F5F6F8
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [244, 240, 242],
-        Tone::Text => [236, 226, 230],
-        Tone::Dim => [164, 146, 154],
-        Tone::Value => [242, 217, 224],
-        Tone::Fixed => [242, 201, 76],
-        Tone::Now => [140, 224, 168],
-        Tone::Later => [232, 140, 166],
+        Tone::Heading => [245, 246, 248],    // #F5F6F8
+        Tone::Text => [245, 246, 248],       // #F5F6F8
+        Tone::Dim => [108, 115, 132],        // #6C7384
+        Tone::Value => [161, 168, 184],      // #A1A8B8
+        Tone::Fixed => [251, 191, 36],       // #FBBF24
+        Tone::Now => [52, 211, 153],         // #34D399
+        Tone::Later => [244, 63, 94],        // #F43F5E
         Tone::Rgb(colour) => colour,
     }
 }
@@ -997,9 +998,16 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
+        let menu_open = SLOTS[Place::Middle as usize].shown.load(std::sync::atomic::Ordering::Acquire);
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            .filter(|&&place| {
+                // Auto-hide F9 telemetry HUD while F10 settings menu is open so it never overlaps F10.
+                if place == Place::Corner && menu_open {
+                    return false;
+                }
+                SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire)
+            })
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
