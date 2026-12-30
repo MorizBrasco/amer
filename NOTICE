@@ -1,14 +1,15 @@
 AMER — Legal Notice & Attribution (GNU GPL v3.0, Section 7b)
 =============================================================
 
-Original Project & Launcher:
+Original Project, Launcher & AMER Optimizations:
   Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
   Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
 
-Upstream Foundation:
+Upstream Foundations:
   Built upon larpcity/larp (https://github.com/larpcity/larp),
-  licensed under the GNU General Public License v3.0 or later.
-  Full upstream and community contributor credits are listed in CREDITS.md.
+  Hustler (CoinTosser & contributors), and VODKA (skuza-oss/vodka),
+  all licensed under the GNU General Public License v3.0 or later.
+  Full upstream, community, and third-party library credits are listed in CREDITS.md.
 
 Mandatory Attribution Terms (GNU GPL v3.0, Sections 4, 5 & 7b):
   Anyone who copies, forks, modifies, or redistributes AMER source code,

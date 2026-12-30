@@ -1,4 +1,6 @@
-// Ported from the author's own panel (crates/darner-gpu/src/host/blend.rs, their Darner branch).
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) larpcity/larp & Darner contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Our F3 panel as the user drew it: two translucent bars over the picture, Windows'
 //! own fonts (Segoe UI, and a narrow Bahnschrift where asked for, smoothed), drawn into a premultiplied RGBA picture on the processor and
 //! blended over the swap chain's buffer by a small pixel program (the panel of `hud.rs` used to
@@ -43,6 +45,7 @@ impl Face {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Align {
     Left,
+    Right,
 }
 
 impl Canvas {
@@ -53,6 +56,22 @@ impl Canvas {
             px: vec![0; (w * h * 4) as usize],
             face: Face::Plain,
             k: 1.0,
+        }
+    }
+
+    /// Filled solid/translucent rectangle in canvas pixel coordinates.
+    pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 3], alpha: f32) {
+        if w <= 0.0 || h <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        let x0 = (x.floor() as i32).max(0);
+        let y0 = (y.floor() as i32).max(0);
+        let x1 = ((x + w).ceil() as i32).min(self.w as i32);
+        let y1 = ((y + h).ceil() as i32).min(self.h as i32);
+        for yy in y0..y1 {
+            for xx in x0..x1 {
+                self.put(xx, yy, color, alpha);
+            }
         }
     }
 
@@ -107,6 +126,7 @@ impl Canvas {
         let (w, h, mask) = (found.0, found.1, &found.2);
         let x0 = match align {
             Align::Left => x,
+            Align::Right => x - w as f32,
         }
         .round() as i32;
         // (Bahnschrift's letters sit higher in their cell: the same middle as Segoe UI's.)

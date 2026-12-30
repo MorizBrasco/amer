@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+﻿# SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 <#
 .SYNOPSIS
@@ -335,6 +335,14 @@ $cscArgs = @(
 )
 if (Test-Path -LiteralPath $logoPng) {
     $cscArgs += "/resource:$logoPng,amer_logo.png"
+}
+$keyartJpg = Join-Path $scriptDir "amer-keyart.jpg"
+if (Test-Path -LiteralPath $keyartJpg) {
+    $cscArgs += "/resource:$keyartJpg,amer_keyart.jpg"
+}
+$kofiPng = Join-Path $scriptDir "kofi-cup.png"
+if (Test-Path -LiteralPath $kofiPng) {
+    $cscArgs += "/resource:$kofiPng,amer_kofi.png"
 }
 $drawnSeedGz = Join-Path $scriptDir "pipeline-seed-drawn.txt.gz"
 $quadSeedGz  = Join-Path $scriptDir "pipeline-seed-quad.txt.gz"

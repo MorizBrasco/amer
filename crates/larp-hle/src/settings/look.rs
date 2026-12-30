@@ -74,13 +74,12 @@ struct Tab {
     sections: Vec<Section>,
 }
 
-/// The tested options' places: tab, then its sections and their keys. A
-/// key that is not an option is passed over; `*style` is the menu's style.
+/// Clean AAA PC Game Tab Layout (7 unified tabs matched 1:1 across Native PC, Classic & Legacy).
 const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
-        "look.tab.display",
+        "DISPLAY",
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
+            ("look.section.output", &["+display_mode", "resolution", "frame_rate", "sync_interval", "+stretch"]),
             (
                 "look.section.image",
                 &[
@@ -94,57 +93,12 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 ],
             ),
             ("look.section.language", &["language"]),
-            ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*see", "*text", "*export", "*import", "*restart"]),
         ],
     ),
     (
-        "look.tab.controls",
+        "GRAPHICS",
         &[
-            ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
-            ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
-        ],
-    ),
-    (
-        "look.tab.hud",
-        &[
-            ("look.section.indicators", &["+advisor"]),
-            (
-                "look.section.panels",
-                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
-            ),
-            ("look.section.panel_small", &["+panel_small_detail"]),
-        ],
-    ),
-    (
-        "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
-    ),
-    (
-        "look.tab.upscaling",
-        &[
-            (
-                "look.section.upscaler",
-                &[
-                    "upscaler",
-                    "scaling_mode",
-                    "upscaler_mode",
-                    "upscaler_sharpening",
-                    "ray_reconstruction",
-                    "rr_preset",
-                ],
-            ),
-            ("look.section.detail", &["taa", "texture_detail", "crowd_density", "traffic_density", "+graphics_preset"]),
-        ],
-    ),
-    (
-        "look.tab.frames",
-        &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
-            ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex"]),
+            ("look.section.detail", &["texture_detail", "crowd_density", "traffic_density", "taa", "+graphics_preset"]),
             (
                 "look.section.blur",
                 &[
@@ -158,6 +112,55 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "lens_flares",
                 ],
             ),
+        ],
+    ),
+    (
+        "UPSCALING",
+        &[(
+            "look.section.upscaler",
+            &[
+                "upscaler",
+                "scaling_mode",
+                "upscaler_mode",
+                "upscaler_sharpening",
+                "ray_reconstruction",
+                "rr_preset",
+            ],
+        )],
+    ),
+    (
+        "FRAMES",
+        &[
+            ("look.section.generation", &["frame_generation", "frame_generator"]),
+            ("look.section.latency", &["reflex"]),
+        ],
+    ),
+    (
+        "look.tab.controls",
+        &[
+            ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
+            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            ("look.section.vehicle", &["*keyboard_driving"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+        ],
+    ),
+    (
+        "HUD",
+        &[
+            (
+                "look.section.panels",
+                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
+            ),
+            ("look.section.panel_small", &["+panel_small_detail"]),
+            ("look.section.indicators", &["+advisor"]),
+        ],
+    ),
+    (
+        "ADVANCED",
+        &[
+            ("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"]),
+            ("look.section.compat", &["*console", "+fg_backend", "+mfg_unlocker"]),
+            ("look.section.menu", &["*see", "*text", "*export", "*import", "*restart"]),
         ],
     ),
 ];
@@ -254,10 +257,14 @@ fn tabs(s: &State) -> Vec<Tab> {
         .map(|(o, _)| Item::Opt(o))
         .collect();
     if !experimental.is_empty() {
-        tabs.push(Tab {
-            name: "EXPERIMENTAL",
-            sections: vec![Section { title: "look.section.untested", items: experimental }],
-        });
+        if let Some(adv) = tabs.iter_mut().find(|t| t.name == "ADVANCED") {
+            adv.sections.push(Section { title: "look.section.untested", items: experimental });
+        } else {
+            tabs.push(Tab {
+                name: "ADVANCED",
+                sections: vec![Section { title: "look.section.untested", items: experimental }],
+            });
+        }
     }
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
@@ -482,7 +489,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
             }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-                Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
+                Some(_) => s.menu.note = Some("Managed by launch profile.".to_owned()),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
                     let count = s.opts[o].def.choices.len() + 1;
@@ -529,6 +536,10 @@ struct View {
     options: Vec<(String, bool)>,
     /// The option the cursor is on while a value is chosen from the list.
     pub(super) choosing: Option<usize>,
+    /// Crisp AAA status badge (`("LIVE", 0)`, `("RELOADS SCENE", 1)`, `("RESTART REQUIRED", 2)`, `("LOCKED", 3)`).
+    status_badge: (String, u8),
+    /// Live dedicated VRAM usage `[used, budget]` in bytes.
+    vram: Option<[u64; 2]>,
     notes: Vec<String>,
     foot_note: Option<String>,
     pad: bool,
@@ -542,6 +553,7 @@ struct View {
 /// The look's own words in the language shown.
 #[derive(Clone)]
 struct Words {
+    #[allow(dead_code)]
     options: String,
     buttons: [(String, char); 5],
     reset_title: String,
@@ -675,7 +687,7 @@ fn view(s: &State) -> View {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::current(s, i);
                     let fixed = super::extra::fixed(i);
-                    let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
+                    let values: Vec<String> = o.values.iter().map(|v| pretty_value(super::extra::name(v.1))).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
@@ -714,15 +726,15 @@ fn view(s: &State) -> View {
                     match &opt.env {
                         Some((text, _)) => Line::Row {
                             label,
-                            value: text.clone(),
-                            values: vec![text.clone()],
+                            value: pretty_value(text),
+                            values: vec![pretty_value(text)],
                             control: Control::Choice,
                             dim: true,
                             pending: false,
                         },
                         None => {
-                            let values: Vec<String> = std::iter::once(opt.display_text(None))
-                                .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
+                            let values: Vec<String> = std::iter::once(pretty_value(&opt.display_text(None)))
+                                .chain((0..opt.def.choices.len()).map(|i| pretty_value(&opt.display_text(Some(i)))))
                                 .collect();
                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
                             let control = match opt.wanted {
@@ -732,7 +744,7 @@ fn view(s: &State) -> View {
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
                             let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
+                            let value = with_size(s, opt, opt.wanted, pretty_value(&opt.display_text(opt.wanted)));
                             Line::Row { label, value, values, control, dim: unused(s, opt), pending }
                         }
                     }
@@ -740,7 +752,8 @@ fn view(s: &State) -> View {
             });
         }
     }
-    let (help_title, help_text, options, mut notes) = match list.get(at) {
+    let mut status_badge: (String, u8) = ("LIVE".to_owned(), 0);
+    let (help_title, help_text, options, notes) = match list.get(at) {
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
             t("look.menu_style.about").to_owned(),
@@ -751,13 +764,13 @@ fn view(s: &State) -> View {
             t("look.share.export.label").to_owned(),
             larp_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
             Vec::new(),
-            vec![t("look.share.effect").to_owned()],
+            Vec::new(),
         ),
         Some(Item::Import) => (
             t("look.share.import.label").to_owned(),
             t("look.share.import.about").to_owned(),
             Vec::new(),
-            vec![t("look.share.effect").to_owned()],
+            Vec::new(),
         ),
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
@@ -765,15 +778,18 @@ fn view(s: &State) -> View {
             Vec::new(),
             Vec::new(),
         ),
-        Some(Item::KeyboardDriving) => (
-            t("controls.keyboard_driving.label").to_owned(),
-            t("controls.about.keyboard_driving").to_owned(),
-            vec![
-                (t("menu.choice.off").to_owned(), !mouse::keyboard_driving_wanted()),
-                (t("menu.choice.on").to_owned(), mouse::keyboard_driving_wanted()),
-            ],
-            Vec::new(),
-        ),
+        Some(Item::KeyboardDriving) => {
+            status_badge = ("RESTART REQUIRED".to_owned(), 2);
+            (
+                t("controls.keyboard_driving.label").to_owned(),
+                t("controls.about.keyboard_driving").to_owned(),
+                vec![
+                    (t("menu.choice.off").to_owned(), !mouse::keyboard_driving_wanted()),
+                    (t("menu.choice.on").to_owned(), mouse::keyboard_driving_wanted()),
+                ],
+                Vec::new(),
+            )
+        }
         Some(Item::Text) => (
             t("look.text.label").to_owned(),
             t("look.text.about").to_owned(),
@@ -781,25 +797,19 @@ fn view(s: &State) -> View {
             Vec::new(),
         ),
         Some(Item::Heap) => {
+            status_badge = ("RESTART REQUIRED".to_owned(), 2);
             let read = super::extra::heap();
-            let mut notes = vec![t("look.heap.admin").to_owned()];
-            if read.is_none() {
-                notes.push(t("look.heap.unknown").to_owned());
-            }
-            if let Some(a) = super::extra::asked() {
-                notes.push(format!("\t{}", larp_core::i18n::format("look.heap.asked", &[&heap_name(Some(a))])));
-            }
             (
                 t("look.heap.label").to_owned(),
                 t("look.heap.about").to_owned(),
                 super::extra::HEAPS.iter().map(|&mb| (heap_name(Some(mb)), read == Some(Some(mb)))).collect(),
-                notes,
+                Vec::new(),
             )
         }
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if matches!(
+            let is_live = matches!(
                 o.key,
                 "display_mode"
                     | "graphics_preset"
@@ -807,20 +817,17 @@ fn view(s: &State) -> View {
                     | "ds_lightbar"
                     | "haptics_gain"
             ) || o.key.starts_with("panel_")
-                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
-            {
-                Vec::new()
-            } else {
-                vec![t("look.console.next").to_owned()]
-            };
+                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live());
             if super::extra::fixed(i) {
-                notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
+                status_badge = ("LOCKED".to_owned(), 3);
+            } else if !is_live {
+                status_badge = ("RESTART REQUIRED".to_owned(), 2);
             }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),
                 o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), j == at)).collect(),
-                notes,
+                Vec::new(),
             )
         }
         Some(Item::See) => (
@@ -831,87 +838,59 @@ fn view(s: &State) -> View {
         ),
         Some(Item::Console) => {
             let chosen = menu::series_s(s);
-            let running = crate::console::current() == crate::console::Console::SeriesS;
-            let mut notes = vec![t("look.console.next").to_owned()];
-            if menu::console_fixed() {
-                notes.push(t("look.console.cli").to_owned());
-            }
-            notes.push(format!("\t{}", larp_core::i18n::format("menu.status.this_run", &[&console_name(running)])));
+            status_badge = if menu::console_fixed() {
+                ("LOCKED".to_owned(), 3)
+            } else {
+                ("RESTART REQUIRED".to_owned(), 2)
+            };
             (
                 t("look.console.label").to_owned(),
                 t("look.console.about").to_owned(),
                 vec![(console_words[0].clone(), !chosen), (console_words[1].clone(), chosen)],
-                notes,
+                Vec::new(),
             )
         }
         Some(&Item::Opt(o)) => {
             let opt = &s.opts[o];
-            // The default named for whose it is: the game's or the layer's.
-            let layer = opt.def.target.layer_default().is_some();
-            let short = larp_core::i18n::text(if layer { "menu.value.default" } else { "menu.value.title" });
-            let shown = opt.display_text(None);
-            let whose = t(if layer { "look.default.layer_name" } else { "look.default.title_name" });
-            // "Default (Larp): DLSS ...", the value known after a colon.
-            let detail = shown.strip_prefix(short).map(str::trim).and_then(|d| d.strip_prefix('(')).and_then(|d| d.strip_suffix(')'));
-            let default_text = match detail {
-                Some(d) if !d.is_empty() => format!("{whose}: {d}"),
-                _ => whose.to_owned(),
-            };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            let mut options = vec![(with_size(s, opt, None, pretty_value(&opt.display_text(None))), opt.wanted.is_none())];
+            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), pretty_value(&opt.display_text(Some(i)))), opt.wanted == Some(i))));
             let mut notes = Vec::new();
-            if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
-                let (w, h) = output_size(s);
-                notes.push(larp_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
-                if unused(s, opt) {
-                    notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
-                }
-            }
             match (&opt.env, opt.def.env) {
-                (Some((text, _)), Some(var)) => notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text])),
-                _ => {
-                    let when = opt.when(s.live);
-                    let soon = matches!(when, When::Now | When::Reset);
-                    let running = if opt.wanted != opt.running && !soon {
-                        larp_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)])
-                    } else {
-                        super::ours_status(opt.def.target)
-                    };
-                    // A line after a tab: plain help under the pink note, in white.
-                    notes.push(format!("{}\t{running}", super::file::when_localized(when)));
+                (Some((_, _)), Some(_)) => {
+                    status_badge = ("LOCKED".to_owned(), 3);
+                    notes.push("Managed by launch profile.".to_owned());
                 }
+                _ => match opt.when(s.live) {
+                    When::Now => status_badge = ("LIVE".to_owned(), 0),
+                    When::Reset => status_badge = ("RELOADS SCENE".to_owned(), 1),
+                    When::Start(_) => status_badge = ("RESTART REQUIRED".to_owned(), 2),
+                },
             }
-            if opt.env.is_none() {
-                // What the first value, the default, is.
-                let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
-                notes.push(format!("	{}", t(key)));
-            }
-            if s.manager.is_none() && opt.def.target.in_block() {
-                notes.push(t("menu.status.no_hooks").to_owned());
+            if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") && unused(s, opt) {
+                notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
             }
             (menu::setting_label(opt.def).to_owned(), menu::setting_about(opt.def).to_owned(), options, notes)
         }
         None => (String::new(), String::new(), Vec::new(), Vec::new()),
     };
-    if tabs[tab].sections.iter().any(|s| s.title == "look.section.untested") {
-        notes.push(format!("\t{}", t("menu.page_about.untested")));
-    }
     let foot_note = match &s.menu.note {
         Some(note) => Some(note.clone()),
-        None if pending_any => Some(t("look.pending_restart").to_owned()),
+        None if pending_any => Some("Some changes require a restart.".to_owned()),
         None => None,
     };
     View {
         chinese,
-        title: "AMER SETTINGS".to_owned(),
+        title: "SETTINGS".to_owned(),
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
         tab,
         lines,
         picked,
         help_title: upper(&help_title, chinese),
-        help_text,
+        help_text: concise_help(&help_text),
         options,
         choosing: s.menu.look.choosing,
+        status_badge,
+        vram: larp_gpu::overlay::perf::live_vram_bytes(),
         notes,
         foot_note,
         pad: s.menu.look.pad,
@@ -933,6 +912,65 @@ fn view(s: &State) -> View {
             no: upper(t("look.reset.no"), chinese),
         },
     }
+}
+
+/// Formats F10 option values in consistent game-native Title Case (no lowercase `default (...)` or raw `Window`).
+fn pretty_value(raw: &str) -> String {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("window") {
+        return "Windowed".to_owned();
+    }
+    if s.eq_ignore_ascii_case("borderless") {
+        return "Borderless".to_owned();
+    }
+    if s.eq_ignore_ascii_case("fullscreen") {
+        return "Fullscreen".to_owned();
+    }
+    if let Some(rest) = s.strip_prefix("default (").or_else(|| s.strip_prefix("title (")) {
+        return format!("Default ({rest}");
+    }
+    if s.eq_ignore_ascii_case("default") || s.eq_ignore_ascii_case("title") {
+        return "Default".to_owned();
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "off" => "Off".to_owned(),
+        "on" => "On".to_owned(),
+        "auto" => "Auto".to_owned(),
+        "low" => "Low".to_owned(),
+        "medium" => "Medium".to_owned(),
+        "high" => "High".to_owned(),
+        "ultra" => "Ultra".to_owned(),
+        "performance" => "Performance".to_owned(),
+        "balanced" => "Balanced".to_owned(),
+        "quality" => "Quality".to_owned(),
+        "ultra performance" => "Ultra Performance".to_owned(),
+        "native" => "Native (DLAA)".to_owned(),
+        "dlss" => "DLSS".to_owned(),
+        "fsr" => "FSR".to_owned(),
+        "xess" => "XeSS".to_owned(),
+        "mvfg" => "MVFG".to_owned(),
+        "boost" => "On + Boost".to_owned(),
+        _ => s.to_owned(),
+    }
+}
+
+/// Keeps F10 descriptions concise and AAA-grade (max 2 short sentences).
+fn concise_help(raw: &str) -> String {
+    let clean = raw.replace('\u{2014}', " - ");
+    let trimmed = clean.trim();
+    if trimmed.len() <= 145 {
+        return trimmed.to_owned();
+    }
+    if let Some(pos) = trimmed.find(". ") {
+        let first = &trimmed[..=pos];
+        if first.len() >= 30 {
+            return first.to_owned();
+        }
+        if let Some(pos2) = trimmed[pos + 2..].find(". ") {
+            return trimmed[..=pos + 2 + pos2].to_owned();
+        }
+    }
+    trimmed.to_owned()
 }
 
 fn opt_of<'a>(s: &'a State, key: &str) -> Option<&'a super::Opt> {
@@ -1021,18 +1059,20 @@ pub(super) fn show(s: &State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-// AMER Capcom Vignette (#05) dark-wine palette.
-const VIG_TL: Rgb = (18, 9, 14);
-const VIG_BL: Rgb = (12, 6, 10);
-const VIG_TR: Rgb = (32, 14, 22);
-const VIG_BR: Rgb = (18, 8, 14);
-const WHITE: Rgb = (244, 240, 242);
-const IVORY: Rgb = (242, 217, 224);
-const ACCENT: Rgb = (201, 72, 107);
-const ACCENT_HI: Rgb = (232, 140, 166);
-const ROW_SEL_L: Rgb = (128, 30, 60);
-const ROW_SEL_R: Rgb = (36, 14, 24);
-const DIM: Rgb = (158, 138, 146);
+// AMER 7.0 Obsidian Carbon + Crimson AAA Pause Menu Palette (unified with Launcher & Native PC).
+const GROUND: Rgb = (11, 12, 15);    // #0B0C0F
+const PANEL: Rgb = (19, 21, 26);     // #13151A
+const CTRL: Rgb = (26, 29, 36);      // #1A1D24
+const LINE: Rgb = (35, 38, 46);      // #23262E
+const EDGE: Rgb = (56, 60, 71);      // #383C47
+const WHITE: Rgb = (245, 246, 248);  // #F5F6F8
+const IVORY: Rgb = (161, 168, 184);  // #A1A8B8
+const DIM: Rgb = (108, 115, 132);    // #6C7384
+const ACCENT: Rgb = (217, 33, 54);   // #D92136
+const ACCENT_HI: Rgb = (238, 45, 67);// #EE2D43
+const GOOD: Rgb = (52, 211, 153);    // #34D399
+const WARN: Rgb = (251, 191, 36);    // #FBBF24
+const BAD: Rgb = (244, 63, 94);      // #F43F5E
 
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
@@ -1274,6 +1314,7 @@ impl Canvas {
         }
     }
 
+    #[allow(dead_code)]
     fn gradient(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, left: Rgb, right: Rgb) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
@@ -1381,6 +1422,7 @@ fn mix(a: u8, b: u8, t: f32) -> u8 {
     (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round().clamp(0.0, 255.0) as u8
 }
 
+#[allow(dead_code)]
 fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
     (mix(a.0, b.0, t), mix(a.1, b.1, t), mix(a.2, b.2, t))
 }
@@ -1431,33 +1473,42 @@ fn draw_control(
     let chevron_h = geo.s(16.0);
     match control {
         Control::Switch(on) => {
-            // The word, then the switch at the right.
-            let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(26.0));
-            let track = if on { ACCENT } else if picked { (76, 46, 58) } else { (54, 34, 42) };
+            let (x, wd, ht) = (geo.x(875.0), geo.s(62.0), geo.s(26.0));
+            let track = if on { ACCENT } else { LINE };
             c.capsule(x, mid - ht / 2.0, wd, ht, track);
-            let r = ht / 2.0 - geo.s(3.0);
+            let r = ht / 2.0 - geo.s(3.5);
             let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
             c.disc(cx, mid, r, WHITE);
-            c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
+            c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, if on { WHITE } else { ink });
         }
         Control::Choice => {
-            // The value, its place in the list ("1 / 4"), then both arrows at the right.
             let left = geo.x(arrow_right - 36.0);
             let right = geo.x(arrow_right);
             let at = values.iter().position(|v| v == value);
-            let mut end = geo.x(855.0);
-            if let (Some(i), true) = (at, values.len() > 1) {
-                let count = format!("{}  /  {}", i + 1, values.len());
-                c.text_right(end, mid, &count, font, if picked { ACCENT_HI } else { DIM });
-                end -= c.width(&count, font) + geo.s(26.0);
-            }
+            let end = geo.x(855.0);
             let room = (end - label_end - geo.s(40.0)).max(geo.s(200.0));
             let shown = c.fitted(value, font, room);
-            c.text_right(end, mid, &shown, font, ink);
+            c.text_right(end, mid - if picked && values.len() > 1 { geo.s(4.0) } else { 0.0 }, &shown, font, ink);
             if values.len() > 1 {
                 let arrow_col = if picked { ACCENT_HI } else { DIM };
                 c.chevron(left, mid, chevron_h, false, arrow_col);
                 c.chevron(right, mid, chevron_h, true, arrow_col);
+                // Segmented step pips under active value (matched with Native PC F10)
+                if picked {
+                    if let Some(cur) = at {
+                        let n = values.len().clamp(1, 10);
+                        let pip_gap = geo.s(4.0);
+                        let pip_w = geo.s(18.0).min((geo.s(220.0) - pip_gap * (n.saturating_sub(1)) as f32) / n as f32).max(geo.s(8.0));
+                        let total_w = pip_w * n as f32 + pip_gap * (n.saturating_sub(1)) as f32;
+                        let px0 = end - total_w;
+                        let py = mid + geo.s(17.0);
+                        let active_pip = (cur * n) / values.len().max(1);
+                        for idx in 0..n {
+                            let x0 = px0 + idx as f32 * (pip_w + pip_gap);
+                            c.rect(x0, py, x0 + pip_w, py + geo.s(3.0).max(2.0), if idx == active_pip { ACCENT } else { EDGE }, 1.0, true);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1504,28 +1555,27 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
     x
 }
 
-/// The picture of `v` for an output `w` x `h` (AMER UI v2.9 floating Vision Glass window, 74% x 78%).
+/// AMER 7.0 True AAA PC Game Settings Pause Menu (Obsidian #0B0C0F / #13151A + Crimson #D92136).
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
     }
-    let pw = ((w as f32 * 0.74).round() as u32).max(64);
-    let ph = ((h as f32 * 0.78).round() as u32).max(36);
+    let pw = ((w as f32 * 0.78).round() as u32).max(64);
+    let ph = ((h as f32 * 0.80).round() as u32).max(36);
     let mut c = Canvas::new(pw, ph, v.chinese)?;
     let k = (pw as f32 / 1920.0).min(ph as f32 / 1080.0);
     let geo = Geo { k, ox: (pw as f32 - 1920.0 * k) / 2.0, oy: (ph as f32 - 1080.0 * k) / 2.0, text: v.text };
-    // The background: Vision Glass x Capcom Wine rounded floating window with specular top rim.
+
+    // 1. Crisp Obsidian window surface with 1px #383C47 border (matches Native PC & Launcher v7.0)
     {
-        let base_a = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round().clamp(1.0, 255.0);
+        let base_a = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round().clamp(1.0, 255.0) as u8;
         let (fw, fh) = (pw.max(2) as f32, ph.max(2) as f32);
-        let rad = geo.s(20.0).clamp(8.0, 24.0);
+        let rad = geo.s(10.0).clamp(4.0, 12.0);
         let (hx, hy) = (fw * 0.5 - rad, fh * 0.5 - rad);
         let (cx, cy) = (fw * 0.5, fh * 0.5);
         let px = c.px();
         for y in 0..ph as usize {
-            let t = y as f32 / (fh - 1.0);
             let py = y as f32 + 0.5;
-            let (l, r) = (mix_rgb(VIG_TL, VIG_BL, t), mix_rgb(VIG_TR, VIG_BR, t));
             for x in 0..pw as usize {
                 let px_f = x as f32 + 0.5;
                 let qx = (px_f - cx).abs() - hx;
@@ -1537,34 +1587,33 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                     px[i..i + 4].copy_from_slice(&[0, 0, 0, 1]);
                     continue;
                 }
-                let col = mix_rgb(l, r, x as f32 / (fw - 1.0));
-                let border = (1.0 - (sd + 0.5).abs()).clamp(0.0, 1.0);
-                let top_spec = if py < rad * 1.4 && sd > -1.8 && sd < 0.5 {
-                    (1.0 - (py / (rad * 1.4))).clamp(0.0, 1.0) * border
-                } else {
-                    0.0
-                };
-                let cr = (f32::from(col.0) + border * 52.0 + top_spec * 135.0).clamp(0.0, 255.0) as u8;
-                let cg = (f32::from(col.1) + border * 24.0 + top_spec * 118.0).clamp(0.0, 255.0) as u8;
-                let cb = (f32::from(col.2) + border * 34.0 + top_spec * 124.0).clamp(0.0, 255.0) as u8;
-                let alpha = ((base_a + border * 28.0 + top_spec * 42.0).min(255.0) * mask).round().clamp(1.0, 255.0) as u8;
-                px[i..i + 4].copy_from_slice(&[cb, cg, cr, alpha]);
+                let on_border = sd > -1.4;
+                let col = if on_border { EDGE } else { GROUND };
+                let alpha = if mask >= 0.999 { base_a } else { (f32::from(base_a) * mask).round().clamp(1.0, 255.0) as u8 };
+                px[i..i + 4].copy_from_slice(&[col.2, col.1, col.0, alpha]);
             }
         }
     }
-    let line_t = geo.s(1.5).max(1.0);
-    // Crisp top & bottom hairline rules.
-    c.rect(geo.x(33.0), geo.y(122.0), geo.x(1884.0), geo.y(122.0) + line_t, WHITE, 0.14, false);
-    c.rect(geo.x(33.0), geo.y(994.0), geo.x(1884.0), geo.y(994.0) + line_t, WHITE, 0.14, false);
-    let tab_font = (TITLE_FACE, geo.px(28.0), 400);
-    let heading_font = (HEAD_FACE, geo.px(36.0), 400);
-    let label_font = (BODY_FACE, geo.px(26.0), 500);
-    let help_font = (BODY_FACE, geo.px(26.0), 500);
-    let help_strong = (BODY_FACE, geo.px(26.0), 700);
 
-    // The title (top-left) and author signature (top-right).
-    c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
-    c.text_right(geo.x(1884.0), geo.y(45.0), "BY MORIZ BRASCO", (TITLE_FACE, geo.px(23.0), 400), ACCENT_HI);
+    let line_t = geo.s(1.5).max(1.0);
+    // Header, Right Inspector, & Footer surface (#13151A) + left Crimson brand bar
+    c.rect(0.0, 0.0, pw as f32, geo.y(122.0), PANEL, 0.94, false);
+    c.rect(0.0, 0.0, geo.s(7.0).max(4.0), geo.y(122.0), ACCENT, 1.0, true);
+    c.rect(geo.x(1134.0), geo.y(122.0), pw as f32, geo.y(994.0), PANEL, 0.92, false);
+    c.rect(0.0, geo.y(994.0), pw as f32, ph as f32, PANEL, 0.95, false);
+    // Crisp hairline rules (#23262E)
+    c.rect(0.0, geo.y(122.0), pw as f32, geo.y(122.0) + line_t, LINE, 1.0, true);
+    c.rect(0.0, geo.y(994.0), pw as f32, geo.y(994.0) + line_t, LINE, 1.0, true);
+    c.rect(geo.x(1134.0), geo.y(122.0), geo.x(1134.0) + line_t, geo.y(994.0), LINE, 1.0, true);
+
+    let tab_font = (TITLE_FACE, geo.px(26.0), 400);
+    let heading_font = (HEAD_FACE, geo.px(32.0), 700);
+    let label_font = (BODY_FACE, geo.px(25.0), 500);
+    let help_font = (BODY_FACE, geo.px(24.0), 400);
+    let help_strong = (BODY_FACE, geo.px(24.0), 700);
+
+    // Clean AAA Header Title (no promotional/author clutter)
+    c.text(geo.x(38.0), geo.y(46.0), &v.title, (TITLE_FACE, geo.px(36.0), 700), WHITE);
     // Spacious justified tab bar across [Q] ... [E].
     let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
     let tmid = (ty0 + ty1) / 2.0;
@@ -1695,22 +1744,22 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
         let mid = geo.y((y0 + y1) / 2.0);
         match l {
-            Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE),
+            Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, (HEAD_FACE, geo.px(24.0), 700), DIM),
             Line::Row { label, value, values, control, dim, pending } => {
                 let picked = i == v.picked;
-                let ink = if picked { WHITE } else if *dim { DIM } else { WHITE };
+                let ink = if picked { WHITE } else if *dim { DIM } else { IVORY };
                 if picked {
-                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), ROW_SEL_L, ROW_SEL_R);
-                    c.rect(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx0 + 4.0), geo.y(y1 - 2.0), ACCENT_HI, 1.0, true);
+                    c.rect(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), CTRL, 1.0, true);
+                    c.rect(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx0 + 5.0), geo.y(y1 - 2.0), ACCENT, 1.0, true);
                 } else {
-                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.08, false);
+                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), LINE, 1.0, true);
                 }
                 if *pending {
-                    c.disc(geo.x(lx0 + 9.0), mid, geo.s(3.5), ACCENT_HI);
+                    c.disc(geo.x(lx0 + 11.0), mid, geo.s(3.5), WARN);
                 }
-                let label = c.fitted(label, label_font, geo.s(520.0));
-                c.text(geo.x(lx0 + 18.0), mid, &label, label_font, ink);
-                let label_end = geo.x(lx0 + 18.0) + c.width(&label, label_font);
+                let label = c.fitted(label, label_font, geo.s(510.0));
+                c.text(geo.x(lx0 + 20.0), mid, &label, label_font, if picked { WHITE } else { ink });
+                let label_end = geo.x(lx0 + 20.0) + c.width(&label, label_font);
                 draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
             }
         }
@@ -1734,50 +1783,79 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.rect(bx0, geo.y(t0), bx1, geo.y(t1), WHITE, 0.3, true);
     }
 
-    // The help on the right: the title level with the first heading, a wine accent line under it,
-    // then the text 39 a line.
-    let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
+    // Right Inspector Pane: Live VRAM Meter + Crisp Option Title, Status Badge & Concise Copy
+    let (hx0, hx1): (f32, f32) = (1176.0, 1872.0);
     let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
-    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, ACCENT_HI, 0.85, true);
-    hy += 109.0;
-    let step = 39.0;
-    let clean_help = v.help_text.replace('\u{2014}', " - ");
-    for l in c.wrap(&clean_help, help_font, geo.s(hx1 - hx0)) {
-        c.text(geo.x(hx0), geo.y(hy), &l, help_font, WHITE);
+
+    if let Some([used, budget]) = v.vram {
+        let used_gb = used as f64 / f64::from(1u32 << 30);
+        let bud_gb = budget.max(1) as f64 / f64::from(1u32 << 30);
+        let part = (used as f32 / budget.max(1) as f32).clamp(0.0, 1.0);
+        let vcol = if part > 0.94 { BAD } else if part > 0.80 { WARN } else { GOOD };
+        c.rect(geo.x(hx0), geo.y(hy), geo.x(hx1), geo.y(hy + 106.0), CTRL, 1.0, true);
+        c.outline(geo.x(hx0), geo.y(hy), geo.x(hx1), geo.y(hy + 106.0), line_t, EDGE, 1.0);
+        let vf = (HEAD_FACE, geo.px(20.0), 700);
+        c.text(geo.x(hx0 + 18.0), geo.y(hy + 26.0), "VRAM BUDGET", vf, DIM);
+        c.text_right(geo.x(hx1 - 18.0), geo.y(hy + 26.0), &format!("{used_gb:.1} / {bud_gb:.1} GB"), (BODY_FACE, geo.px(21.0), 700), vcol);
+        let (bx0, bx1, by0, by1) = (geo.x(hx0 + 18.0), geo.x(hx1 - 18.0), geo.y(hy + 54.0), geo.y(hy + 66.0));
+        c.rect(bx0, by0, bx1, by1, GROUND, 1.0, true);
+        c.rect(bx0, by0, bx0 + (bx1 - bx0) * part, by1, vcol, 1.0, true);
+        let status_txt = if part > 0.94 { "OVER BUDGET" } else if part > 0.80 { "TIGHT" } else { "OPTIMAL" };
+        c.text(geo.x(hx0 + 18.0), geo.y(hy + 86.0), status_txt, (HEAD_FACE, geo.px(18.0), 700), vcol);
+        hy += 132.0;
+    }
+
+    c.text(geo.x(hx0), geo.y(hy + 28.0), &v.help_title, heading_font, WHITE);
+    c.rect(geo.x(hx0), geo.y(hy + 56.0), geo.x(hx0 + 72.0), geo.y(hy + 60.0), ACCENT, 1.0, true);
+    hy += 82.0;
+
+    // Crisp single-line status badge (`LIVE`, `RELOADS SCENE`, `RESTART REQUIRED`, `LOCKED`)
+    let badge_col = match v.status_badge.1 {
+        0 => GOOD,
+        1 | 2 => WARN,
+        _ => BAD,
+    };
+    let bf = (HEAD_FACE, geo.px(19.0), 700);
+    let bw = c.width(&v.status_badge.0, bf) + geo.s(24.0);
+    c.rect(geo.x(hx0), geo.y(hy), geo.x(hx0) + bw, geo.y(hy + 32.0), CTRL, 1.0, true);
+    c.outline(geo.x(hx0), geo.y(hy), geo.x(hx0) + bw, geo.y(hy + 32.0), line_t, badge_col, 0.75);
+    c.text(geo.x(hx0) + geo.s(12.0), geo.y(hy + 16.0), &v.status_badge.0, bf, badge_col);
+    hy += 56.0;
+
+    let step = 36.0;
+    for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
+        if hy > 860.0 {
+            break;
+        }
+        c.text(geo.x(hx0), geo.y(hy), &l, help_font, IVORY);
         hy += step;
     }
-    if v.options.len() > 1 {
+    // Only show value selector list when actively choosing via Enter (keeps inspector clean like AAA games)
+    if v.choosing.is_some() && v.options.len() > 1 {
         hy += 18.0;
-        let opt_head = if v.choosing.is_some() { "Select Value" } else { v.words.options.as_str() };
-        c.text(geo.x(hx0), geo.y(hy), opt_head, help_strong, if v.choosing.is_some() { ACCENT_HI } else { WHITE });
-        hy += 40.0;
+        c.text(geo.x(hx0), geo.y(hy), "SELECT VALUE", (HEAD_FACE, geo.px(22.0), 700), ACCENT_HI);
+        hy += 38.0;
         for (n, (o, current)) in v.options.iter().enumerate() {
-            if hy > 960.0 {
+            if hy > 955.0 {
                 break;
             }
             if v.choosing == Some(n) {
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), ACCENT, 0.32, true);
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 4.0), geo.y(hy + 19.0), ACCENT_HI, 1.0, true);
+                c.rect(geo.x(hx0), geo.y(hy - 18.0), geo.x(hx1), geo.y(hy + 18.0), CTRL, 1.0, true);
+                c.rect(geo.x(hx0), geo.y(hy - 18.0), geo.x(hx0 + 4.0), geo.y(hy + 18.0), ACCENT, 1.0, true);
             }
             let clean_opt = o.replace('\u{2014}', " - ");
-            c.text(geo.x(hx0 + 26.0), geo.y(hy), &clean_opt, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
-            hy += 38.0;
+            c.text(geo.x(hx0 + 20.0), geo.y(hy), &clean_opt, if *current { help_strong } else { help_font }, if *current { WHITE } else { IVORY });
+            hy += 36.0;
         }
-    }
-    if !v.notes.is_empty() {
-        hy += 18.0;
+    } else if !v.notes.is_empty() {
+        hy += 16.0;
         for note in &v.notes {
-            // A line after a tab: plain help under the accent note, in white.
-            let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, ACCENT_HI, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
-                for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
-                    if hy > 990.0 {
-                        break;
-                    }
-                    c.text(geo.x(hx0), geo.y(hy), &l, f, ink);
-                    hy += step;
+            for l in c.wrap(note, (BODY_FACE, geo.px(21.0), 500), geo.s(hx1 - hx0)) {
+                if hy > 950.0 {
+                    break;
                 }
+                c.text(geo.x(hx0), geo.y(hy), &l, (BODY_FACE, geo.px(21.0), 500), WARN);
+                hy += 32.0;
             }
         }
     }
@@ -1800,19 +1878,19 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // Reset the tab? Over all of it.
     if v.ask_reset {
-        c.rect(0.0, 0.0, pw as f32, ph as f32, (22, 9, 15), 1.0, true);
-        let big = (HEAD_FACE, geo.px(80.0), 400);
+        c.rect(0.0, 0.0, pw as f32, ph as f32, GROUND, 1.0, true);
+        let big = (HEAD_FACE, geo.px(72.0), 700);
         let mut yy = 448.0;
         for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
             c.text(geo.x(480.0), geo.y(yy), &l, big, WHITE);
-            yy += 86.0;
+            yy += 82.0;
         }
-        let ly = yy - 86.0 + 53.0;
-        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), ACCENT_HI, mix_rgb(ACCENT_HI, (22, 9, 15), 0.8));
-        let mut ty = ly + 45.0;
+        let ly = yy - 82.0 + 50.0;
+        c.rect(geo.x(480.0), geo.y(ly), geo.x(760.0), geo.y(ly) + geo.s(3.0).max(2.0), ACCENT, 1.0, true);
+        let mut ty = ly + 42.0;
         for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
-            c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
-            ty += 39.0;
+            c.text(geo.x(480.0), geo.y(ty), &l, help_font, IVORY);
+            ty += 36.0;
         }
         let mut right = geo.x(1884.0);
         right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
@@ -1870,7 +1948,9 @@ mod tests {
             help_text: "some help text that wraps".into(),
             options: vec![("a".into(), true), ("b".into(), false)],
             choosing: None,
-            notes: vec!["note\tplain".into()],
+            status_badge: ("LIVE".into(), 0),
+            vram: Some([4_500_000_000, 5_400_000_000]),
+            notes: vec!["note".into()],
             foot_note: Some("pending".into()),
             pad: false,
             ask_reset,

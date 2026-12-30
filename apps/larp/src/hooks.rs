@@ -4093,7 +4093,7 @@ pub fn population(blake3_hex: &str, base: usize) {
 }
 
 // ---------------------------------------------------------------------------
-// OVAT 3 — Per-View Secondary/Shadow Sub-Texel Culling (`0x140770B10`)
+// Per-View Secondary/Shadow Sub-Texel Culling
 // ---------------------------------------------------------------------------
 
 const SECONDARY_CULL_DEFAULT: f32 = 1.65;
@@ -4243,7 +4243,7 @@ extern "system" fn view_cull_update_hook(view: usize, src: usize) {
                     sample_v20 = cur_v20,
                     sample_c38_before = c38_before,
                     sample_c38_after = c38_after,
-                    "hook: secondary_cull active (OVAT 3 per-view shadow/secondary sub-texel culling; Main Camera 100% untouched)"
+                    "hook: secondary_cull active (per-view shadow/secondary sub-texel culling; Main Camera untouched)"
                 );
             }
         }
@@ -4283,7 +4283,7 @@ pub fn secondary_cull(blake3_hex: &str, base: usize) {
         Ok(()) => tracing::info!(
             rva = format_args!("{:#x}", s.update.rva),
             scale,
-            "hook: secondary_cull installed (OVAT 3 per-view shadow/secondary sub-texel culling)"
+            "hook: secondary_cull installed (per-view shadow/secondary sub-texel culling)"
         ),
         Err(e) => tracing::warn!(
             rva = format_args!("{:#x}", s.update.rva),
