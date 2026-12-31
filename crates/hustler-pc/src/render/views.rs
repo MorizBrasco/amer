@@ -665,9 +665,20 @@ impl Views {
 
     /// Slot `slot` has been written: whoever borrows it has the same words for it.
     fn tell_borrowers(&self, slot: u32) {
-        for place in self.places.borrowers(slot) {
+        let borrowers = self.places.borrowers(slot);
+        if !borrowers.is_empty() {
+            self.in_passes(slot);
+        }
+        for place in borrowers {
             let _making = self.places.making(place);
             self.tell(place);
+        }
+    }
+
+    /// A ready table names the view in `slot`: if that is a file texture, keep it hottest (`cold = 0`) on the card.
+    fn in_passes(&self, slot: u32) {
+        if let Some(Keep::File(t)) = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).get(&slot) {
+            t.named_by_passes();
         }
     }
 
@@ -959,6 +970,7 @@ impl Views {
             let making = self.places.making(place);
             if let Some(anew) = self.places.borrow(place, lender, records::sum(&w)) {
                 self.counts.same.fetch_add(1, Relaxed);
+                self.in_passes(lender);
                 if anew {
                     if self.traced(place) {
                         self.says(place, 0, 0, 0, 0);

@@ -267,6 +267,12 @@ bool near_edge(bool inA_, int2 q, float zP)
     }
     return false;
 }
+// Something in front stays nearly still on screen while the road behind moves by L (e.g. rear-facing camera under a car).
+bool stays(float2 q, float L, float zP)
+{
+    const float2 m = mB(int2(q));
+    return dot(m, m) < 0.16 * L * L && meters(rzB(int2(q))) < zP * 1.5 + 1.0;
+}
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 p = int2(id.xy);
@@ -396,13 +402,13 @@ bool near_edge(bool inA_, int2 q, float zP)
     float2 mA_land = float2(1e4, 1e4); // A's own motion where the A sample lands (unknown: huge)
     float zA = 0.0;
     const bool visB0 = !hole && inB;
+    const float zP = meters(v.z);
     if (visA)
     {
         // is the point hidden in A by something nearer, or did A show something much farther there?
         const int2 ra = clamp(int2(qA / scA), int2(0, 0), int2(rszA) - 1);
         mA_land = mA(ra);
         zA = meters(rzA(ra));
-        const float zP = meters(v.z);
         // the far limit grows with the motion: a road rushing at the camera is 2-3 m farther in A than in B
         const float far_k = (flags & F_NOCORE) == 0u ? length(m) / 150.0 : 0.0;
         visA = zA > zP * 0.97 - 0.05 && zA < zP * (1.3 + far_k) + 1.0;
@@ -419,9 +425,8 @@ bool near_edge(bool inA_, int2 q, float zP)
     // the character in its frame and carries the soft edge; the other frame has a clean sample: use that one alone
     if (visA && visB && (flags & F_NOFRINGE) == 0u)
     {
-        const float zE = meters(v.z);
-        const bool eA = near_edge(true, int2(qA / scA), zE);
-        const bool eB = near_edge(false, int2(qB / sc), zE);
+        const bool eA = near_edge(true, int2(qA / scA), zP);
+        const bool eB = near_edge(false, int2(qB / sc), zP);
         if (eA && !eB)
             visA = false;
         else if (eB && !eA)
@@ -493,10 +498,12 @@ bool near_edge(bool inA_, int2 q, float zP)
                 const float2 mBq = mB(int2(qB / sc));
                 want = length(mBq - v.xy) < 0.35 * length(v.xy) + 2.0;
                 // B moves faster there than the guess: followed with B's own motion, this place is past the frame edge
+                // (or what is in front there keeps its place: a camera that looks back at the car sees the road go under its nose, and
+                // got a lit strip of it where the car's shadow is)
                 if (!want && (flags & F_NOCORE) == 0u)
                 {
                     const float2 u = c - (1.0 - t) * mBq * sc;
-                    want = !(all(u >= float2(0.0, 0.0)) && all(u < lim));
+                    want = !(all(u >= float2(0.0, 0.0)) && all(u < lim)) || stays(qB / sc, length(v.xy), zP);
                 }
             }
         }

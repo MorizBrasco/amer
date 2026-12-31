@@ -24,6 +24,7 @@ mod image;
 mod interior_bounds;
 mod beside;
 pub(crate) mod camera;
+pub(crate) mod job_room;
 pub(crate) mod jobs;
 mod kind_lookup;
 mod latency;
@@ -51,10 +52,12 @@ mod tables;
 mod textures;
 pub mod threads;
 mod title_code;
+mod unheld;
 pub(crate) mod upscaler;
 mod vehicle_lod_distances;
 pub mod view_angle;
 mod visible;
+mod water_clock;
 pub(crate) mod water_order;
 mod weather;
 
@@ -141,6 +144,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         loading_frame::install(base, hooks)?;
         batches::install(base)?;
         object_room::install(base)?;
+        job_room::install(base)?;
         order::install(base, hooks)?;
         pool::install(base);
         effects::install(base)?;
@@ -152,6 +156,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         rain_range::install(base, hooks)?;
         latency::install(base, hooks)?;
         water_order::install(base)?;
+        water_clock::install(base);
+        unheld::install(base, hooks);
         secondary_cull::install(base, hooks);
         rt_tune::install(base);
         // (With Ray Reconstruction on: full-res reflections + tile separation;

@@ -846,7 +846,7 @@ impl Textures {
         };
         let mut share: Option<Held> = None;
         let mut in_shared_heap = false;
-        let shared_made = (!halved && !own_memory && address != 0 && !super::files::is_handle(address) && !super::poolheap::enabled())
+        let shared_made = (!own_memory && address != 0 && !super::files::is_handle(address) && !super::poolheap::enabled())
             .then(|| self.create_among_others(&title, &desc(format, flags), format, flags, &casts, object, address, id))
             .flatten();
         let in_pool = (shared_made.is_none() && !halved && !own_memory && address != 0 && !super::files::is_handle(address))

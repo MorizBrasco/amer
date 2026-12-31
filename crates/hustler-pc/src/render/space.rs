@@ -73,16 +73,21 @@ const PER: u64 = STEP / GRANULE;
 /// for only `+0.02 ms/frame` (+0.37 us/map), whereas `1 MiB` regresses mapping overhead `+35%`.
 const HEAP: u64 = 4 << 20;
 const HEAP_TIGHT: u64 = 2 << 20;
-/// Frames such a heap stays with nothing in it (Ducky Build VRAM Optimizer: 120 frames ≈ 2-3s; 60 on 4/6 GB cards).
+const HEAP_4GB: u64 = 1 << 20;
+/// Frames such a heap stays with nothing in it (Ducky Build VRAM Optimizer: 120 frames ≈ 2-3s; 60 on 6 GB; 30 on 4 GB).
 const KEPT: u64 = 120;
 const KEPT_TIGHT: u64 = 60;
+const KEPT_4GB: u64 = 30;
 /// With fewer free granules than this, heaps are made ahead of need ...
 /// On tight cards, `LOW_TIGHT` (`8 MiB` = `4 * HEAP_TIGHT`) matches `SPARE_TIGHT` (`4` heaps) so idle heaps never ping-pong.
+/// On 4 GB cards, `LOW_4GB` (`2 MiB` = `2 * HEAP_4GB`) matches `SPARE_4GB` (`2` heaps) to cut `<half` heap slack in half.
 const LOW: usize = (32 << 20) / GRANULE as usize;
 const LOW_TIGHT: usize = (8 << 20) / GRANULE as usize;
-/// ... and so many heaps with nothing in them stay for good (8 heaps = 32 MiB; 4 heaps = 8 MiB on 4/6 GB cards).
+const LOW_4GB: usize = (2 << 20) / GRANULE as usize;
+/// ... and so many heaps with nothing in them stay for good (8 heaps = 32 MiB; 4 heaps = 8 MiB on 6 GB; 2 heaps = 2 MiB on 4 GB).
 const SPARE: usize = 8;
 const SPARE_TIGHT: usize = 4;
+const SPARE_4GB: usize = 2;
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
@@ -652,7 +657,13 @@ impl Second {
 
 impl Space {
     pub(crate) fn new(device: &ID3D12Device) -> Result<Space, String> {
-        let heap_bytes = if card::is_tight() { HEAP_TIGHT } else { HEAP };
+        let heap_bytes = if card::is_4gb() {
+            HEAP_4GB
+        } else if card::is_tight() {
+            HEAP_TIGHT
+        } else {
+            HEAP
+        };
         Self::new_with_heap_bytes(device, heap_bytes)
     }
 
@@ -661,6 +672,7 @@ impl Space {
             return Err("the processor cannot write this card's memory in place (resizable BAR is off)".into());
         }
         let second = second();
+        let is_4gb = card::is_4gb();
         let tight = card::is_tight();
         let tiles_per_heap = (heap_bytes / GRANULE) as usize;
         Ok(Space {
@@ -691,9 +703,9 @@ impl Space {
             frame: AtomicU64::new(0),
             arena: OnceLock::new(),
             heap_bytes,
-            kept_frames: if tight { KEPT_TIGHT } else { KEPT },
-            low_tiles: if tight { LOW_TIGHT } else { LOW },
-            spare_heaps: if tight { SPARE_TIGHT } else { SPARE },
+            kept_frames: if is_4gb { KEPT_4GB } else if tight { KEPT_TIGHT } else { KEPT },
+            low_tiles: if is_4gb { LOW_4GB } else if tight { LOW_TIGHT } else { LOW },
+            spare_heaps: if is_4gb { SPARE_4GB } else if tight { SPARE_TIGHT } else { SPARE },
             takes_turns: AtomicBool::new(false),
             counts: Counts::default(),
         })
@@ -2192,6 +2204,13 @@ mod tests {
         );
         assert_eq!(HEAP_TIGHT % GRANULE, 0);
         assert!(HEAP_TIGHT < HEAP);
+        let four_gb_spare_tiles = SPARE_4GB * (HEAP_4GB / GRANULE) as usize;
+        assert!(
+            four_gb_spare_tiles >= LOW_4GB,
+            "SPARE_4GB ({four_gb_spare_tiles} tiles) must be >= LOW_4GB ({LOW_4GB} tiles) to prevent allocate/free ping-pong"
+        );
+        assert_eq!(HEAP_4GB % GRANULE, 0);
+        assert!(HEAP_4GB < HEAP_TIGHT);
     }
 
     /// Gate 4 RTX 4050 measurement: compares 4 MiB vs 2 MiB vs 1 MiB `Space` heaps under realistic

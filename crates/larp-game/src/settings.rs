@@ -459,6 +459,7 @@ pub const SETTINGS: &[Setting] = &[
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("3840x1600", size(3840, 1600)),
+            c("3840x1080", size(3840, 1080)),
             c("3440x1440", size(3440, 1440)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
@@ -467,6 +468,9 @@ pub const SETTINGS: &[Setting] = &[
             c("1920x1080", size(1920, 1080)),
             c("1680x1050", size(1680, 1050)),
             c("1664x936", size(1664, 936)),
+            c("1600x900", size(1600, 900)),
+            c("1440x900", size(1440, 900)),
+            c("1366x768", size(1366, 768)),
             c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
         ],
@@ -1010,12 +1014,16 @@ mod tests {
             let (w, h) = size_of(c.value);
             assert_eq!(c.text, format!("{w}x{h}"));
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
-            // Only offer unlisted sizes covered by the hosted patches.
+            // Only offer unlisted sizes covered by the hosted patches (16:9, 16:10, or wider).
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || w * 9 > h * 16, "{w}x{h}");
-                assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
+                assert!(w * 10 >= h * 16, "{w}x{h}");
+                assert!((640..=6144).contains(&w) && (360..=4320).contains(&h));
             }
         }
+        assert_eq!(output_choice("1600x900"), Some((1600, 900)));
+        assert_eq!(output_choice("1440x900"), Some((1440, 900)));
+        assert_eq!(output_choice("1366x768"), Some((1366, 768)));
+        assert_eq!(output_choice("3840x1080"), Some((3840, 1080)));
         assert_eq!(ui_plane(2560, 1600), (3840, 2400));
         assert_eq!(ui_plane(1920, 1200), (3840, 2400));
         assert_eq!(ui_plane(3840, 2400), (3878, 2424));

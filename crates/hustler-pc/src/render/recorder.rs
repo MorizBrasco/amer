@@ -79,6 +79,8 @@ pub(crate) struct Open {
     pub(crate) holds: Vec<super::shelf::Room>,
     /// Shared-texture ownership events for submission-order aliasing acquire (`super::shared`).
     pub(crate) lives: Vec<super::shared::Life>,
+    /// Scratch buffers (e.g., shared RTAS bench) held alive until the GPU finishes executing this command list.
+    pub(crate) kept_buffers: Vec<ID3D12Resource>,
 }
 
 /// What the engine says of textures' states and of memory.
@@ -615,8 +617,8 @@ pub(crate) struct Recorder {
     targets: Targets,
     /// The targets bound in the list are the context's (views and depth's sampled byte).
     targets_of: Option<([usize; 9], u32)>,
-    /// True when any currently bound render/depth target is a `ui_half` 1920x1080 copy of a 4K UI target.
-    targets_halved: bool,
+    /// `(color_halved, depth_halved, has_color)` for the currently bound render/depth targets (`ui_half`).
+    targets_halved: (bool, bool, bool),
     bound: Vec<Bound>,
     /// The engine's pipeline record of the last draw, and the program of the API object in use.
     object: usize,
@@ -699,7 +701,7 @@ impl Recorder {
             vertices: Vec::new(),
             state: 0,
             targets_of: None,
-            targets_halved: false,
+            targets_halved: (false, false, false),
             bound: Vec::new(),
             object: 0,
             program: None,
@@ -834,7 +836,7 @@ impl Recorder {
         self.vertices.clear();
         self.state = 0;
         self.targets_of = None;
-        self.targets_halved = false;
+        self.targets_halved = (false, false, false);
         self.runs.clear();
         self.beside.clear();
         // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
@@ -858,9 +860,22 @@ impl Recorder {
         self.loose |= closes && self.open.is_some();
     }
 
+    /// Keeps `buffer` alive on the currently open command list until the GPU finishes executing it.
+    pub(super) fn keep_buffer(&mut self, buffer: ID3D12Resource) {
+        if let Some(open) = &mut self.open {
+            let raw = buffer.as_raw();
+            if !open.kept_buffers.iter().any(|b| b.as_raw() == raw) {
+                open.kept_buffers.push(buffer);
+            }
+        }
+    }
+
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for.
     pub(crate) fn end(&mut self) {
         self.loose = false;
+        if !self.compute_queue && super::rays::shared_bench_enabled() {
+            self.bench = None;
+        }
         let Some(mut open) = self.open.take() else { return };
         let r = self.shared();
         self.end_queries(&open.list);
@@ -1681,7 +1696,9 @@ impl Recorder {
                 list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
             }
             self.targets_of = Some((views, colours));
-            let halved = self.bound.iter().any(|b| b.tex.halved);
+            let color_halved = self.bound.iter().any(|b| b.layout == super::layouts::Layout::Target && b.tex.halved);
+            let depth_halved = self.bound.iter().any(|b| b.layout != super::layouts::Layout::Target && b.tex.halved);
+            let halved = (color_halved, depth_halved, colours > 0);
             if halved != self.targets_halved {
                 self.targets_halved = halved;
                 self.fixed.viewport = None;
@@ -1705,7 +1722,8 @@ impl Recorder {
             let raw_viewport: [u32; 6] = ctx!(self, at::VIEWPORT);
             let mut vp = raw_viewport.map(f32::from_bits);
             let mut scissor = engine::scissor(ctx!(self, at::SCISSOR), [vp[0], vp[1], vp[2], vp[3]]);
-            if self.targets_halved {
+            let (color_halved, depth_halved, has_color) = self.targets_halved;
+            if super::ui_half::should_scale_viewport(color_halved, depth_halved, has_color, vp) {
                 vp = super::ui_half::viewport(vp);
                 scissor = super::ui_half::scissor(scissor);
             }

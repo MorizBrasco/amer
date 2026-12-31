@@ -114,6 +114,12 @@ pub(crate) fn is_tight() -> bool {
     get().is_some_and(|c| c.memory > 0 && c.memory <= 6_800 << 20)
 }
 
+/// Whether this card is a 4 GB class GPU (`< 5 GiB` dedicated VRAM).
+/// Returns `false` on 6 GB+ cards and in unit tests so 6 GB+ behavior is 100% unchanged.
+pub(crate) fn is_4gb() -> bool {
+    get().is_some_and(|c| c.memory > 0 && c.memory < (5 << 30))
+}
+
 /// Whether this card should share its alias pool and halve 4K UI targets at `<= 1080p`
 /// (`<= 9,600 MiB` dedicated VRAM — covers 4 GB, 6 GB, and 8 GB GPUs; leaves 10 GB+ untouched).
 pub(crate) fn share_pool() -> bool {
@@ -381,6 +387,9 @@ pub(super) fn make() -> Result<(), String> {
             continue;
         }
         hear(&device);
+        if said.VendorId == 0x1002 {
+            super::drivers_own::stays();
+        }
         // (What the game's heaps are made of is opened from here on, before the game has it.)
         crate::system::pieces::open_with(&device)?;
         // (Before anything else is made with the device.)
@@ -407,7 +416,15 @@ pub(super) fn make() -> Result<(), String> {
         if blackwell {
             tracing::info!("PC renderer: RTX 50 (Blackwell) detected: skipping broken-glass crash pass (LARP_RTX50_GLASS_FIX=0 to re-enable)");
         }
-        let _ = CARD.set(Card { device, graphics, name, memory: said.DedicatedVideoMemory as u64, vendor: said.VendorId, blackwell, _samplers: samplers });
+        let _ = CARD.set(Card {
+            device,
+            graphics,
+            name,
+            memory: said.DedicatedVideoMemory as u64,
+            vendor: said.VendorId,
+            blackwell,
+            _samplers: samplers,
+        });
         if is_tight() {
             reserve_local_vram(&card);
         }

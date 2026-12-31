@@ -38,7 +38,7 @@ static NAMED_EVER: AtomicU32 = AtomicU32::new(0);
 ///
 /// # Safety
 /// `base` is where the program of this build is mapped.
-unsafe fn used(base: usize, pool: usize) -> Option<(u32, u32)> {
+pub(super) unsafe fn used(base: usize, pool: usize) -> Option<(u32, u32)> {
     // SAFETY: by contract; the engine sets the address once the pool is made, and keeps the pool to its end.
     unsafe {
         let pool = (*((base + pool) as *const AtomicUsize)).load(Relaxed);

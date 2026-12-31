@@ -166,6 +166,7 @@ struct Going {
     notes: Vec<(u64, u32)>,
     held: Vec<Arc<super::framegen::Copies>>,
     rooms: Vec<super::shelf::Room>,
+    kept_buffers: Vec<ID3D12Resource>,
     signalled: u64,
 }
 
@@ -179,6 +180,8 @@ struct Landing {
     _held: Vec<Arc<super::framegen::Copies>>,
     /// Shelf slices held alive until this batch lands on the GPU.
     _rooms: Vec<super::shelf::Room>,
+    /// Shared scratch buffers held alive until this batch lands on the GPU.
+    _kept_buffers: Vec<ID3D12Resource>,
     word: Arc<Word>,
     value: u64,
 }
@@ -323,6 +326,7 @@ impl Submission {
                 g.group.push(Some(list));
                 g.ran.push((open.number, open.marks));
                 g.rooms.extend(open.holds);
+                g.kept_buffers.extend(open.kept_buffers);
                 self.counts.ran[which].fetch_add(1, Relaxed);
             }
             _ => self.lost(open, &self.counts.wrong),
@@ -368,6 +372,7 @@ impl Submission {
                     g.group.push(Some(list));
                     g.ran.push((open.number, open.marks));
                     g.rooms.extend(open.holds);
+                    g.kept_buffers.extend(open.kept_buffers);
                     self.counts.ran[which].fetch_add(1, Relaxed);
                 }
                 _ => self.lost(open, &self.counts.wrong),
@@ -410,9 +415,14 @@ impl Submission {
         g.signalled += 1;
         let n = g.signalled;
         labels::went("ends", which, word.address(), value);
-        let (ran, notes, held, rooms) =
-            (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes), std::mem::take(&mut g.held), std::mem::take(&mut g.rooms));
-        lock(&card.landing).push_back(Landing { n, ran, notes, _held: held, _rooms: rooms, word: word.clone(), value });
+        let (ran, notes, held, rooms, kept_buffers) = (
+            std::mem::take(&mut g.ran),
+            std::mem::take(&mut g.notes),
+            std::mem::take(&mut g.held),
+            std::mem::take(&mut g.rooms),
+            std::mem::take(&mut g.kept_buffers),
+        );
+        lock(&card.landing).push_back(Landing { n, ran, notes, _held: held, _rooms: rooms, _kept_buffers: kept_buffers, word: word.clone(), value });
         self.counts.signals.fetch_add(1, Relaxed);
         // SAFETY: the queue's own fence. (If it fails the device is gone, and the next call says it.)
         let _ = unsafe { card.queue.Signal(&card.done, n) };
@@ -622,7 +632,7 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), holds: Vec::new(), lives: Vec::new() });
+            return Ok(Open { list: p.list.clone(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), holds: Vec::new(), lives: Vec::new(), kept_buffers: Vec::new() });
         }
         let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE][kind];
         // SAFETY: plain creations.
@@ -633,7 +643,7 @@ impl Lists for Submission {
         };
         let mut pairs = lock(&self.pairs);
         pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), holds: Vec::new(), lives: Vec::new() })
+        Ok(Open { list, number: pairs.len() - 1, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), holds: Vec::new(), lives: Vec::new(), kept_buffers: Vec::new() })
     }
 
     fn send(&self, open: Open, token: usize) {

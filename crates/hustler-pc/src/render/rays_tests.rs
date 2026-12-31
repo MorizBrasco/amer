@@ -331,3 +331,27 @@ fn enhanced_rtas_barriers_pass_d3d12_debug_layer_on_direct_and_compute() {
     }
     assert!(failures.is_empty(), "RTAS barrier failures:\n{}", failures.join("\n"));
 }
+
+#[test]
+fn shared_bench_reuses_and_grows_cleanly() {
+    let Some((gpu, r)) = rays() else { return };
+    let min = 8 << 20;
+    let first = r.shared_bench(1 << 20, min).expect("initial shared bench");
+    assert_eq!(first.bytes, min);
+    assert_eq!((r.counts.benches.load(Relaxed), r.counts.bench_bytes.load(Relaxed)), (1, min));
+
+    let same = r.shared_bench(4 << 20, min).expect("reused shared bench");
+    assert_eq!((same.va, same.bytes), (first.va, min));
+    assert_eq!((r.counts.benches.load(Relaxed), r.counts.bench_bytes.load(Relaxed)), (1, min));
+
+    let bigger = r.shared_bench(12 << 20, min).expect("grown shared bench");
+    assert_eq!(bigger.bytes, 16 << 20);
+    assert_ne!(bigger.va, first.va);
+    assert_eq!((r.counts.benches.load(Relaxed), r.counts.bench_bytes.load(Relaxed)), (1, 16 << 20));
+    assert_eq!(r.old.lock().unwrap_or_else(|e| e.into_inner()).len(), 1, "retired smaller bench kept until frames pass");
+
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert!(r.old.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "retired bench released after in-flight frames");
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}

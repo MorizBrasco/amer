@@ -136,10 +136,20 @@ static MISSING: OnceLock<String> = OnceLock::new();
 /// The host's swap chain is Streamline's proxy.
 static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// The most frames the card generates to each of the title's, as the driver
-/// last said (1 until it says).
+/// last said (1 until it says), after applying MFG unlocker policy.
 static MOST: AtomicU32 = AtomicU32::new(1);
+/// The raw native maximum reported by `slDLSSGGetState` (`0` before first query).
+static NATIVE_MOST: AtomicU32 = AtomicU32::new(0);
 /// Streamline refused >2x FG once; hold at 2x (1 generated) for the run.
 static MFG_REFUSED: AtomicBool = AtomicBool::new(false);
+
+fn effective_most(native_most: u32, mfg_refused: bool) -> u32 {
+    if mfg_refused {
+        1
+    } else {
+        super::mfg::effective_max_generated(native_most.clamp(1, 5)).clamp(1, 5)
+    }
+}
 
 /// What the options last given say: on, and frames generated to each of the
 /// title's (0 off). One caller at a time.
@@ -174,6 +184,7 @@ macro_rules! once {
 /// chosen; before the host device is made. Fails soft: what is not there is
 /// logged and left off.
 pub(crate) fn init(card: LUID) {
+    super::mfg::set_device_adapter(card);
     if !wanted() {
         let _ = MISSING.set("not asked for".into());
         return;
@@ -194,6 +205,7 @@ fn helper() {
     // SAFETY: a path that ends; it stays for good.
     let there = Path::new(&path).is_file() && !unsafe { LoadLibraryW(file.as_ptr()) }.is_null();
     if there {
+        super::mfg::set_external_loaded(true);
         tracing::info!("frame generation: {} is loaded", path.display());
     } else {
         tracing::warn!("frame generation: {} was not loaded ({})", path.display(), std::io::Error::last_os_error());
@@ -885,11 +897,18 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
         }
     };
     let on = tagged && count > 0;
+    if on && count > 1 && !MFG_REFUSED.load(Relaxed) && !super::mfg::gate_patched() {
+        super::mfg::try_unlock_loaded_providers();
+        let raw = NATIVE_MOST.load(Relaxed);
+        if raw > 0 {
+            MOST.store(effective_most(raw, false), Relaxed);
+        }
+    }
     let wanted = if on {
         if MFG_REFUSED.load(Relaxed) {
             1
         } else if given.on {
-            count.min(MOST.load(Relaxed))
+            count.min(MOST.load(Relaxed).max(1))
         } else {
             count
         }
@@ -907,34 +926,57 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
         options.color_height = size[1];
         options.on_error_callback = Some(present_error);
         options.num_frames_to_generate = 1;
+        let mut native_most = NATIVE_MOST.load(Relaxed).clamp(1, 5);
         if on {
             // The most the driver makes for these back buffers and size.
             let mut state = abi::DlssgState::default();
             // SAFETY: a structure to fill, with the options it reads.
             let code = unsafe { (functions.dlssg_get_state)(&viewport, &mut state, &options) };
-            let says = if code == abi::RESULT_OK { state.num_frames_to_generate_max.max(1) } else { 1 };
-            let most = if MFG_REFUSED.load(Relaxed) { 1 } else { says };
+            // `sl.dlss_g.dll` may load `nvngx_dlssg.dll` lazily inside `dlssg_get_state`.
+            if count > 1 && !super::mfg::gate_patched() {
+                super::mfg::try_unlock_loaded_providers();
+            }
+            native_most = if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+                state.num_frames_to_generate_max.clamp(1, 5)
+            } else {
+                1
+            };
+            NATIVE_MOST.store(native_most, Relaxed);
+            let most = effective_most(native_most, MFG_REFUSED.load(Relaxed));
             MOST.store(most, Relaxed);
-            options.num_frames_to_generate = count.min(most);
+            options.num_frames_to_generate = count.min(most).max(1);
         }
         // SAFETY: filled options for the viewport, on the presenting thread.
         let mut code = unsafe { (functions.dlssg_set_options)(&viewport, &options) };
-        // If >2x was refused by Streamline (e.g. code=38), immediately fall back to 2x (1 generated) so FG never stays off!
+        // If >2x was refused by Streamline (e.g. code=38), fall back to native_most (if >1) or 2x (1 generated) so FG never stays off!
         if on && options.num_frames_to_generate > 1 && code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM {
+            let requested = options.num_frames_to_generate;
+            let fallback = if native_most > 1 && native_most < requested { native_most } else { 1 };
             tracing::warn!(
-                generated_each = options.num_frames_to_generate,
+                generated_each = requested,
+                fallback_each = fallback,
                 code,
                 result = abi::result_name(code),
-                "Streamline: >2x FG refused, falling back to 2x FG"
+                "Streamline: >2x FG refused, falling back"
             );
-            MFG_REFUSED.store(true, Relaxed);
-            MOST.store(1, Relaxed);
-            options.num_frames_to_generate = 1;
+            if fallback == 1 {
+                MFG_REFUSED.store(true, Relaxed);
+            }
+            MOST.store(fallback, Relaxed);
+            options.num_frames_to_generate = fallback;
             code = unsafe { (functions.dlssg_set_options)(&viewport, &options) };
+            if fallback > 1 && code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM {
+                MFG_REFUSED.store(true, Relaxed);
+                MOST.store(1, Relaxed);
+                options.num_frames_to_generate = 1;
+                code = unsafe { (functions.dlssg_set_options)(&viewport, &options) };
+            }
         }
         tracing::info!(
             on,
             generated_each = if on { options.num_frames_to_generate } else { 0 },
+            most = MOST.load(Relaxed),
+            native_most,
             code,
             result = abi::result_name(code),
             "Streamline frame generation switched"
@@ -942,6 +984,15 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
         if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
             given.on = on;
             given.count = if on { options.num_frames_to_generate } else { 0 };
+            // `sl.dlss_g.dll` can load `nvngx_dlssg.dll` lazily on the first `DLSSG_ON`: patch now so the next frame upgrades to 3x-6x.
+            if on && !MFG_REFUSED.load(Relaxed) && !super::mfg::gate_patched() {
+                super::mfg::try_unlock_loaded_providers();
+                let unlocked = effective_most(native_most, false);
+                if unlocked > MOST.load(Relaxed) {
+                    MOST.store(unlocked, Relaxed);
+                    tracing::info!(most = unlocked, "Streamline: Ada MFG gate unlocked after provider load");
+                }
+            }
             if !on {
                 SHOWN.store(0, Relaxed);
             }
@@ -976,8 +1027,9 @@ pub(crate) fn presented() {
     SHOWN.store(state.num_frames_actually_presented, Relaxed);
     SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     if state.num_frames_to_generate_max > 0 {
-        let max = if MFG_REFUSED.load(Relaxed) { 1 } else { state.num_frames_to_generate_max };
-        MOST.store(max, Relaxed);
+        let native_most = state.num_frames_to_generate_max.clamp(1, 5);
+        NATIVE_MOST.store(native_most, Relaxed);
+        MOST.store(effective_most(native_most, MFG_REFUSED.load(Relaxed)), Relaxed);
     }
     let before = STATUS.swap(state.status, Relaxed);
     if state.status != before {
@@ -1149,5 +1201,14 @@ mod tests {
         assert_eq!(projection(0.1, f32::NAN, 1.0, 1.5, true), IDENTITY);
         assert_eq!(projection(f32::NAN, 1000.0, 1.0, 1.5, true), IDENTITY);
         assert_ne!(projection(0.1, f32::INFINITY, 1.0, 1.5, true), IDENTITY);
+    }
+
+    #[test]
+    fn effective_most_respects_refusal_and_bounds() {
+        assert_eq!(effective_most(1, true), 1);
+        assert_eq!(effective_most(5, true), 1);
+        assert_eq!(effective_most(0, false), super::super::mfg::effective_max_generated(1).clamp(1, 5));
+        assert_eq!(effective_most(99, false), super::super::mfg::effective_max_generated(5).clamp(1, 5));
+        assert!(effective_most(1, false) >= 1 && effective_most(1, false) <= 5);
     }
 }

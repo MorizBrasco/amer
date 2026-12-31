@@ -56,7 +56,7 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), holds: Vec::new(), lives: Vec::new() })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), holds: Vec::new(), lives: Vec::new(), kept_buffers: Vec::new() })
         }
     }
     fn send(&self, open: Open, token: usize) {

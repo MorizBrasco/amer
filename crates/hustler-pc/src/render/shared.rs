@@ -25,11 +25,22 @@ use crate::engine::pool;
 const LEAST: u64 = 1 << 20;
 /// Shared heap size (unless a single texture is larger).
 const HEAP: u64 = 64 << 20;
+/// Finer 32 MiB shared heap granularity on 4 GB GPUs (`< 5 GiB`) to halve Map-open overshoot (`+64 -> +32 MiB` rounding).
+const HEAP_4GB: u64 = 32 << 20;
 /// Large-resource alignment boundary (NVIDIA 2 MiB pages).
 const PAGE: u64 = 2 << 20;
 const LARGE: u64 = 8 << 20;
 /// Frames an empty heap stays cached before being released.
 const KEPT: u64 = 600;
+const KEPT_4GB: u64 = 180;
+
+fn heap_size() -> u64 {
+    if super::card::is_4gb() { HEAP_4GB } else { HEAP }
+}
+
+fn kept_frames() -> u64 {
+    if super::card::is_4gb() { KEPT_4GB } else { KEPT }
+}
 /// Learned late-read exceptions expire after this many starts (doubling on repeat).
 const STARTS: u64 = 10;
 /// Maximum persisted late-read exceptions.
@@ -466,7 +477,7 @@ impl Shared {
         let (room, from) = match found {
             Some(found) => found,
             None => {
-                let size = bytes.next_multiple_of(PAGE).max(HEAP);
+                let size = bytes.next_multiple_of(PAGE).max(heap_size());
                 let heap = if !self.on() { None } else { Some(self.heap(device, size, kind)?) };
                 book.next += 1;
                 let number = book.next;
@@ -698,7 +709,8 @@ impl Shared {
             return;
         }
         let now = self.frame.fetch_add(1, Relaxed) + 1;
-        let gone: Vec<Room> = self.book().rooms.extract_if(.., |r| r.there.is_empty() && r.empty + KEPT <= now).collect();
+        let kept = kept_frames();
+        let gone: Vec<Room> = self.book().rooms.extract_if(.., |r| r.there.is_empty() && r.empty + kept <= now).collect();
         drop(gone);
     }
 

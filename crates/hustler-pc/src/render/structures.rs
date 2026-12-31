@@ -666,12 +666,24 @@ impl Recorder {
         }
         if self.bench.as_ref().is_none_or(|b| bytes > b.bytes) {
             let r = self.shared();
-            let bytes = bytes.next_power_of_two().max(bench_min());
-            let buffer = rays::own_buffer(&r.device, bytes)?;
-            // SAFETY: a plain query.
-            let va = unsafe { buffer.GetGPUVirtualAddress() };
-            if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
-                r.rays.no_longer(old.buffer);
+            if !self.compute_queue && rays::shared_bench_enabled() {
+                let sb = r.rays.shared_bench(bytes, bench_min())?;
+                self.keep_buffer(sb.buffer.clone());
+                self.bench = Some(Bench { buffer: sb.buffer, va: sb.va, bytes: sb.bytes, used: 0 });
+            } else {
+                let bytes = bytes.next_power_of_two().max(bench_min());
+                let buffer = rays::own_buffer(&r.device, bytes)?;
+                // SAFETY: a plain query.
+                let va = unsafe { buffer.GetGPUVirtualAddress() };
+                let prev = self.bench.replace(Bench { buffer, va, bytes, used: 0 });
+                r.rays.record_private_bench(bytes, prev.as_ref().map(|b| b.bytes));
+                if let Some(old) = prev {
+                    r.rays.no_longer(old.buffer);
+                }
+            }
+        } else if !self.compute_queue && rays::shared_bench_enabled() {
+            if let Some(buf) = self.bench.as_ref().map(|b| b.buffer.clone()) {
+                self.keep_buffer(buf);
             }
         }
         Ok(())

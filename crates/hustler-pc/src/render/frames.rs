@@ -129,6 +129,7 @@ pub(super) fn shown() {
         if world_drawn() {
             crate::engine::jobs::frame(took);
             crate::engine::object_room::look();
+            crate::engine::job_room::look();
         }
         rate.slow.frame(so_far(), took, usual);
         let past = rate.one(now, drawn);
@@ -144,6 +145,9 @@ pub(super) fn shown() {
         let memory = super::card::memory();
         tracing::info!("{past}{}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
         if let Some(line) = crate::engine::object_room::line() {
+            tracing::info!("{line}");
+        }
+        if let Some(line) = crate::engine::job_room::line() {
             tracing::info!("{line}");
         }
         if let Some(line) = crate::engine::water_order::line() {

@@ -107,6 +107,10 @@ impl FileTexture {
     pub(crate) fn resource(&self) -> &ID3D12Resource {
         &self.there.resource
     }
+
+    pub(crate) fn named_by_passes(&self) {
+        self.there.named_by_passes();
+    }
 }
 
 /// Who writes the views of the files' textures into slots. A slot has a turn, which ends when something else is written into it.
@@ -275,6 +279,7 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
+            s.tex.set_nobodys(false);
         }
         s.users += 1;
         Some(s.tex.clone())
@@ -302,6 +307,7 @@ impl Store {
             (s.since, s.bytes) = (self.times, tex.bytes());
             self.kept.insert(s.since, name);
             self.kept_bytes += s.bytes;
+            tex.set_nobodys(true);
         }
     }
 
@@ -1029,7 +1035,9 @@ impl Files {
             return;
         }
         r.flying = 1;
-        let load = Load { handle, tex: Tex::new(&self.card, &r.key, layout, 0), layout: layout.clone(), bytes: Bytes::At(p.address) };
+        let tex = Tex::new(&self.card, &r.key, layout, 0);
+        tex.came_whole();
+        let load = Load { handle, tex, layout: layout.clone(), bytes: Bytes::At(p.address) };
         lock(&self.loads.0).push_back(load);
         self.loads.1.notify_one();
     }
@@ -1613,7 +1621,11 @@ impl Files {
             // SAFETY: the title has read all of the texture before it puts it in its place.
             unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) }
         };
-        let tex = layout.as_ref().filter(|_| !bytes.is_empty()).map(|l| Tex::new(&self.card, &key, l, 0));
+        let tex = layout.as_ref().filter(|_| !bytes.is_empty()).map(|l| {
+            let t = Tex::new(&self.card, &key, l, 0);
+            t.came_whole();
+            t
+        });
         let mut r = Record::new(key, layout.clone(), Kind::Whole);
         (r.latest, r.whole, r.flying) = (tex.clone(), true, u32::from(tex.is_some()));
         r.loaded = Some(Loading { named: false, told: false, objects: 0, start: bytes[..l.row_prefix_len.min(bytes.len())].into() });

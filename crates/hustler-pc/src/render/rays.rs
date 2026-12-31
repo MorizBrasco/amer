@@ -297,6 +297,42 @@ const CODE: [&[u8]; 4] = [
     include_bytes!("../../shaders/rays_instances.dxil"),
 ];
 
+/// Shared graphics-queue RTAS scratch bench (`LARP_PC_SHARED_BENCH=0` reverts to per-recorder benches).
+pub(super) fn shared_bench_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_PC_SHARED_BENCH").ok().as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// Whether new file RTAS structures wait their turn when the engine's RTAS budget is full on tight cards
+/// (`LARP_PC_RAYS_TURNS=0` disables).
+pub(super) fn new_ones_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"))
+        };
+        !off("LARP_PC_RAYS_TURNS") && !off("CLANCY_NATIVE_RAYS_TURNS")
+    })
+}
+
+/// Shared scratch buffer for graphics-queue RTAS builds (cloned by COM handle per open command list).
+#[derive(Clone)]
+pub(super) struct SharedBench {
+    pub(super) buffer: ID3D12Resource,
+    pub(super) va: u64,
+    pub(super) bytes: u64,
+}
+
 /// Since the start.
 #[derive(Default)]
 pub(crate) struct Counts {
@@ -316,6 +352,15 @@ pub(crate) struct Counts {
     pub(super) triangles: AtomicU64,
     /// Static BLASes promoted from `FAST_BUILD` to `FAST_TRACE` without growing result size.
     pub(super) fast_trace_blas: AtomicU64,
+    /// Scratch bench buffers currently live (1 shared for graphics + any private compute benches) and their total bytes.
+    pub(super) benches: AtomicU64,
+    pub(super) bench_bytes: AtomicU64,
+    /// File structures deferred to a later frame while the engine's RTAS budget was full, and max per frame.
+    waited: AtomicU64,
+    waited_most: AtomicU64,
+    /// Peak bytes counted by the engine's RTAS budget and its current cap.
+    counted: AtomicU64,
+    allowed: AtomicU64,
     /// Sizes the engine asked for; memory it took and gave back; what there was none for.
     asked: AtomicU64,
     taken: AtomicU64,
@@ -340,6 +385,10 @@ pub(crate) struct Rays {
     fading: Mutex<Vec<(u64, u64, u64)>>,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
+    /// Single shared scratch bench for all graphics-queue RTAS builds (Darner `4cc5eefa`, starts at `8 MiB` on `<=6 GB`).
+    bench: Mutex<Option<SharedBench>>,
+    /// Turns gate for new file structures when the engine's RTAS room is full on tight cards (Clancy `v3.1.14`).
+    turns: Turns,
     pub(super) signature: ID3D12RootSignature,
     programs: [ID3D12PipelineState; 4],
     /// A structure with no instances, for programs whose own is not there.
@@ -619,6 +668,8 @@ impl Rays {
             taken: Mutex::default(),
             fading: Mutex::default(),
             dealt: Mutex::default(),
+            bench: Mutex::default(),
+            turns: Turns::new(new_ones_wait()),
             signature,
             programs,
             frame: AtomicU64::new(0),
@@ -953,6 +1004,59 @@ impl Rays {
         self.taken().get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place)
     }
 
+    /// Returns the shared graphics-queue RTAS scratch bench with at least `bytes` capacity,
+    /// growing cleanly by power-of-two (starting at `min_bytes`) and retiring any smaller buffer.
+    pub(super) fn shared_bench(&self, bytes: u64, min_bytes: u64) -> Result<SharedBench, String> {
+        let mut shared = self.bench.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = shared.as_ref().filter(|b| bytes <= b.bytes) {
+            return Ok(existing.clone());
+        }
+        let target = bytes.next_power_of_two().max(min_bytes);
+        let device: ID3D12Device = self.device.cast().map_err(err("the device for a shared bench"))?;
+        let buffer = own_buffer(&device, target)?;
+        // SAFETY: plain virtual-address query on a live committed buffer.
+        let va = unsafe { buffer.GetGPUVirtualAddress() };
+        let made = SharedBench { buffer, va, bytes: target };
+        self.counts.bench_bytes.fetch_add(target, Relaxed);
+        if let Some(old) = shared.replace(made.clone()) {
+            self.counts.bench_bytes.fetch_sub(old.bytes, Relaxed);
+            self.no_longer(old.buffer);
+        } else {
+            self.counts.benches.fetch_add(1, Relaxed);
+        }
+        Ok(made)
+    }
+
+    /// Accounts for a private per-recorder bench (compute queue or `LARP_PC_SHARED_BENCH=0`).
+    pub(super) fn record_private_bench(&self, added: u64, replaced: Option<u64>) {
+        self.counts.bench_bytes.fetch_add(added, Relaxed);
+        if let Some(prev) = replaced {
+            self.counts.bench_bytes.fetch_sub(prev, Relaxed);
+        } else {
+            self.counts.benches.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Whether a new structure of a file waits for a later frame while the engine's RTAS room is full on tight cards.
+    pub(super) fn waits(&self, file: usize, most: u64) -> bool {
+        self.on && self.turns.waits(file, most, super::card::is_tight())
+    }
+
+    /// One that did not wait was counted with so many bytes.
+    pub(super) fn came(&self, bytes: u64) {
+        self.turns.came(bytes);
+    }
+
+    /// Updates end-of-frame RTAS budget fullness and advances [`Turns`].
+    pub(super) fn full(&self, bytes: [u64; 2]) {
+        let c = &self.counts;
+        c.counted.fetch_max(bytes[0], Relaxed);
+        c.allowed.store(bytes[1], Relaxed);
+        let waited = self.turns.ended(bytes[0], bytes[1], super::card::is_tight(), std::time::Instant::now());
+        c.waited.fetch_add(waited, Relaxed);
+        c.waited_most.fetch_max(waited, Relaxed);
+    }
+
     /// A buffer the lists recorded so far still use.
     pub(super) fn no_longer(&self, buffer: ID3D12Resource) {
         self.old.lock().unwrap_or_else(|e| e.into_inner()).push((self.frame.load(Relaxed), buffer));
@@ -1011,7 +1115,7 @@ impl Rays {
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory, {} fast-trace BLAS; \
-             {} file builds with matching metadata, packed indices reused {} on builds and {} on refits",
+             {} file builds with matching metadata, packed indices reused {} on builds and {} on refits; {} benches ({} MiB); {} file waits (most {}/frame, peak {} of {} MiB)",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -1035,6 +1139,12 @@ impl Rays {
             n(&c.repeated_files),
             n(&c.indices_reused[0]),
             n(&c.indices_reused[1]),
+            n(&c.benches),
+            n(&c.bench_bytes) >> 20,
+            n(&c.waited),
+            n(&c.waited_most),
+            n(&c.counted) >> 20,
+            n(&c.allowed) >> 20,
         )
     }
 }
@@ -1075,6 +1185,10 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
     }
     Ok(at)
 }
+
+#[path = "rays_turns.rs"]
+mod turns;
+use turns::Turns;
 
 #[cfg(test)]
 #[path = "rays_tests.rs"]

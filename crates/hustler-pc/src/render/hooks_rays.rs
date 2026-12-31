@@ -1,5 +1,6 @@
 //! The engine's functions around structures for rays ([`super::super::rays`]): their memory, their sizes, those of the game's files, and what
 //! builds, copies and unpacks them.
+use std::sync::atomic::AtomicBool;
 use super::super::rays::Inputs;
 use super::*;
 
@@ -16,6 +17,24 @@ pub(super) mod place {
     /// Where the engine copies the bytes of a file's structure into memory of its own, to bring them up to date from then on.
     pub(crate) const BYTES_COPIED: usize = 0x4EE_17BD;
     pub(crate) const BYTES_COPIED_CALL: [u8; 5] = [0xE8, 0x9E, 0xED, 0x05, 0x01];
+    /// Of this frame: how many materials (16 bits), max new file structures, and counted/max/going RTAS bytes.
+    pub(crate) const MATERIALS_USED: usize = 0x840_D918;
+    pub(crate) const FILES_NEW_MOST: usize = 0x840_D908;
+    pub(crate) const BYTES_COUNTED: usize = 0x840_DB10;
+    pub(crate) const BYTES_MOST: usize = 0x842_07F0;
+    pub(crate) const BYTES_GOING: usize = 0x842_0800;
+    /// Five 7-byte subtractions that shrink the RTAS budget by pending-free bytes (`keep_room`, `LARP_PC_RAYS_STEADY=0` disables).
+    pub(crate) const GOING_TAKEN_OFF: [(usize, [u8; 7]); 5] = [
+        (0x29_1FE7, [0x4C, 0x2B, 0x15, 0x12, 0xE8, 0x18, 0x08]),
+        (0x29_385E, [0x48, 0x2B, 0x0D, 0x9B, 0xCF, 0x18, 0x08]),
+        (0x4EE_1547, [0x48, 0x2B, 0x15, 0xB2, 0xF2, 0x53, 0x03]),
+        (0x503_C7D9, [0x48, 0x2B, 0x15, 0x20, 0x40, 0x3E, 0x03]),
+        (0x4EE_28F6, [0x48, 0x2B, 0x15, 0x03, 0xDF, 0x53, 0x03]),
+    ];
+    /// Call site where the engine asks whether a new file structure comes with geometry (`rays_turns.rs`).
+    pub(crate) const COMES_WITH: usize = 0x29_301D;
+    pub(crate) const COMES_WITH_CALL: [u8; 5] = [0xE8, 0xCE, 0x5E, 0x07, 0x00];
+    pub(crate) const HAS_GEOMETRY: usize = 0x30_8EF0;
 }
 
 slots! { O_MEMORY O_MEMORY_BACK O_FILE O_GONE O_STRETCH }
@@ -23,6 +42,16 @@ slots! { O_MEMORY O_MEMORY_BACK O_FILE O_GONE O_STRETCH }
 thread_local! {
     /// The engine takes the stretch it deals out by itself.
     static STRETCH: Cell<bool> = const { Cell::new(false) };
+    /// What became of the new file structure the engine is currently admitting (`comes_with`).
+    static TURN: Cell<Option<Turn>> = const { Cell::new(None) };
+}
+
+/// Whether a new structure of a file comes into the frame.
+#[derive(Clone, Copy)]
+enum Turn {
+    Comes,
+    /// Deferred to a later frame; carries the saved `FILES_NEW_MOST` value to restore on exit.
+    Waits(u32),
 }
 
 fn put<T>(at: usize, value: T) {
@@ -80,20 +109,43 @@ pub(in crate::render) extern "system" fn sizes(_: usize, description: usize, _: 
 extern "system" fn of_file(
     a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64, k: u64, l: u64, m: u64, n: u64, o: u64, p: u64, q: u64, r: u64, s: u64, t: u64, u: u64,
 ) -> usize {
+    // SAFETY: the engine's variables, on the thread that fills them.
+    let before = STATE.get().map(|s| unsafe { s.used() });
     let entry = original!(
         O_FILE,
         fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> usize,
         a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u
     );
+    if let Some((s, before)) = STATE.get().zip(before) {
+        // SAFETY: as above.
+        unsafe { s.turned(before, entry) };
+    }
     // SAFETY: an entry of the engine's, which this thread has just written.
     listening("a file's structure", |s| unsafe { s.of_file(entry) });
     entry
 }
 
+/// Whether a new file structure comes with geometry; deferred ones temporarily zero `FILES_NEW_MOST`
+/// so the engine skips them cleanly until a later frame.
+extern "system" fn comes_with(file: usize) -> u8 {
+    let Some(s) = STATE.get() else { return 0 };
+    // SAFETY: the engine's own function and variables on the thread that fills them.
+    unsafe {
+        let with = std::mem::transmute::<usize, extern "system" fn(usize) -> u8>(s.base + place::HAS_GEOMETRY)(file);
+        if with != 0 {
+            s.takes_turns(file);
+        }
+        with
+    }
+}
+
 /// Structures nobody uses any more are given back, list by list.
 extern "system" fn gone(list: u32) {
     // SAFETY: the engine's own call, before it empties the list.
-    listening("structures' end", |s| unsafe { s.gone(list) });
+    listening("structures' end", |s| unsafe {
+        s.how_full();
+        s.gone(list);
+    });
     original!(O_GONE, fn(u32) -> (), list);
 }
 
@@ -110,6 +162,11 @@ extern "system" fn bytes_copied(to: usize, from: usize, bytes: usize) -> usize {
         unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, bytes) };
     }
     to
+}
+
+/// The bytes the engine counts of an entry in each frame it is in.
+fn counted_as(of_file: u64, bytes: u32, own: u64) -> u64 {
+    (if of_file != 0 { bytes.into() } else { 0 }) + (own & 0xffff_ffff_ffff)
 }
 
 /// An instance's flags for the API, from the engine's: seen from both sides, or which side is the front; nothing or everything of it is
@@ -144,6 +201,72 @@ impl State {
             if at.is_none() {
                 put(entry + 0x18, 0u64);
             }
+        }
+    }
+
+    /// The bytes of structures there is room for in a frame ([`keep_room`]).
+    ///
+    /// # Safety
+    /// The engine's variables.
+    unsafe fn most(&self) -> u64 {
+        // SAFETY: the caller's.
+        unsafe {
+            let most = get::<u64>(self.base + place::BYTES_MOST);
+            if ROOM_IS_KEPT.load(Relaxed) { most } else { most.saturating_sub(get(self.base + place::BYTES_GOING)) }
+        }
+    }
+
+    /// How many materials and how many bytes the frame has so far.
+    ///
+    /// # Safety
+    /// The engine's variables.
+    unsafe fn used(&self) -> (u16, u64) {
+        // SAFETY: the caller's.
+        unsafe { (get(self.base + place::MATERIALS_USED), get(self.base + place::BYTES_COUNTED)) }
+    }
+
+    /// The engine is about to check whether one more new file structure may enter the frame.
+    ///
+    /// # Safety
+    /// The engine's variables, on the thread that fills them.
+    unsafe fn takes_turns(&self, file: usize) {
+        // SAFETY: the caller's.
+        unsafe {
+            if !self.r.rays.waits(file, self.most()) {
+                TURN.set(Some(Turn::Comes));
+                return;
+            }
+            let new_most = self.base + place::FILES_NEW_MOST;
+            TURN.set(Some(Turn::Waits(get(new_most))));
+            put(new_most, 0u32);
+        }
+    }
+
+    /// Reconciles `FILES_NEW_MOST` / `MATERIALS_USED` or accounts for bytes of an admitted file structure.
+    ///
+    /// # Safety
+    /// As [`State::takes_turns`].
+    unsafe fn turned(&self, before: (u16, u64), entry: usize) {
+        match TURN.take() {
+            None => {}
+            // SAFETY: the caller's.
+            Some(Turn::Comes) if entry != 0 => self.r.rays.came(unsafe { counted_as(get(entry + 0x20), get(entry + 0x38), get(entry + 0x40)) }),
+            Some(Turn::Comes) => {}
+            Some(Turn::Waits(new_most)) => {
+                put(self.base + place::FILES_NEW_MOST, new_most);
+                put(self.base + place::MATERIALS_USED, before.0);
+            }
+        }
+    }
+
+    /// Records end-of-frame RTAS budget fullness and advances [`Turns`].
+    ///
+    /// # Safety
+    /// The engine's variables.
+    unsafe fn how_full(&self) {
+        // SAFETY: the caller's.
+        unsafe {
+            self.r.rays.full([get::<u64>(self.base + place::BYTES_COUNTED), self.most()]);
         }
     }
 
@@ -224,13 +347,57 @@ pub(super) fn hooks() -> Vec<Hook> {
     }
 }
 
-/// What is changed besides whole functions: the import, and the one copy.
+static ROOM_IS_KEPT: AtomicBool = AtomicBool::new(false);
+
+fn rays_steady_enabled() -> bool {
+    let off = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"))
+    };
+    !off("LARP_PC_RAYS_STEADY") && !off("CLANCY_NATIVE_RAYS_STEADY")
+}
+
+/// Prevents the engine from shrinking its RTAS budget by pending-free file structures (`LARP_PC_RAYS_STEADY=0` disables).
+///
+/// # Safety
+/// As [`super::install`].
+unsafe fn keep_room(base: usize) -> Result<(), String> {
+    // All or none: a half-patched budget would be worse than either.
+    // SAFETY: the caller's: bytes of the image's code.
+    if let Some((at, _)) = place::GOING_TAKEN_OFF.iter().find(|(at, was)| unsafe { get::<[u8; 7]>(base + at) } != *was) {
+        return Err(format!("other code at +{at:#x}"));
+    }
+    for (at, was) in &place::GOING_TAKEN_OFF {
+        // SAFETY: as above, and nothing of the engine's runs yet.
+        unsafe { larp_loader::patch(base + at, was, &[0x0F, 0x1F, 0x80, 0, 0, 0, 0]) }.map_err(|e| e.to_string())?;
+    }
+    ROOM_IS_KEPT.store(true, Relaxed);
+    Ok(())
+}
+
+/// What is changed besides whole functions: the import, steady RTAS room, file turns gate, and the one copy.
 ///
 /// # Safety
 /// As [`super::install`].
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
-    // SAFETY: the caller's: the image's table of imports, and a call in its code.
+    // SAFETY: the caller's: the image's table of imports, and calls in its code.
     unsafe {
+        if rays_steady_enabled() {
+            match keep_room(base) {
+                Ok(()) => tracing::info!("PC renderer: RTAS budget stays steady across pending frees (LARP_PC_RAYS_STEADY=0 disables)"),
+                Err(why) => tracing::warn!("PC renderer: RTAS steady-room patch skipped: {why}"),
+            }
+        }
+        if super::super::rays::new_ones_wait() {
+            match larp_loader::call_site(base + place::COMES_WITH, &place::COMES_WITH_CALL, comes_with as *const () as usize) {
+                Ok(()) => tracing::info!("PC renderer: RTAS file turns gate installed (LARP_PC_RAYS_TURNS=0 disables)"),
+                Err(why) => tracing::warn!("PC renderer: new structures of files do not wait for room: {why}"),
+            }
+        }
         let was: [u8; 8] = get(base + place::SIZES);
         larp_loader::patch(base + place::SIZES, &was, &(sizes as *const () as usize).to_le_bytes()).map_err(|e| format!("the import of a structure's sizes: {e}"))?;
         larp_loader::call_site(base + place::BYTES_COPIED, &place::BYTES_COPIED_CALL, bytes_copied as *const () as usize)
