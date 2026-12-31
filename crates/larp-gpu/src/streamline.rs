@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! NVIDIA Streamline (`sl.interposer.dll` and its plugins): DLSS frame
 //! generation, generated, presented and paced by Streamline itself, with
 //! Reflex through Streamline as DLSS-G requires. It is how the layer does

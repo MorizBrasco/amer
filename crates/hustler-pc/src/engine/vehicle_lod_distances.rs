@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! A vehicle's list of extra positions, kept short enough for the title's buffer: the crash on leaving a long pause.
 //!
 //! The title's update of a vehicle's detail (title+0x3D43BD0) measures the distance from each camera to the vehicle and to

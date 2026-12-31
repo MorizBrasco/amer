@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The block of memory the engine cuts its back buffers from.
 //!
 //! It asks for one block, as large as a number it has for each kind of console says, cuts every back buffer out of it, and stops the program unless

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The engine's functions around structures for rays ([`super::super::rays`]): their memory, their sizes, those of the game's files, and what
 //! builds, copies and unpacks them.
 use std::sync::atomic::AtomicBool;

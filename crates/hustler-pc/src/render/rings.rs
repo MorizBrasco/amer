@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Tequila / Hustler contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! What the card writes into a buffer and the engine's processor reads ("What the processor reads" in docs/PC_RENDER.md).
 //!
 //! Adapted from Tequila v0.8.1 `rings.rs` (GPL-3.0-or-later).

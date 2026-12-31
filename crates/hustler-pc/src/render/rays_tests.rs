@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The memory of structures and its books, sizes, and the programs that unpack geometry against what a processor makes of the same bytes.
 //! (Builds and what rays hit: `structures_tests.rs`.)
 use super::*;

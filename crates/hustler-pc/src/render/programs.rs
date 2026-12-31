@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The pipelines of the engine's pipeline objects ([`super::pipelines`] has them by description).
 //!
 //! The engine draws with an object of its device's; what it described when it created the object was written down then

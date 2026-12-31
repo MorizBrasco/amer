@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Our lists on the card's queues, in the engine's order (`docs/PC_RENDER.md`, "Submission").
 //!
 //! The engine takes lists, closes them, publishes them in batches, and a thread of its own gives those to its queues. It still does, but the

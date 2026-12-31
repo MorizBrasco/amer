@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! A search for the type of an entry that finds nothing. `LARP_PC_GAME_GUARDS=0` leaves the game's code as it is.
 //!
 //! The title (Series X 1.0.2.1) asks three tables in turn (title+0x56ed70).

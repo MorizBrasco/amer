@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! A page of the title's menus that moves to another screen forgets the animation it had on the last one.
 //!
 //! What shows a page (title+0x2A2ECF0, called when one comes in and when one goes out) first asks whether its last animation

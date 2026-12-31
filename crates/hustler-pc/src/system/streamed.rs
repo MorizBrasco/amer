@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The pool of what is streamed ("Memory" in docs/PC_SYSTEM.md).
 //!
 //! The engine asks for the memory of a resource as a list: chunks for the processor, then chunks for the card, all of them or none. The console's

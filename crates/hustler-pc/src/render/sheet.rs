@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The contact sheet: every texture we draw into, small, on a few pictures with a list beside them (`docs/PC_RENDER.md`, "Looking at it").
 //!
 //! It answers the first question about a picture that is not right: which pass is the first whose result is not. [`ask`] wants one; the next frame

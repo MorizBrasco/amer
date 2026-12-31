@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The end of the game (docs/PC_SYSTEM.md, "The end").
 //!
 //! The player closes the window, the game ends itself or begins anew, or something in it breaks. In each case what it wants kept has to be on

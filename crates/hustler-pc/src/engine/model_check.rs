@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The game's check "is this model loaded", asked about the handle that means no model.
 //!
 //! The check (+0x4E68560) takes a handle whose low 28 bits index a table of four-byte entries. For the handle that means no model (those bits all set)

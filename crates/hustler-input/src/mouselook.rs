@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Darner / Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Native 1:1 mouse aiming for retail b99f876b, ported from Darner's
 //! `mousehook.rs` (v2026.12.04.01; RVAs from the preferred base
 //! `0x140000000`).

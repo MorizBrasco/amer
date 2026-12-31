@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Makes `render.pack`, the PC programs the game is drawn with, on the player's own PC and from the player's own copy of the game: nothing
 //! made from the game has to come with the port. `MAKE.cmd` starts it (docs/PC_RENDER.md, "A pack from your own game").
 //!

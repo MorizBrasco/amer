@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Tequila / Hustler contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Leaves out what a mesh program hands on and its pixel program never reads.
 //!
 //! Adapted from Tequila v0.8.1 (`native/crates/tequila-pc/src/render/meshtrim.rs`, GPL-3.0-or-later).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Frame generation and Reflex on the card, with a window on the screen for some seconds: how many frames it shows for each of ours.
 use std::sync::atomic::Ordering::*;
 use std::time::Duration;

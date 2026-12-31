@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! What Windows can still promise of memory (its "commit"): the PC's own and the page files, for all programs together. At its end every request for
 //! memory fails, and the game ends soon after.
 //!

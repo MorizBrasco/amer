@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) MochaMishu / LarpSandwich Native & Hustler contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Render-graph lifetime texture aliasing (`LARP_POOL_SHARE=on|off|watch`).
 //!
 //! Adapted from LarpSandwich Native `render/shared.rs` (GPL-3.0-or-later).

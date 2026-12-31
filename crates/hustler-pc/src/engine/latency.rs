@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Where the engine's update of a frame begins, for Reflex and frame generation ([`crate::render::reflex`]). (Where its render thread begins one,
 //! [`super::upscaler`] hears already.)
 use larp_game::hooks::Hooks;

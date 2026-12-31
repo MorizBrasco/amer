@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The recorder with a context a test makes up: the engine's memory by its offsets, stand-ins for its functions, small programs of the
 //! finished programs' kind, and the card to say what came of it.
 use std::collections::HashMap;

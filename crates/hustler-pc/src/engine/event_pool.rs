@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The title's two small pools that a 64-bit word keeps the free places of: 40 events that a thread waits on until its
 //! batch of jobs is done, and 16 locks.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! What stands on the PC Config screen: its tabs, their sections and rows, in order. A new option needs one line here.
 //!
 //! A row names an option by its key in `settings.ini` ([`on`]), or one that is not made yet ([`later`]) with the job it waits for. Nothing has to be

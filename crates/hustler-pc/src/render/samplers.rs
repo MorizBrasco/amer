@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The engine's samplers (`docs/PC_RENDER.md`, "The device").
 //!
 //! It describes one in the console's words, which name the fields of the card there, and has 16 bytes for it, into which a description of the PC's

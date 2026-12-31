@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! A child of a composite entity that is no longer there.
 //!
 //! Such an entity passes its state on to each child with a virtual call (+0xDAB0F1) and later asks each child what it is (+0xDAB162). Where the child's

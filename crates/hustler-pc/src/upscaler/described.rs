@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! What the engine says to an upscaler, in the words of AMD's public interface for one (FidelityFX: `ffx_api.h`, `ffx_upscale.h`): what each call's
 //! description has where, and the two questions that have an answer without an upscaler.
 //!

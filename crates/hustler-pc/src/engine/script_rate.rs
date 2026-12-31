@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The frame rate that the game tells its scripts.
 //!
 //! One of the commands a script of the game has (title+0x3E87E6E) answers how many frames a second the title runs for. On a

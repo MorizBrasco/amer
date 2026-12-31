@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) MochaMishu / LarpSandwich Native & Hustler contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Render-graph transient buffer aliasing (`space_turns`).
 //!
 //! Adapted from LarpSandwich Native `render/space_turns.rs` (GPL-3.0-or-later).

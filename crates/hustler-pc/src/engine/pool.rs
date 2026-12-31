@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! How the engine lays its pictures and buffers over one another (`+0x2473E20`): in which steps of a frame each of them is needed,
 //! and which pages of its pool it gets for them.
 //!

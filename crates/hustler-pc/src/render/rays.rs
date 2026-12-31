@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Structures rays are traced through (`docs/PC_RENDER.md`, "Structures").
 //!
 //! The engine describes geometry, asks how big a structure of it gets, takes memory for it, and has it built, updated and made smaller by the

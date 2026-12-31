@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The engine's pool of materials' constants, on the multiples of 256 a card of a PC takes (`docs/PC_RENDER.md`, "Constants").
 //!
 //! A material's constants stay in one block of the pool from its first draw until they change: then the engine writes them into another and

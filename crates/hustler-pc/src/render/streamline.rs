@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! NVIDIA Streamline: DLSS frame generation and Reflex, as larp-dilih 1.2.2 drives them (GPL-3.0; its way is Darner's).
 //!
 //! Streamline shows the frames: the window's buffers are its proxy, and one present of ours becomes the generated frames and the engine's own, at

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! What a pipeline of ours wants set before a draw or dispatch.
 //!
 //! The finished programs name their inputs by registers; the root signature gives each a root parameter; the plan says for every

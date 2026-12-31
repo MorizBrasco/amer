@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The light that surfaces give back, as Ray Reconstruction wants it (nothing here is in place without that): traced for every point of the picture, as
 //! at the engine's finest quality of it. No console has that one, so nobody saw what is wrong with it there:
 //!

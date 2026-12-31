@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! An interior without bounds yet is passed over by the title's scan of its interiors.
 //!
 //! The scan (title+0x50E7220) goes through the places of a pool, takes from each the object that holds its bounds, and asks

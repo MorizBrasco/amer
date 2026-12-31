@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The game's memory ("Memory" in docs/PC_SYSTEM.md): ranges of addresses from Windows, with memory behind what is in use.
 //!
 //! The console's program puts its ranges together from pages of 64 KiB by hand, some of them at two addresses, one for each processor. Here a

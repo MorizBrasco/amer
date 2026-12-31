@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! What the driver and Windows do about pipelines beside us (`docs/PC_RENDER.md`, "Pipelines before play").
 //!
 //! NVIDIA's driver and Windows each keep something of every pipeline, in files that belong to the path of the program ([`files`]).

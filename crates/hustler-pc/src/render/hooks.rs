@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The engine's graphics functions, replaced (`docs/PC_RENDER.md`, "The engine's functions").
 //!
 //! Every function of the engine's that records a command is here, in one of three ways:

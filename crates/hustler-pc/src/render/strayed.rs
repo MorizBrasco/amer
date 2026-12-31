@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! What Windows has moved out of the card's memory.
 //!
 //! When programs briefly want more of the card than it has, Windows puts some of it into ordinary memory, where the card reads it over the bus,

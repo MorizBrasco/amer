@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Room in the card's memory for rows on their way to the title's processor ("What the processor reads" in docs/PC_RENDER.md).
 //!
 //! What a list of a compute queue wrote goes to the title's memory right behind it, and that way leads over the bus: ~0.17 ms at the end of a list

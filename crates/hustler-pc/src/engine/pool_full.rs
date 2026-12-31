@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! A take from one of the game's pools of elements that comes back empty instead of ending the game.
 //!
 //! The take (+0xC32580) pops the pool's free list and makes an element there. With no element left, or for a pool whose storage was never made, it runs

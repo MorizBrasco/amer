@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! What bodies do to the water, each in its own frame.
 //!
 //! Whatever pushes the water (a swimmer, a boat, a ball) is put on a list, of which there are two for each of two pieces of water: one is written while

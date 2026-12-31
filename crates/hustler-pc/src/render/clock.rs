@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The card's time of our lists, by what they do (`LARP_PC_RENDER_TIMES`: 1 by programs of dispatches and by targets of draws, 2 by programs of
 //! draws too; without it there is no clock, and nothing of it is done). `1/10`: in every tenth stretch between two reports only, so that somebody can
 //! play meanwhile: the timestamps cost some of what they measure. `LARP_PC_RENDER_TIMES_NAMED=<n>`: so many kinds are named. 3: no time is taken; the

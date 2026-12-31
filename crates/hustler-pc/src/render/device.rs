@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The engine's device: what its code takes for the console's (`docs/PC_RENDER.md`, "The device").
 //!
 //! The engine asks one object for everything it draws with: memory for buffers and textures, the records of views, pipelines, queues and lists. Its

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Every view the game's programs can ask for, by the number they ask with (`docs/PC_RENDER.md`, "Views").
 //!
 //! The engine keeps its persistent views in one heap and names a view by its place there; the finished programs index the card's heap

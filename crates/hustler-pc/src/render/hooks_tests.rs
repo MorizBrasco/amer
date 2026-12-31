@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The engine's functions as the engine calls them: an image of the test's with a function at every place the hooks go to, each beginning as
 //! the engine's does; the hooks put in; calls through them.
 use std::sync::Mutex;

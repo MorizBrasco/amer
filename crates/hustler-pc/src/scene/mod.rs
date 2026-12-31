@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! A scene: a short file of steps run once the world is up (go to a place, set
 //! the clock and the weather, wait, take a named shot), for a view that is the
 //! same before and after a change: a visual bug becomes a file anyone reruns.

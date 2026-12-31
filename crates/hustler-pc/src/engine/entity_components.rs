@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Two questions the title asks about a part of an entity that may not be there.
 //!
 //! An entity's parts are looked up when they are needed. Two short functions use what the lookup gives without a look at

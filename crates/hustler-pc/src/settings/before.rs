@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Options of the layer that ran this game before that have no key here. Its players bring their `settings.ini` along,
 //! and it writes every option it has into it. So a key of its is not a mistake of the player's: nothing is said of one at its default, one line
 //! names all that are set and would do something, and of what is gone on purpose the log says nothing.

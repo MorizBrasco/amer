@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Native HDR10 output support (`LARP_HDR=1`, set by Ducky Launcher when `hdr = on`).
 //!
 //! Ported from Fidelity-Hustler (`render/bright.rs`, GPL-3.0-or-later). Tells the engine about the HDR10

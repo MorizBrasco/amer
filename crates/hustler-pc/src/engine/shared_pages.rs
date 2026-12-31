@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) MochaMishu / LarpSandwich Native & Hustler contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Resolution and DLSS changes rebuild the title's lists of render targets
 //! sharing 64 KiB pages. Replace only its nested equality scan, leaving page
 //! placement, resource lifetimes, barrier lists and their order to the title.

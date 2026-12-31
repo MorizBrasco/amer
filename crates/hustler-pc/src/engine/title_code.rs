@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! What the changes brought from Suspect Classic share: the comparison of the game's code before any of it changes, the switches, and the one line each
 //! says at the start. From Suspect Native 3.1.1 (`engine/title_code.rs`, github.com/DKSus17/Suspect, GPL-3.0-or-later).
 //!

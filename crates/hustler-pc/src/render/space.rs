@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The title's address space on the card (`docs/PC_RENDER.md`, "Memory").
 //!
 //! The engine keeps one kind of address for the processor and the graphics chip, does arithmetic on it and stores it in views, tables and

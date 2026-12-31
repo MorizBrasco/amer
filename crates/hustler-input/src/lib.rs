@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Controllers, keyboard and mouse of a PC, for the game's own engine.
 //!
 //! The engine read its pads and its keyboard through the console's library. Here the engine's functions that did so are ours ([`engine`]): they

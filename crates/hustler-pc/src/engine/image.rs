@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Reading and comparing the program's bytes before anything of it is changed.
 //! From Tequila (`apps/larp/src/poolfix.rs`, `image`), after larp-more-better v0.6.3 (GPL-3.0-or-later).
 use std::ffi::c_void;

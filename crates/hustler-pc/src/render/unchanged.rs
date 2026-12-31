@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Polka / Hustler contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! What of the engine's buffers the card has already (`docs/PC_RENDER.md`, "Memory"): an unlock sends only what is new there.
 //!
 //! Adapted from Polka `unchanged.rs` (GPL-3.0-or-later).

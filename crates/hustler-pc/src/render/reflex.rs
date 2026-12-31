@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! NVIDIA's low latency mode, "Reflex", and our own frame-start pacing ([`lead`]).
 //!
 //! The driver holds the engine's update at the beginning of a frame until the card can take what it makes, so that the player's input is

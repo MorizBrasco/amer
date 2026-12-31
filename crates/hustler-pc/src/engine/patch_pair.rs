@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Verified startup changes. Rollback adapted from LMB v0.9.0 async_order_ring.rs (GPL-3.0-or-later).
 
 pub(super) struct SavedPatch {

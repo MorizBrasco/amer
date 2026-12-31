@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) MochaMishu / LarpSandwich Native & Hustler contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The title appends visible objects from multiple jobs without checking either array.
 //! The next record would overwrite the free pointer, the next batch its count.
 //! Adapted from LarpSandwich Native (MochaMishu), engine/visible.rs, after Darner,

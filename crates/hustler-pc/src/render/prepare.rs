@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Everything compiled before play (`docs/PC_RENDER.md`, "Pipelines before play").
 //!
 //! What the driver makes of a pipeline is of use to that driver alone. So in a first start, with a new driver or with new programs, the game would

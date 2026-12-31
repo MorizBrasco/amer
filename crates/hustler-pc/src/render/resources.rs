@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The engine's resource objects (`docs/PC_RENDER.md`, "The device").
 //!
 //! The engine has its device make an object for each buffer and texture. With its graphics functions replaced it asks such an object for next to

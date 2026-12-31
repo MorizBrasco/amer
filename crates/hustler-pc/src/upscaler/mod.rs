@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Upscalers for a PC in the place of AMD's library for the smaller console (`docs/PC_SYSTEM.md`, "Upscalers"). The engine asks that for four things:
 //! make an upscaler, end it, answer a question about it, and make a picture large. When the player wants one of ours, the engine goes that way
 //! ([`crate::engine::upscaler`]), and these four are ours: they read what it says ([`described`]), have the renderer give them its list and our

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! What is kept behind the engine's programs for Ray Reconstruction, in a context a test makes up; and the card says whether it is what they wrote.
 use super::super::super::records::{self, NOWHERE};
 use super::super::super::resources::Name;

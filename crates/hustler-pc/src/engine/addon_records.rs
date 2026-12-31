@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / Tequila / Suspect / community contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Add-on cars' wheel and lamp records, taken out of the title's stores with the document they came with.
 //!
 //! What a loaded document says of a car's wheels and lamps are records: the document adds each to a store under its
