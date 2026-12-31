@@ -31,8 +31,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Moriz Brasco / AMER")]
 [assembly: AssemblyProduct("AMER")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Moriz Brasco — GNU GPL-3.0-or-later")]
-[assembly: AssemblyVersion("7.0.1.0")]
-[assembly: AssemblyFileVersion("7.0.1.0")]
+[assembly: AssemblyVersion("7.0.2.0")]
+[assembly: AssemblyFileVersion("7.0.2.0")]
 
 namespace AmerLauncher
 {
@@ -665,6 +665,10 @@ namespace AmerLauncher
         // Full Advanced engine settings (searchable & filterable)
         public static readonly SettingDef[] AdvancedGraphicsDefs = new SettingDef[]
         {
+            new SettingDef("output_size", "Output Buffer Size", "Screen matches window size for sharper UI text when playing below native resolution.", "Display", new[] { "default", "picture", "screen" }, "native"),
+            new SettingDef("panel_scale", "F9 Overlay Size", "Size of the F9 performance overlay text and box.", "Display", new[] { "default", "50%", "75%", "100%", "125%", "150%", "200%", "250%" }, "native"),
+            new SettingDef("panel_side", "F9 Overlay Side", "Top corner position for the F9 performance overlay.", "Display", new[] { "default", "right", "left" }, "native"),
+
             new SettingDef("directional_screen_space_shadow_quality", "Sun Screen-Space Shadows", "Fine contact shadows for sunlight.", "Shadows", Z3),
             new SettingDef("world_height_shadow_quality", "Height-Map Shadows", "Distant terrain shadow quality.", "Shadows", Z3),
             new SettingDef("bvh_quality", "Ray-Tracing BVH Quality", "Ray-tracing acceleration structure detail.", "Shadows", QUALITY),
@@ -772,7 +776,7 @@ namespace AmerLauncher
         public bool SkipIntro = true;
         public bool RayTracing = true;
         public const int CurrentConfigSchemaVersion = 700;
-        public const int CurrentPreset4GbVersion = 4;
+        public const int CurrentPreset4GbVersion = 5;
         public int ConfigSchemaVersion = 0;
         public string VramMode = "Auto";
         public int Preset4GbVersion = 0;
@@ -780,6 +784,9 @@ namespace AmerLauncher
         public string Pre6GbConsole = "";
         public string Pre6GbStreamBudget = "";
         public string Pre6GbUpscalerScale = "";
+        public string Pre4GbResolution = "";
+        public string Pre4GbFrameGen = "";
+        public string Pre4GbDlssRr = "";
         public bool Force60Hz = false;
         public bool NoTearing = false;
         public bool HdrOutput = false;
@@ -787,6 +794,19 @@ namespace AmerLauncher
         public string TuningMode = "Auto";
         public bool FpsBoost = false;
         public bool DualSense = false;
+        public string DsTriggers = "auto";
+        public string DsTriggerStrength = "strong";
+        public string DsLightbar = "dynamic";
+        public string DsHaptics = "auto";
+        public string DsHapticsGain = "8";
+        public string DsTouchpad = "on";
+        public string PerfOverlay = "off";
+        public string GameLanguage = "auto";
+        public string MenuFpsCap = "default";
+        public string HdrPaperWhite = "auto";
+        public string HdrMaxNits = "auto";
+        public bool StretchAspect = false;
+        public string ControlsMode = "auto";
         public bool Trainer = false;
         public bool DlssRr = false;
         public string DlssRrPreset = "F";
@@ -816,7 +836,10 @@ namespace AmerLauncher
         public static LauncherConfig CreateAutoDefault(NativeApi.GpuInfo gpu, Size nativeRes)
         {
             LauncherConfig c = new LauncherConfig();
-            c.Resolution = string.Format("{0}x{1}", nativeRes.Width, nativeRes.Height);
+            if (gpu.Is4GbVram && (nativeRes.Width > 1280 || nativeRes.Height > 720))
+                c.Resolution = "1280x720";
+            else
+                c.Resolution = string.Format("{0}x{1}", nativeRes.Width, nativeRes.Height);
             if (gpu.IsNvidia && !gpu.IsGtx16 && !gpu.IsLegacyNoMesh)
             {
                 c.Upscaler = "dlss";
@@ -834,8 +857,10 @@ namespace AmerLauncher
             }
             c.Console = (gpu.IsLowVram || gpu.Is8GbVram) ? "series-s" : "series-x";
             c.FpsCap = gpu.IsLowVram ? "30" : "60";
-            // 8 GB and 12 GB+ GPUs keep full Quality (0.667) with zero 6 GB tuners.
-            c.UpscalerScale = gpu.IsLowVram ? "0.50" : "0.667";
+            // 4 GB uses 720p + Quality (0.667 -> 854x480 internal, sharper than 720p*0.50=360p while saving ~350-450 MiB VRAM);
+            // 6 GB uses 1080p + Performance (0.50); 8 GB+ keeps native + Quality (0.667).
+            c.UpscalerScale = gpu.Is4GbVram ? "0.667" : (gpu.IsLowVram ? "0.50" : "0.667");
+            c.FrameGen = "off";
             c.RayTracing = !gpu.IsGtx16 && !gpu.IsLegacyNoMesh;
             c.VramMode = (gpu.IsLowVram || gpu.Is8GbVram) ? "Auto" : "Off";
             c.Optimize6GbVram = gpu.IsLowVram && !gpu.Is4GbVram;
@@ -911,6 +936,9 @@ namespace AmerLauncher
                         case "pre6gb_console": c.Pre6GbConsole = v; break;
                         case "pre6gb_stream_budget": c.Pre6GbStreamBudget = v; break;
                         case "pre6gb_upscaler_scale": c.Pre6GbUpscalerScale = v; break;
+                        case "pre4gb_resolution": c.Pre4GbResolution = v; break;
+                        case "pre4gb_frame_gen": c.Pre4GbFrameGen = v; break;
+                        case "pre4gb_dlss_rr": c.Pre4GbDlssRr = v; break;
                         case "force_60hz": c.Force60Hz = b; break;
                         case "no_tearing": c.NoTearing = b; break;
                         case "hdr_output": c.HdrOutput = b; break;
@@ -918,6 +946,19 @@ namespace AmerLauncher
                         case "tuning_mode": c.TuningMode = NormalizeTuningMode(v); break;
                         case "fps_boost": c.FpsBoost = b; break;
                         case "dualsense": c.DualSense = b; break;
+                        case "ds_triggers": c.DsTriggers = NormalizeChoice(v, new[] { "auto", "on", "off" }, "auto"); break;
+                        case "ds_trigger_strength": c.DsTriggerStrength = NormalizeChoice(v, new[] { "strong", "medium", "weak", "off" }, "strong"); break;
+                        case "ds_lightbar": c.DsLightbar = NormalizeChoice(v, new[] { "dynamic", "off", "blue", "red", "amber", "magenta", "white" }, "dynamic"); break;
+                        case "ds_haptics": c.DsHaptics = NormalizeChoice(v, new[] { "auto", "on", "off" }, "auto"); break;
+                        case "ds_haptics_gain": c.DsHapticsGain = NormalizeChoice(v, new[] { "0", "4", "6", "8", "10", "12", "14" }, "8"); break;
+                        case "ds_touchpad": c.DsTouchpad = NormalizeChoice(v, new[] { "on", "split", "off" }, "on"); break;
+                        case "perf_overlay": c.PerfOverlay = NormalizeChoice(v, new[] { "off", "mini", "full" }, "off"); break;
+                        case "game_language": c.GameLanguage = string.IsNullOrWhiteSpace(v) ? "auto" : v.Trim(); break;
+                        case "menu_fps_cap": c.MenuFpsCap = NormalizeChoice(v, new[] { "default", "30", "60", "90", "120", "0" }, "default"); break;
+                        case "hdr_paper_white": c.HdrPaperWhite = NormalizeChoice(v, new[] { "auto", "120", "160", "203", "250", "300", "400", "500" }, "auto"); break;
+                        case "hdr_max_nits": c.HdrMaxNits = NormalizeChoice(v, new[] { "auto", "400", "600", "800", "1000", "1500", "2000" }, "auto"); break;
+                        case "stretch_aspect": c.StretchAspect = b; break;
+                        case "controls_mode": c.ControlsMode = NormalizeChoice(v, new[] { "auto", "mnk", "pad" }, "auto"); break;
                         case "trainer": c.Trainer = b; break;
                         case "dlss_rr": c.DlssRr = b; break;
                         case "dlss_rr_preset": c.DlssRrPreset = (v == "D" || v == "E" || v == "F") ? v : "F"; break;
@@ -986,6 +1027,9 @@ namespace AmerLauncher
             sb.AppendLine("pre6gb_console = " + Pre6GbConsole);
             sb.AppendLine("pre6gb_stream_budget = " + Pre6GbStreamBudget);
             sb.AppendLine("pre6gb_upscaler_scale = " + Pre6GbUpscalerScale);
+            sb.AppendLine("pre4gb_resolution = " + Pre4GbResolution);
+            sb.AppendLine("pre4gb_frame_gen = " + Pre4GbFrameGen);
+            sb.AppendLine("pre4gb_dlss_rr = " + Pre4GbDlssRr);
             sb.AppendLine("force_60hz = " + (Force60Hz ? "1" : "0"));
             sb.AppendLine("no_tearing = " + (NoTearing ? "1" : "0"));
             sb.AppendLine("hdr_output = " + (HdrOutput ? "1" : "0"));
@@ -993,6 +1037,19 @@ namespace AmerLauncher
             sb.AppendLine("tuning_mode = " + TuningMode);
             sb.AppendLine("fps_boost = " + (FpsBoost ? "1" : "0"));
             sb.AppendLine("dualsense = " + (DualSense ? "1" : "0"));
+            sb.AppendLine("ds_triggers = " + DsTriggers);
+            sb.AppendLine("ds_trigger_strength = " + DsTriggerStrength);
+            sb.AppendLine("ds_lightbar = " + DsLightbar);
+            sb.AppendLine("ds_haptics = " + DsHaptics);
+            sb.AppendLine("ds_haptics_gain = " + DsHapticsGain);
+            sb.AppendLine("ds_touchpad = " + DsTouchpad);
+            sb.AppendLine("perf_overlay = " + PerfOverlay);
+            sb.AppendLine("game_language = " + GameLanguage);
+            sb.AppendLine("menu_fps_cap = " + MenuFpsCap);
+            sb.AppendLine("hdr_paper_white = " + HdrPaperWhite);
+            sb.AppendLine("hdr_max_nits = " + HdrMaxNits);
+            sb.AppendLine("stretch_aspect = " + (StretchAspect ? "1" : "0"));
+            sb.AppendLine("controls_mode = " + ControlsMode);
             sb.AppendLine("trainer = " + (Trainer ? "1" : "0"));
             sb.AppendLine("dlss_rr = " + (DlssRr ? "1" : "0"));
             sb.AppendLine("dlss_rr_preset = " + DlssRrPreset);
@@ -1010,6 +1067,15 @@ namespace AmerLauncher
             if (raw.StartsWith("Native", StringComparison.OrdinalIgnoreCase)) return "Native PC";
             if (raw.StartsWith("Classic", StringComparison.OrdinalIgnoreCase)) return "Classic";
             return "Auto";
+        }
+
+        public static string NormalizeChoice(string raw, string[] allowed, string fallback)
+        {
+            if (string.IsNullOrWhiteSpace(raw) || allowed == null) return fallback;
+            string t = raw.Trim();
+            foreach (string a in allowed)
+                if (string.Equals(a, t, StringComparison.OrdinalIgnoreCase)) return a;
+            return fallback;
         }
 
         private static string NormalizeGpuModeConfig(string raw)
@@ -1786,6 +1852,7 @@ namespace AmerLauncher
             HashSet<string> picSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
                 "language", "resolution", "output_size", "display_mode", "live_vsync", "hdr", "frame_rate",
+                "panel_scale", "panel_side",
                 "upscaler", "upscaler_mode", "upscaler_sharpening", "upscaler_sharpener",
                 "hud_placement", "hud_scale", "exposure", "frame_generation", "frame_generator", "reflex",
                 "texture_detail", "nvapi_cvv", "first_person", "first_person_fov", "scaling_mode", "taa",
@@ -1923,6 +1990,326 @@ namespace AmerLauncher
             StringBuilder sb = new StringBuilder();
             foreach (var kv in map) sb.AppendLine(kv.Key + " = " + kv.Value);
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+        }
+    }
+
+    // ========================================================================
+    // Portable Export / Import Settings (Compatible with AMER Launcher & Classic F10 [larp-settings])
+    // ========================================================================
+    static class SettingsShareManager
+    {
+        public const string DefaultFileName = "amer-settings-export.ini";
+        private const int MaxFileBytes = 1024 * 1024;
+
+        private static readonly HashSet<string> MachineExcludedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "stream_budget", "card_budget", "vram_mode", "gpu_mode", "config_version",
+            "preset_4gb_version", "optimize_6gb_vram", "pre6gb_console", "pre6gb_stream_budget",
+            "pre6gb_upscaler_scale", "pre4gb_resolution", "pre4gb_frame_gen", "pre4gb_dlss_rr",
+            "rr_prompt_dismissed", "mod_host_name", "game_dir"
+        };
+
+        private static readonly HashSet<string> PortableLauncherKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "engine_mode", "native_shader_swap", "console", "fps_cap", "resolution", "display_mode",
+            "upscaler", "upscaler_scale", "dlss_preset", "frame_gen", "frame_generator", "reflex",
+            "sharpening", "prompts", "force_af", "after_launch", "skip_intro", "ray_tracing",
+            "force_60hz", "no_tearing", "hdr_output", "strict_tiled_alias", "tuning_mode", "fps_boost",
+            "dualsense", "ds_triggers", "ds_trigger_strength", "ds_lightbar", "ds_haptics",
+            "ds_haptics_gain", "ds_touchpad", "perf_overlay", "game_language", "menu_fps_cap",
+            "hdr_paper_white", "hdr_max_nits", "stretch_aspect", "controls_mode", "trainer",
+            "dlss_rr", "dlss_rr_preset", "ultimate_edition", "vice_city_pack", "mods_enabled"
+        };
+
+        private static readonly HashSet<string> ExtraSettingsIniKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "resolution", "display_mode", "live_vsync", "hdr", "frame_rate",
+            "upscaler", "upscaler_mode", "upscaler_sharpening", "ray_reconstruction", "rr_preset",
+            "frame_generation", "frame_generator", "reflex", "output_size", "panel_scale", "panel_side"
+        };
+
+        public sealed class ImportReport
+        {
+            public int SettingsCount;
+            public int LauncherCount;
+            public int ControlsCount;
+            public int SkippedCount;
+            public string BackupStamp = "";
+        }
+
+        public static bool IsExcludedKey(string key)
+        {
+            if (string.IsNullOrWhiteSpace(key)) return true;
+            string k = key.Trim().ToLowerInvariant();
+            if (MachineExcludedKeys.Contains(k)) return true;
+            if (k.EndsWith("_dir") || k.EndsWith("_id")) return true;
+            return k.Contains("path") || k.Contains("folder") || k.Contains("dll")
+                || k.Contains("device") || k.Contains("guid") || k.Contains("serial");
+        }
+
+        public static bool LooksLikePath(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return false;
+            return value.Contains(":\\") || value.Contains(":/") || value.StartsWith("\\\\")
+                || value.StartsWith("/") || value.Contains("\\");
+        }
+
+        private static HashSet<string> BuildAllowedSettingsKeys()
+        {
+            HashSet<string> set = new HashSet<string>(ExtraSettingsIniKeys, StringComparer.OrdinalIgnoreCase);
+            foreach (SettingDef d in SettingsCatalog.MainGraphicsDefs) set.Add(d.Key);
+            foreach (SettingDef d in SettingsCatalog.AdvancedGraphicsDefs) set.Add(d.Key);
+            foreach (var kv in SettingsCatalog.RenamedKeys) { set.Add(kv.Key); set.Add(kv.Value); }
+            return set;
+        }
+
+        public static string RenderExport(string larpRoot, LauncherConfig cfg, bool isNative)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("; AMER Portable Settings Export (machine-specific paths & VRAM budgets excluded)");
+            sb.AppendLine("[larp-settings]");
+            sb.AppendLine("format = larp-settings");
+            sb.AppendLine("version = 1");
+            sb.AppendLine("source = amer-launcher");
+            sb.AppendLine();
+
+            sb.AppendLine("[settings]");
+            Dictionary<string, string> ini = GameSettingsIni.Load(GameSettingsIni.GetPath(larpRoot));
+            foreach (var kv in ini.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                if (IsExcludedKey(kv.Key) || LooksLikePath(kv.Value)) continue;
+                string diskKey = kv.Key;
+                string nativeKey;
+                if (SettingsCatalog.ClassicToNativeKeys.TryGetValue(diskKey, out nativeKey)) diskKey = nativeKey;
+                sb.AppendLine(diskKey + " = " + kv.Value);
+            }
+            sb.AppendLine();
+
+            sb.AppendLine("[launcher]");
+            if (cfg != null)
+            {
+                string tmp = Path.Combine(Path.GetTempPath(), "amer-exp-" + Guid.NewGuid().ToString("N") + ".ini");
+                try
+                {
+                    cfg.Save(tmp);
+                    foreach (string raw in File.ReadAllLines(tmp, Encoding.UTF8))
+                    {
+                        string t = raw.Trim();
+                        if (t.Length == 0 || t.StartsWith(";") || t.StartsWith("#") || t.StartsWith("[")) continue;
+                        int eq = t.IndexOf('=');
+                        if (eq <= 0) continue;
+                        string k = t.Substring(0, eq).Trim();
+                        string v = t.Substring(eq + 1).Trim();
+                        if (!PortableLauncherKeys.Contains(k) || IsExcludedKey(k) || LooksLikePath(v)) continue;
+                        sb.AppendLine(k + " = " + v);
+                    }
+                }
+                finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
+            }
+            sb.AppendLine();
+
+            sb.AppendLine("[controls]");
+            string ctrlPath = KeybindManager.GetBindingsPath(larpRoot, isNative);
+            Dictionary<string, string> ctrlIni = KeybindManager.ReadIni(ctrlPath);
+            foreach (var kv in ctrlIni.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                if (IsExcludedKey(kv.Key) || LooksLikePath(kv.Value)) continue;
+                sb.AppendLine(kv.Key + " = " + kv.Value);
+            }
+            return sb.ToString();
+        }
+
+        private static void BackupFileIfExists(string path, string stamp)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            try
+            {
+                string bak = path + ".before-import-" + stamp + ".bak";
+                File.Copy(path, bak, true);
+            }
+            catch { }
+        }
+
+        public static ImportReport ApplyImport(string filePath, string larpRoot, string configPath, LauncherConfig cfg, bool isNative)
+        {
+            FileInfo fi = new FileInfo(filePath);
+            if (!fi.Exists) throw new FileNotFoundException("Settings file not found.", filePath);
+            if (fi.Length == 0 || fi.Length > MaxFileBytes)
+                throw new InvalidOperationException("Settings file is empty or exceeds the 1 MB safety limit.");
+
+            byte[] bytes = File.ReadAllBytes(filePath);
+            for (int i = 0; i < bytes.Length; i++)
+                if (bytes[i] == 0) throw new InvalidOperationException("Selected file appears to be binary, not an .ini text file.");
+
+            string text = Encoding.UTF8.GetString(bytes);
+            if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
+
+            bool hasBundleHeader = false;
+            Dictionary<string, string> secSettings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string> secLauncher = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string> secMenu = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string> secControls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            string curSec = "";
+            foreach (string rawLine in text.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None))
+            {
+                string line = rawLine.Trim();
+                if (line.Length == 0 || line.StartsWith(";") || line.StartsWith("#")) continue;
+                if (line.StartsWith("[") && line.EndsWith("]"))
+                {
+                    curSec = line.Substring(1, line.Length - 2).Trim().ToLowerInvariant();
+                    if (curSec == "larp-settings") hasBundleHeader = true;
+                    continue;
+                }
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = line.Substring(0, eq).Trim();
+                string v = line.Substring(eq + 1);
+                int cmt = v.IndexOfAny(new[] { ';', '#' });
+                if (cmt >= 0) v = v.Substring(0, cmt);
+                v = v.Trim();
+                if (k.Length == 0 || v.Length == 0) continue;
+
+                if (curSec == "larp-settings") continue;
+                if (curSec == "launcher") secLauncher[k] = v;
+                else if (curSec == "menu") secMenu[k] = v;
+                else if (curSec == "controls") secControls[k] = v;
+                else secSettings[k] = v; // [settings], [picture], [untested], or raw settings.ini
+            }
+
+            HashSet<string> allowedSettings = BuildAllowedSettingsKeys();
+            Dictionary<string, string> validSettings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string> validLauncher = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string> validControls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            ImportReport rep = new ImportReport();
+
+            foreach (var kv in secSettings)
+            {
+                if (IsExcludedKey(kv.Key) || LooksLikePath(kv.Value)) { rep.SkippedCount++; continue; }
+                string canon = kv.Key;
+                string renamed;
+                if (SettingsCatalog.RenamedKeys.TryGetValue(canon, out renamed)) canon = renamed;
+                if (!allowedSettings.Contains(kv.Key) && !allowedSettings.Contains(canon)) { rep.SkippedCount++; continue; }
+                validSettings[canon] = kv.Value;
+            }
+
+            // Map Classic F10 [menu] export entries into launcher config safely
+            foreach (var kv in secMenu)
+            {
+                if (IsExcludedKey(kv.Key) || LooksLikePath(kv.Value)) { rep.SkippedCount++; continue; }
+                string k = kv.Key.ToLowerInvariant();
+                if (k == "console" || k == "prompts" || k == "display_mode" || k == "ds_triggers"
+                    || k == "ds_trigger_strength" || k == "ds_lightbar" || k == "ds_haptics")
+                    validLauncher[k] = kv.Value;
+                else if (k == "haptics_gain") validLauncher["ds_haptics_gain"] = kv.Value;
+                else if (k == "perf_overlay") validLauncher["perf_overlay"] = (kv.Value == "1") ? "full" : ((kv.Value == "0") ? "off" : kv.Value);
+                else if (k == "stretch") validLauncher["stretch_aspect"] = kv.Value;
+                else if (k == "controls") validLauncher["controls_mode"] = kv.Value;
+            }
+
+            foreach (var kv in secLauncher)
+            {
+                if (!PortableLauncherKeys.Contains(kv.Key) || IsExcludedKey(kv.Key) || LooksLikePath(kv.Value))
+                {
+                    rep.SkippedCount++;
+                    continue;
+                }
+                validLauncher[kv.Key] = kv.Value;
+            }
+
+            foreach (var kv in secControls)
+            {
+                if (IsExcludedKey(kv.Key) || LooksLikePath(kv.Value)) { rep.SkippedCount++; continue; }
+                validControls[kv.Key] = kv.Value;
+            }
+
+            if (validSettings.Count == 0 && validLauncher.Count == 0 && validControls.Count == 0)
+            {
+                throw new InvalidOperationException(hasBundleHeader
+                    ? "No recognized portable settings were found in this export file."
+                    : "No recognized AMER settings were found. Select an exported .ini or settings.ini file.");
+            }
+
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            rep.BackupStamp = stamp;
+
+            if (validSettings.Count > 0)
+            {
+                string iniPath = GameSettingsIni.GetPath(larpRoot);
+                BackupFileIfExists(iniPath, stamp);
+                GameSettingsIni.Save(iniPath, validSettings);
+                rep.SettingsCount = validSettings.Count;
+            }
+
+            // Also sync display keys present in raw settings.ini into validLauncher if not explicitly in [launcher]
+            if (validSettings.Count > 0)
+            {
+                string v;
+                if (!validLauncher.ContainsKey("resolution") && validSettings.TryGetValue("resolution", out v) && !v.Equals("default", StringComparison.OrdinalIgnoreCase))
+                    validLauncher["resolution"] = v;
+                if (!validLauncher.ContainsKey("display_mode") && validSettings.TryGetValue("display_mode", out v) && !v.Equals("default", StringComparison.OrdinalIgnoreCase))
+                    validLauncher["display_mode"] = v;
+                if (!validLauncher.ContainsKey("fps_cap") && validSettings.TryGetValue("frame_rate", out v) && !v.Equals("default", StringComparison.OrdinalIgnoreCase))
+                    validLauncher["fps_cap"] = v;
+                if (!validLauncher.ContainsKey("upscaler") && validSettings.TryGetValue("upscaler", out v) && !v.Equals("default", StringComparison.OrdinalIgnoreCase))
+                    validLauncher["upscaler"] = v;
+                if (!validLauncher.ContainsKey("upscaler_scale") && validSettings.TryGetValue("upscaler_mode", out v))
+                {
+                    string sc = GameSettingsIni.ModeNameToScale(v);
+                    if (!string.IsNullOrEmpty(sc)) validLauncher["upscaler_scale"] = sc;
+                }
+                if (!validLauncher.ContainsKey("frame_gen") && validSettings.TryGetValue("frame_generation", out v) && !v.Equals("default", StringComparison.OrdinalIgnoreCase))
+                    validLauncher["frame_gen"] = v;
+                if (!validLauncher.ContainsKey("frame_generator") && validSettings.TryGetValue("frame_generator", out v) && !v.Equals("default", StringComparison.OrdinalIgnoreCase))
+                    validLauncher["frame_generator"] = v;
+                if (!validLauncher.ContainsKey("reflex") && validSettings.TryGetValue("reflex", out v) && !v.Equals("default", StringComparison.OrdinalIgnoreCase))
+                    validLauncher["reflex"] = v;
+                if (!validLauncher.ContainsKey("dlss_rr") && validSettings.TryGetValue("ray_reconstruction", out v) && !v.Equals("default", StringComparison.OrdinalIgnoreCase))
+                    validLauncher["dlss_rr"] = (v.Equals("on", StringComparison.OrdinalIgnoreCase) || v == "1") ? "1" : "0";
+                if (!validLauncher.ContainsKey("no_tearing") && validSettings.TryGetValue("live_vsync", out v) && !v.Equals("default", StringComparison.OrdinalIgnoreCase))
+                    validLauncher["no_tearing"] = (v != "off" && v != "0") ? "1" : "0";
+            }
+
+            if (validLauncher.Count > 0 && cfg != null && !string.IsNullOrEmpty(configPath))
+            {
+                BackupFileIfExists(configPath, stamp);
+                // Merge only portable keys into existing launcher-config.ini so machine keys stay intact
+                Dictionary<string, string> cur = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (File.Exists(configPath))
+                {
+                    foreach (string raw in File.ReadAllLines(configPath, Encoding.UTF8))
+                    {
+                        string t = raw.Trim();
+                        if (t.Length == 0 || t.StartsWith(";") || t.StartsWith("#") || t.StartsWith("[")) continue;
+                        int eq = t.IndexOf('=');
+                        if (eq > 0) cur[t.Substring(0, eq).Trim()] = t.Substring(eq + 1).Trim();
+                    }
+                }
+                foreach (var kv in validLauncher) cur[kv.Key] = kv.Value;
+                StringBuilder lsb = new StringBuilder();
+                lsb.AppendLine("; AMER Launcher Config");
+                lsb.AppendLine("[launcher]");
+                foreach (var kv in cur) lsb.AppendLine(kv.Key + " = " + kv.Value);
+                File.WriteAllText(configPath, lsb.ToString(), new UTF8Encoding(false));
+                rep.LauncherCount = validLauncher.Count;
+            }
+
+            if (validControls.Count > 0)
+            {
+                // Detect whether imported controls match Native (PascalCase like MoveUp/AimSensitivity) or Classic (lowercase)
+                bool looksNative = validControls.ContainsKey("MoveUp") || validControls.ContainsKey("AimSensitivity")
+                    || validControls.ContainsKey("SprintMode") || validControls.ContainsKey("NativeActions");
+                bool looksClassic = validControls.ContainsKey("sensitivity") || validControls.ContainsKey("invert_y")
+                    || validControls.ContainsKey("move_up") || validControls.ContainsKey("wheel_invert");
+                bool targetNative = looksNative ? true : (looksClassic ? false : isNative);
+                string ctrlPath = KeybindManager.GetBindingsPath(larpRoot, targetNative);
+                BackupFileIfExists(ctrlPath, stamp);
+                KeybindManager.EnsureExistsWithPreset(larpRoot, targetNative);
+                KeybindManager.UpsertKeys(ctrlPath, validControls, targetNative);
+                rep.ControlsCount = validControls.Count;
+            }
+
+            return rep;
         }
     }
 
@@ -4235,7 +4622,7 @@ namespace AmerLauncher
     // ========================================================================
     class LauncherForm : Form
     {
-        private const string AppVersion = "7.0.1";
+        private const string AppVersion = "7.0.2";
         private readonly string _larpRoot, _configPath;
         private readonly NativeApi.GpuInfo _gpu;
         private readonly Size _nativeRes;
@@ -4326,8 +4713,20 @@ namespace AmerLauncher
         private static readonly string[] StreamBudgetLabels = new[] { "Auto", "2048 MB", "2560 MB", "3072 MB", "3584 MB", "4096 MB" };
         private static readonly string[] NativeSensValues = new[] { "0.0006", "0.0008", "0.0010", "0.0012", "0.0015", "0.0018", "0.0022", "0.0026", "0.0030", "0.0040" };
         private static readonly string[] NativeSensLabels = new[] { "Very Slow", "Slow", "Low", "Med-Low", "Default", "Med-High", "Fast", "Faster", "High", "Max" };
+        private static readonly string[] NativeStickSensValues = new[] { "0.045", "0.075", "0.100", "0.135", "0.175", "0.220", "0.280", "0.350" };
+        private static readonly string[] NativeStickSensLabels = new[] { "0.045 (Slow)", "0.075", "0.100", "0.135 (Default)", "0.175", "0.220", "0.280", "0.350 (Fast)" };
         private static readonly string[] ClassicSensValues = new[] { "0.50", "0.75", "1.00", "1.25", "1.50", "1.75", "2.00", "2.50", "3.00" };
         private static readonly string[] ClassicSensLabels = new[] { "0.50x", "0.75x", "1.00x", "1.25x", "1.50x", "1.75x", "2.00x", "2.50x", "3.00x" };
+        private static readonly string[] GameLangValues = new[] { "auto", "en-US", "fr-FR", "de-DE", "es-ES", "it-IT", "pt-BR", "pl-PL", "ru-RU", "zh-CN", "zh-TW", "ja-JP", "ko-KR" };
+        private static readonly string[] GameLangLabels = new[] { "Auto (Windows)", "English (en-US)", "French (fr-FR)", "German (de-DE)", "Spanish (es-ES)", "Italian (it-IT)", "Portuguese (pt-BR)", "Polish (pl-PL)", "Russian (ru-RU)", "Chinese Simp. (zh-CN)", "Chinese Trad. (zh-TW)", "Japanese (ja-JP)", "Korean (ko-KR)" };
+        private static readonly string[] MenuFpsValues = new[] { "default", "30", "60", "90", "120", "0" };
+        private static readonly string[] MenuFpsLabels = new[] { "Default (60)", "30 FPS", "60 FPS", "90 FPS", "120 FPS", "Uncapped" };
+        private static readonly string[] HdrPaperValues = new[] { "auto", "120", "160", "203", "250", "300", "400", "500" };
+        private static readonly string[] HdrPaperLabels = new[] { "Auto (203 nits)", "120 nits", "160 nits", "203 nits", "250 nits", "300 nits", "400 nits", "500 nits" };
+        private static readonly string[] HdrMaxValues = new[] { "auto", "400", "600", "800", "1000", "1500", "2000" };
+        private static readonly string[] HdrMaxLabels = new[] { "Auto (Display)", "400 nits", "600 nits", "800 nits", "1000 nits", "1500 nits", "2000 nits" };
+        private static readonly string[] DsGainValues = new[] { "0", "4", "6", "8", "10", "12", "14" };
+        private static readonly string[] DsGainLabels = new[] { "0 dB", "+4 dB", "+6 dB", "+8 dB (Default)", "+10 dB", "+12 dB", "+14 dB" };
         private AccentButton _btnPreSeriesS, _btnPreSeriesX, _btnPrePs5Pro, _btnPreHighEnd;
 
         // PC Setup Page
@@ -4355,19 +4754,18 @@ namespace AmerLauncher
         private AccentButton _btnLogAll, _btnLogAct, _btnLogWarn;
 
         // General, Display & Upscaling Controls (1-Click Segmented & Clear Dropdowns)
-        private SegmentedControl _segEngine, _segProfileGen, _segTuningGen, _segDisplayMode, _segAfterLaunch, _segUpscaler, _segFgGen, _segReflex, _segVramMode, _segForceAf;
-        private ModernDropdown _ddRes, _ddFpsCap, _ddScale, _ddSharpening, _ddStreamBudget, _ddGpuMode, _ddDlssPreset, _ddFgBackend, _ddRrPreset, _ddModHostName;
-        private ToggleSwitch _tgNativeShaderSwap, _tgRt, _tgDlssRr, _tgSkipIntro, _tgHdr, _tgForce60, _tgNoTearing, _tgTrainer, _tgStrictAlias, _tgUltimateEd, _tgViceCityPack, _tgModsEnabled;
+        private SegmentedControl _segEngine, _segProfileGen, _segTuningGen, _segDisplayMode, _segAfterLaunch, _segUpscaler, _segFgGen, _segReflex, _segVramMode, _segForceAf, _segPerfOverlay;
+        private ModernDropdown _ddRes, _ddFpsCap, _ddScale, _ddSharpening, _ddStreamBudget, _ddGpuMode, _ddDlssPreset, _ddFgBackend, _ddRrPreset, _ddModHostName, _ddGameLang, _ddMenuFpsCap, _ddHdrPaperWhite, _ddHdrMaxNits;
+        private ToggleSwitch _tgNativeShaderSwap, _tgRt, _tgDlssRr, _tgSkipIntro, _tgHdr, _tgForce60, _tgNoTearing, _tgStretch, _tgTrainer, _tgStrictAlias, _tgUltimateEd, _tgViceCityPack, _tgModsEnabled;
         private AccentButton _btnExportAmericasM;
         private AccentButton _btnDlDlss, _btnDlFsr, _btnDlXess;
         private Label _lblUpscalerRuntimeState;
 
         // Controls & Keybind Editor
-        private SegmentedControl _segPrompts, _segCtrlTarget, _segAutoCenter;
-        private ToggleSwitch _tgKbmEnabled, _tgDualSense, _tgInvertY, _tgKbDriving, _tgWheelSwitch;
+        private SegmentedControl _segPrompts, _segCtrlTarget, _segAutoCenter, _segControlsMode, _segDsTriggers, _segDsHaptics, _segDsTouchpad;
+        private ToggleSwitch _tgKbmEnabled, _tgDualSense, _tgInvertY, _tgKbDriving, _tgWheelSwitch, _tgNativeActions, _tgAutoPadLayout, _tgWheelInvert;
         private Label _lblKbmToggle, _lblCtrlHint;
-        private ModernDropdown _ddAimSens;
-        private ModernDropdown _ddSprintMode;
+        private ModernDropdown _ddAimSens, _ddStickSens, _ddSprintMode, _ddDsStrength, _ddDsLightbar, _ddDsHapticsGain;
         private FlowLayoutPanel _ctrlListHost;
         private bool _ctrlTargetNative = true;
 
@@ -4435,7 +4833,16 @@ namespace AmerLauncher
             }
             else if (EffectiveVramMode() == "4 GB" && _cfg.Preset4GbVersion < LauncherConfig.CurrentPreset4GbVersion)
             {
+                if (string.IsNullOrEmpty(_cfg.Pre4GbResolution)) _cfg.Pre4GbResolution = _cfg.Resolution;
+                if (string.IsNullOrEmpty(_cfg.Pre4GbFrameGen)) _cfg.Pre4GbFrameGen = _cfg.FrameGen;
+                if (string.IsNullOrEmpty(_cfg.Pre4GbDlssRr)) _cfg.Pre4GbDlssRr = _cfg.DlssRr ? "1" : "0";
+                if (string.IsNullOrEmpty(_cfg.Pre6GbUpscalerScale)) _cfg.Pre6GbUpscalerScale = _cfg.UpscalerScale;
+                if (IsResolutionAbove720p(_cfg.Resolution, _nativeRes)) _cfg.Resolution = "1280x720";
+                _cfg.UpscalerScale = "0.667";
+                _cfg.FrameGen = "off";
+                _cfg.DlssRr = false;
                 Apply4GbGraphicsPresetToIni(true);
+                SyncLauncherDisplaySettingsToIni();
                 _cfg.Preset4GbVersion = LauncherConfig.CurrentPreset4GbVersion;
                 SaveConfigSilent();
             }
@@ -5944,6 +6351,9 @@ namespace AmerLauncher
             AddRow(flp, "Resolution", "Output display resolution.", _ddRes);
             AddRow(flp, "Display Mode", "Windowed or borderless presentation mode.", _segDisplayMode);
             AddRow(flp, "Frame Rate Cap", "Target frame rate limit (15–120 FPS).", _ddFpsCap);
+            AddRow(flp, "Menu FPS Cap", "Frame rate cap on menus, loading screens, and pause map.", _ddMenuFpsCap);
+            AddRow(flp, "Performance Overlay (F9)", "Show F9 FPS/VRAM overlay automatically on launch.", _segPerfOverlay);
+            AddRow(flp, "Game Language", "Override in-game language independently of Windows locale.", _ddGameLang, false, "native");
             AddRow(flp, "Skip Intro", "Boot straight to the title screen.", _tgSkipIntro);
             AddRow(flp, "After Launch", "Launcher behavior when the game starts.", _segAfterLaunch);
             AddRow(flp, "Temporary 60 Hz", "Switch display to 60 Hz while playing, then restore.", _tgForce60);
@@ -6108,7 +6518,13 @@ namespace AmerLauncher
             _ddFgBackend = new ModernDropdown(new[] { "Auto", "dlss", "dlss-mfg", "mvfg", "fsr", "xess", "ditto" }, _dpi, 155);
             _segReflex = new SegmentedControl(new[] { "Auto", "off", "on", "boost" }, _dpi);
             _tgHdr = new ToggleSwitch(_dpi);
+            _ddHdrPaperWhite = new ModernDropdown(HdrPaperValues, HdrPaperLabels, _dpi, 155);
+            _ddHdrMaxNits = new ModernDropdown(HdrMaxValues, HdrMaxLabels, _dpi, 155);
             _tgNoTearing = new ToggleSwitch(_dpi);
+            _tgStretch = new ToggleSwitch(_dpi);
+            _segPerfOverlay = new SegmentedControl(new[] { "off", "mini", "full" }, _dpi, new[] { "Off", "Mini", "Full" });
+            _ddGameLang = new ModernDropdown(GameLangValues, GameLangLabels, _dpi, 196);
+            _ddMenuFpsCap = new ModernDropdown(MenuFpsValues, MenuFpsLabels, _dpi, 150);
 
             _ddGpuMode = new ModernDropdown(new[] { "Auto", "Standard (RTX / RX 6000+)", "No-RT (GTX 16xx)", "Legacy (GTX 10xx)" }, _dpi, 224);
             _tgRt = new ToggleSwitch(_dpi);
@@ -6143,7 +6559,10 @@ namespace AmerLauncher
             AddRow(flp, "Frame Generator", "Choose DLSS, XeSS, FSR, or MVFG (same on Native & Classic).", _ddFgBackend);
             AddRow(flp, "NVIDIA Reflex", _gpu.IsNvidia ? "Reduces input lag when Frame Gen is active." : "NVIDIA only.", _segReflex);
             AddRow(flp, "HDR Output", "Enable HDR10 on compatible displays.", _tgHdr);
+            AddRow(flp, "HDR Paper White", "UI/HUD brightness in nits when HDR Output is enabled.", _ddHdrPaperWhite);
+            AddRow(flp, "HDR Peak Luminance", "Override display max nits for HDR10 metadata.", _ddHdrMaxNits, false, "classic");
             AddRow(flp, "VSync", "Prevents screen tearing on standard monitors.", _tgNoTearing);
+            AddRow(flp, "Stretch Aspect Ratio", "Fill monitor without black bars on mismatched aspect ratios.", _tgStretch, false, "classic");
 
             AddRow(flp, "GPU Mode", "Select Standard, No-RT, or Legacy compatibility mode.", _ddGpuMode, false, "classic");
             AddRow(flp, "Ray Tracing", "Full lighting and reflections, or No-RT for higher FPS.", _tgRt, false, "classic");
@@ -6166,8 +6585,16 @@ namespace AmerLauncher
                 _cfg.StreamBudget = _ddStreamBudget.SelectedValue;
                 _cfg.SkipIntro = _tgSkipIntro.Checked;
                 _cfg.HdrOutput = _tgHdr.Checked;
+                _cfg.HdrPaperWhite = _ddHdrPaperWhite.SelectedValue;
+                _cfg.HdrMaxNits = _ddHdrMaxNits.SelectedValue;
                 _cfg.Force60Hz = _tgForce60.Checked;
                 _cfg.NoTearing = _tgNoTearing.Checked;
+                _cfg.StretchAspect = _tgStretch.Checked;
+                _cfg.PerfOverlay = _segPerfOverlay.SelectedValue;
+                _cfg.GameLanguage = _ddGameLang.SelectedValue;
+                _cfg.MenuFpsCap = _ddMenuFpsCap.SelectedValue;
+                if (_ddHdrPaperWhite != null) _ddHdrPaperWhite.Enabled = _cfg.HdrOutput;
+                if (_ddHdrMaxNits != null) _ddHdrMaxNits.Enabled = _cfg.HdrOutput;
                 _cfg.Trainer = _tgTrainer.Checked;
                 _cfg.StrictTiledAlias = _tgStrictAlias.Checked;
                 _cfg.Reflex = _segReflex.SelectedValue;
@@ -6224,8 +6651,14 @@ namespace AmerLauncher
             _ddStreamBudget.SelectedChanged += sync;
             _tgSkipIntro.CheckedChanged += sync;
             _tgHdr.CheckedChanged += sync;
+            _ddHdrPaperWhite.SelectedChanged += sync;
+            _ddHdrMaxNits.SelectedChanged += sync;
             _tgForce60.CheckedChanged += sync;
             _tgNoTearing.CheckedChanged += sync;
+            _tgStretch.CheckedChanged += sync;
+            _segPerfOverlay.SelectedChanged += sync;
+            _ddGameLang.SelectedChanged += sync;
+            _ddMenuFpsCap.SelectedChanged += sync;
             _tgTrainer.CheckedChanged += sync;
             _tgStrictAlias.CheckedChanged += sync;
             _tgUltimateEd.CheckedChanged += (s, e) => { if (!_loadingUi) { _cfg.UltimateEdition = _tgUltimateEd.Checked; SaveConfigSilent(); } };
@@ -6324,12 +6757,23 @@ namespace AmerLauncher
 
             _segPrompts = new SegmentedControl(new[] { "auto", "playstation", "xbox", "keys" }, _dpi);
             _tgDualSense = new ToggleSwitch(_dpi);
+            _segDsTriggers = new SegmentedControl(new[] { "auto", "on", "off" }, _dpi, new[] { "Auto", "On", "Off" });
+            _ddDsStrength = new ModernDropdown(new[] { "strong", "medium", "weak", "off" }, new[] { "Strong", "Medium", "Weak", "Off" }, _dpi, 140);
+            _ddDsLightbar = new ModernDropdown(new[] { "dynamic", "off", "blue", "red", "amber", "magenta", "white" }, new[] { "Dynamic (Game)", "Off", "Blue", "Red", "Amber", "Magenta", "White" }, _dpi, 160);
+            _segDsHaptics = new SegmentedControl(new[] { "auto", "on", "off" }, _dpi, new[] { "Auto", "On", "Off" });
+            _ddDsHapticsGain = new ModernDropdown(DsGainValues, DsGainLabels, _dpi, 160);
+            _segDsTouchpad = new SegmentedControl(new[] { "on", "split", "off" }, _dpi, new[] { "Swipes", "Split Click", "Off" });
             _ddAimSens = new ModernDropdown(NativeSensValues, NativeSensLabels, _dpi, 168);
+            _ddStickSens = new ModernDropdown(NativeStickSensValues, NativeStickSensLabels, _dpi, 168);
             _tgInvertY = new ToggleSwitch(_dpi);
+            _tgWheelInvert = new ToggleSwitch(_dpi);
             _tgKbDriving = new ToggleSwitch(_dpi);
             _segAutoCenter = new SegmentedControl(new[] { "auto", "off", "on" }, _dpi);
+            _segControlsMode = new SegmentedControl(new[] { "auto", "mnk", "pad" }, _dpi, new[] { "Auto", "KB + Mouse", "Gamepad" });
             _ddSprintMode = new ModernDropdown(new[] { "tap", "holda", "click", "hold" }, _dpi, 136);
             _tgWheelSwitch = new ToggleSwitch(_dpi);
+            _tgNativeActions = new ToggleSwitch(_dpi);
+            _tgAutoPadLayout = new ToggleSwitch(_dpi);
 
             _segPrompts.SelectedChanged += (s, e) =>
             {
@@ -6339,7 +6783,20 @@ namespace AmerLauncher
                 SaveSingleKeybind("Prompts", _cfg.Prompts, true);
                 GameSettingsIni.SaveMenuStyle(_larpRoot, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { { "prompts", _cfg.Prompts } });
             };
-            _tgDualSense.CheckedChanged += (s, e) => { if (!_loadingUi) { _cfg.DualSense = _tgDualSense.Checked; SaveConfigSilent(); } };
+            _tgDualSense.CheckedChanged += (s, e) =>
+            {
+                if (_loadingUi) return;
+                _cfg.DualSense = _tgDualSense.Checked;
+                SaveConfigSilent();
+                RefreshKeybindEditor();
+            };
+            _segDsTriggers.SelectedChanged += (s, e) => { if (!_loadingUi) { _cfg.DsTriggers = _segDsTriggers.SelectedValue; SaveConfigSilent(); } };
+            _ddDsStrength.SelectedChanged += (s, e) => { if (!_loadingUi) { _cfg.DsTriggerStrength = _ddDsStrength.SelectedValue; SaveConfigSilent(); } };
+            _ddDsLightbar.SelectedChanged += (s, e) => { if (!_loadingUi) { _cfg.DsLightbar = _ddDsLightbar.SelectedValue; SaveConfigSilent(); } };
+            _segDsHaptics.SelectedChanged += (s, e) => { if (!_loadingUi) { _cfg.DsHaptics = _segDsHaptics.SelectedValue; SaveConfigSilent(); } };
+            _ddDsHapticsGain.SelectedChanged += (s, e) => { if (!_loadingUi) { _cfg.DsHapticsGain = _ddDsHapticsGain.SelectedValue; SaveConfigSilent(); } };
+            _segDsTouchpad.SelectedChanged += (s, e) => { if (!_loadingUi) { _cfg.DsTouchpad = _segDsTouchpad.SelectedValue; SaveConfigSilent(); } };
+            _segControlsMode.SelectedChanged += (s, e) => { if (!_loadingUi) { _cfg.ControlsMode = _segControlsMode.SelectedValue; SaveConfigSilent(); } };
             _ddAimSens.SelectedChanged += (s, e) =>
             {
                 if (_loadingUi) return;
@@ -6347,12 +6804,22 @@ namespace AmerLauncher
                 if (idx >= 0 && idx < NativeSensValues.Length) SaveSingleKeybind("AimSensitivity", NativeSensValues[idx], true);
                 if (idx >= 0 && idx < ClassicSensValues.Length) SaveSingleKeybind("sensitivity", ClassicSensValues[idx], false);
             };
+            _ddStickSens.SelectedChanged += (s, e) =>
+            {
+                if (_loadingUi || !_ctrlTargetNative) return;
+                SaveSingleKeybind("StickSensitivity", _ddStickSens.SelectedValue, true);
+            };
             _tgInvertY.CheckedChanged += (s, e) =>
             {
                 if (_loadingUi) return;
                 string v = _tgInvertY.Checked ? "1" : "0";
                 SaveSingleKeybind("InvertY", v, true);
                 SaveSingleKeybind("invert_y", v, false);
+            };
+            _tgWheelInvert.CheckedChanged += (s, e) =>
+            {
+                if (_loadingUi || _ctrlTargetNative) return;
+                SaveSingleKeybind("wheel_invert", _tgWheelInvert.Checked ? "1" : "0", false);
             };
             _tgKbDriving.CheckedChanged += (s, e) =>
             {
@@ -6378,6 +6845,16 @@ namespace AmerLauncher
                 if (_loadingUi || !_ctrlTargetNative) return;
                 SaveSingleKeybind("WheelWeaponSwitch", _tgWheelSwitch.Checked ? "1" : "0", true);
             };
+            _tgNativeActions.CheckedChanged += (s, e) =>
+            {
+                if (_loadingUi || !_ctrlTargetNative) return;
+                SaveSingleKeybind("NativeActions", _tgNativeActions.Checked ? "1" : "0", true);
+            };
+            _tgAutoPadLayout.CheckedChanged += (s, e) =>
+            {
+                if (_loadingUi || !_ctrlTargetNative) return;
+                SaveSingleKeybind("AutoPadLayout", _tgAutoPadLayout.Checked ? "1" : "0", true);
+            };
 
             _subCtrl.Controls.Add(card);
             _subCtrl.Controls.Add(bar);
@@ -6395,6 +6872,7 @@ namespace AmerLauncher
                 if (!isNativePc && !key.Equals("sensitivity", StringComparison.OrdinalIgnoreCase)
                     && !key.Equals("enabled", StringComparison.OrdinalIgnoreCase)
                     && !key.Equals("invert_y", StringComparison.OrdinalIgnoreCase)
+                    && !key.Equals("wheel_invert", StringComparison.OrdinalIgnoreCase)
                     && !key.Equals("keyboard_driving", StringComparison.OrdinalIgnoreCase)
                     && !key.Equals("vehicle_auto_center", StringComparison.OrdinalIgnoreCase))
                 {
@@ -6473,7 +6951,12 @@ namespace AmerLauncher
             _ctrlListHost.SuspendLayout();
             try
             {
-                foreach (Control c in new Control[] { _segPrompts, _tgDualSense, _ddAimSens, _tgInvertY, _tgKbDriving, _segAutoCenter, _ddSprintMode, _tgWheelSwitch })
+                foreach (Control c in new Control[]
+                {
+                    _segPrompts, _tgDualSense, _segDsTriggers, _ddDsStrength, _ddDsLightbar, _segDsHaptics, _ddDsHapticsGain, _segDsTouchpad,
+                    _ddAimSens, _ddStickSens, _tgInvertY, _tgWheelInvert, _tgKbDriving, _segAutoCenter, _segControlsMode,
+                    _ddSprintMode, _tgWheelSwitch, _tgNativeActions, _tgAutoPadLayout
+                })
                 {
                     if (c != null && c.Parent != null) c.Parent.Controls.Remove(c);
                 }
@@ -6484,18 +6967,30 @@ namespace AmerLauncher
 
                 _segPrompts.SelectedValue = _cfg.Prompts;
                 _tgDualSense.Checked = _cfg.DualSense;
+                _segDsTriggers.SelectedValue = _cfg.DsTriggers;
+                _ddDsStrength.SelectedValue = _cfg.DsTriggerStrength;
+                _ddDsLightbar.SelectedValue = _cfg.DsLightbar;
+                _segDsHaptics.SelectedValue = _cfg.DsHaptics;
+                _ddDsHapticsGain.SelectedValue = _cfg.DsHapticsGain;
+                _segDsTouchpad.SelectedValue = _cfg.DsTouchpad;
+                _segControlsMode.SelectedValue = _cfg.ControlsMode;
                 string sensVal;
                 if (isNative)
                 {
                     if (!ini.TryGetValue("AimSensitivity", out sensVal)) sensVal = "0.0015";
                     _ddAimSens.SetOptions(NativeSensValues, NativeSensLabels);
                     _ddAimSens.SelectedIndex = FindNearestNumericIndex(NativeSensValues, sensVal, 4);
+                    string stickVal;
+                    if (!ini.TryGetValue("StickSensitivity", out stickVal)) stickVal = "0.135";
+                    _ddStickSens.SelectedIndex = FindNearestNumericIndex(NativeStickSensValues, stickVal, 3);
                 }
                 else
                 {
                     if (!ini.TryGetValue("sensitivity", out sensVal)) sensVal = "1.50";
                     _ddAimSens.SetOptions(ClassicSensValues, ClassicSensLabels);
                     _ddAimSens.SelectedIndex = FindNearestNumericIndex(ClassicSensValues, sensVal, 4);
+                    string wiVal;
+                    _tgWheelInvert.Checked = ini.TryGetValue("wheel_invert", out wiVal) && (wiVal == "1" || wiVal.Equals("true", StringComparison.OrdinalIgnoreCase));
                 }
 
                 string invVal;
@@ -6516,25 +7011,51 @@ namespace AmerLauncher
                     _ddSprintMode.SelectedValue = ini.TryGetValue("SprintMode", out smVal) ? smVal : "tap";
                     string wsVal;
                     _tgWheelSwitch.Checked = !ini.TryGetValue("WheelWeaponSwitch", out wsVal) || (wsVal != "0" && !wsVal.Equals("false", StringComparison.OrdinalIgnoreCase));
+                    string naVal;
+                    _tgNativeActions.Checked = !ini.TryGetValue("NativeActions", out naVal) || (naVal != "0" && !naVal.Equals("false", StringComparison.OrdinalIgnoreCase));
+                    string apVal;
+                    _tgAutoPadLayout.Checked = !ini.TryGetValue("AutoPadLayout", out apVal) || (apVal != "0" && !apVal.Equals("false", StringComparison.OrdinalIgnoreCase));
                 }
 
                 _ddAimSens.Enabled = kbmOn;
+                _ddStickSens.Enabled = kbmOn;
                 _tgInvertY.Enabled = kbmOn;
+                _tgWheelInvert.Enabled = kbmOn;
                 _tgKbDriving.Enabled = kbmOn;
                 _segAutoCenter.Enabled = kbmOn;
                 _ddSprintMode.Enabled = kbmOn;
                 _tgWheelSwitch.Enabled = kbmOn;
+                _tgNativeActions.Enabled = kbmOn;
+                _tgAutoPadLayout.Enabled = kbmOn;
 
                 AddRow(_ctrlListHost, "Button Prompts", "Controller or keyboard icons shown in-game.", _segPrompts);
-                if (!isNative) AddRow(_ctrlListHost, "DualSense Features", "PS5 adaptive triggers and haptics.", _tgDualSense);
+                if (!isNative) AddRow(_ctrlListHost, "Input Mode", "Automatic, Keyboard & Mouse only, or Gamepad only.", _segControlsMode);
+                AddRow(_ctrlListHost, "DualSense Features",
+                    isNative
+                        ? "Customize PS5 DualSense adaptive triggers, USB haptics, lightbar, and touchpad (Off = engine auto-detect)."
+                        : "Enable PS5 DualSense adaptive triggers, USB haptics, and lightbar (disables conflicting SDL3 wrapper).",
+                    _tgDualSense);
+                if (_cfg.DualSense)
+                {
+                    AddRow(_ctrlListHost, "Adaptive Triggers", "PS5 DualSense R2/L2 resistance and weapon feedback.", _segDsTriggers);
+                    AddRow(_ctrlListHost, "Trigger Strength", "Intensity of DualSense adaptive trigger resistance.", _ddDsStrength);
+                    AddRow(_ctrlListHost, "DualSense Lightbar", "Controller LED color override or dynamic game color.", _ddDsLightbar);
+                    AddRow(_ctrlListHost, "DualSense Haptics", "PS5 audio-driven haptics over USB 4-channel output.", _segDsHaptics);
+                    AddRow(_ctrlListHost, "Haptics Gain", "Audio haptics strength boost in decibels.", _ddDsHapticsGain);
+                    if (isNative) AddRow(_ctrlListHost, "DualSense Touchpad", "Capacitive swipes as D-pad, split left/right click, or off.", _segDsTouchpad);
+                }
                 AddRow(_ctrlListHost, "Mouse Sensitivity", "Camera look and aim speed.", _ddAimSens);
+                if (isNative) AddRow(_ctrlListHost, "Stick Mouse Speed", "Mouse sensitivity on weapon wheel and right-stick hold.", _ddStickSens);
                 AddRow(_ctrlListHost, "Invert Mouse Y", "Reverse vertical camera movement.", _tgInvertY);
+                if (!isNative) AddRow(_ctrlListHost, "Invert Scroll Wheel", "Reverse mouse wheel scroll direction.", _tgWheelInvert);
                 AddRow(_ctrlListHost, "Keyboard Driving", "Use WASD and Space to drive vehicles.", _tgKbDriving);
                 AddRow(_ctrlListHost, "Camera Auto-Center", "Recenter camera behind vehicles automatically.", _segAutoCenter);
                 if (isNative)
                 {
                     AddRow(_ctrlListHost, "Sprint Mode", "How sprint responds to Shift.", _ddSprintMode);
                     AddRow(_ctrlListHost, "Scroll Weapon Switch", "Use mouse wheel to cycle weapons.", _tgWheelSwitch);
+                    AddRow(_ctrlListHost, "Native PC Actions", "Enable dedicated PC keys (Headlights, Quick Throw, Shoulder Swap, Dive, Drive-By Aim).", _tgNativeActions);
+                    AddRow(_ctrlListHost, "Auto Pad Layout", "Automatically map keys to match the game's active controller layout.", _tgAutoPadLayout);
                 }
 
                 string lastCat = "";
@@ -6626,16 +7147,27 @@ namespace AmerLauncher
             _subAdv = new Panel { Dock = DockStyle.Fill, Visible = false };
 
             Panel bar = new Panel { Dock = DockStyle.Top, Height = S(78) };
-            _txtAdvSearch = new TextBox { Location = P(0, 4), Size = Z(280, 28), BorderStyle = BorderStyle.FixedSingle, Font = UiFont.Text(9.0f) };
+            _txtAdvSearch = new TextBox { Location = P(0, 4), Size = Z(224, 28), BorderStyle = BorderStyle.FixedSingle, Font = UiFont.Text(9.0f) };
             _txtAdvSearch.HandleCreated += (s, e) => NativeApi.SetCueBanner(_txtAdvSearch, "Search settings...");
             _txtAdvSearch.TextChanged += (s, e) => FilterAdvanced();
 
-            AccentButton bReset = new AccentButton("Reset Graphics") { Location = P(288, 2), Size = Z(114, 30) };
-            AccentButton bRestore = new AccentButton("Restore Backup") { Location = P(408, 2), Size = Z(116, 30) };
-            bReset.Click += (s, e) => { ResetAllIniDefaults(); UpdateVramMeter(); };
+            AccentButton bImport = new AccentButton("Import...") { Location = P(232, 2), Size = Z(84, 30) };
+            AccentButton bExport = new AccentButton("Export...") { Location = P(322, 2), Size = Z(84, 30) };
+            AccentButton bOpenIni = new AccentButton("Open INI") { Location = P(412, 2), Size = Z(82, 30) };
+            AccentButton bRestore = new AccentButton("Restore") { Location = P(500, 2), Size = Z(78, 30) };
+            AccentButton bReset = new AccentButton("Reset") { Location = P(584, 2), Size = Z(72, 30) };
+            bImport.Click += (s, e) => ImportSettingsFromFile();
+            bExport.Click += (s, e) => ExportSettingsToFile();
+            bOpenIni.Click += (s, e) => OpenSettingsIniFile();
             bRestore.Click += (s, e) => { RestoreIniBackup(); UpdateVramMeter(); };
+            bReset.Click += (s, e) => { ResetAllIniDefaults(); UpdateVramMeter(); };
+            _toolTip.SetToolTip(bImport, "Import portable settings (.ini) or raw settings.ini (auto-backups current configs first).");
+            _toolTip.SetToolTip(bExport, "Export portable graphics, launcher, and controls settings to a shareable .ini file.");
+            _toolTip.SetToolTip(bOpenIni, "Open data\\7952987A\\settings.ini directly in your text editor.");
+            _toolTip.SetToolTip(bRestore, "Restore settings.ini from the automatic launcher backup.");
+            _toolTip.SetToolTip(bReset, "Reset all graphics and advanced INI values to default.");
 
-            string[] cats = { "All", "Shadows", "Lighting", "World", "Textures", "Modified" };
+            string[] cats = { "All", "Display", "Shadows", "Lighting", "World", "Textures", "Modified" };
             int cx = 0;
             foreach (string cat in cats)
             {
@@ -6652,7 +7184,7 @@ namespace AmerLauncher
                 bar.Controls.Add(b);
                 cx += bw + 6;
             }
-            bar.Controls.AddRange(new Control[] { _txtAdvSearch, bReset, bRestore });
+            bar.Controls.AddRange(new Control[] { _txtAdvSearch, bImport, bExport, bOpenIni, bRestore, bReset });
 
             CardPanel card = MakeCard(false, S(380));
             card.Dock = DockStyle.Fill;
@@ -7644,8 +8176,14 @@ namespace AmerLauncher
                 if (_ddStreamBudget != null) _ddStreamBudget.SelectedValue = _cfg.StreamBudget;
                 if (_tgSkipIntro != null) _tgSkipIntro.Checked = _cfg.SkipIntro;
                 if (_tgHdr != null) _tgHdr.Checked = _cfg.HdrOutput;
+                if (_ddHdrPaperWhite != null) { _ddHdrPaperWhite.SelectedValue = _cfg.HdrPaperWhite; _ddHdrPaperWhite.Enabled = _cfg.HdrOutput; }
+                if (_ddHdrMaxNits != null) { _ddHdrMaxNits.SelectedValue = _cfg.HdrMaxNits; _ddHdrMaxNits.Enabled = _cfg.HdrOutput; }
                 if (_tgForce60 != null) _tgForce60.Checked = _cfg.Force60Hz;
                 if (_tgNoTearing != null) _tgNoTearing.Checked = _cfg.NoTearing;
+                if (_tgStretch != null) _tgStretch.Checked = _cfg.StretchAspect;
+                if (_segPerfOverlay != null) _segPerfOverlay.SelectedValue = _cfg.PerfOverlay;
+                if (_ddGameLang != null) _ddGameLang.SelectedValue = _cfg.GameLanguage;
+                if (_ddMenuFpsCap != null) _ddMenuFpsCap.SelectedValue = _cfg.MenuFpsCap;
                 if (_tgTrainer != null) _tgTrainer.Checked = _cfg.Trainer;
                 if (_tgStrictAlias != null) _tgStrictAlias.Checked = _cfg.StrictTiledAlias;
                 if (_tgUltimateEd != null) _tgUltimateEd.Checked = _cfg.UltimateEdition;
@@ -7832,6 +8370,79 @@ namespace AmerLauncher
             if (!File.Exists(bak)) { MessageBox.Show("No backup exists yet.", "AMER", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
             File.Copy(bak, ini, true);
             LoadIniRows();
+        }
+
+        private void OpenSettingsIniFile()
+        {
+            string ini = GameSettingsIni.GetPath(_larpRoot);
+            try
+            {
+                if (!File.Exists(ini)) GameSettingsIni.Save(ini, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+                Process.Start(new ProcessStartInfo(ini) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Could not open settings.ini:\n" + ex.Message, "AMER", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void ExportSettingsToFile()
+        {
+            using (SaveFileDialog sfd = new SaveFileDialog())
+            {
+                sfd.Title = "Export AMER Settings";
+                sfd.Filter = "AMER Settings (*.ini)|*.ini|All files (*.*)|*.*";
+                sfd.FileName = SettingsShareManager.DefaultFileName;
+                sfd.InitialDirectory = _larpRoot;
+                if (sfd.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    string content = SettingsShareManager.RenderExport(_larpRoot, _cfg, IsEffectiveNativePc());
+                    File.WriteAllText(sfd.FileName, content, new UTF8Encoding(false));
+                    _lblHeroStatus.Text = "Exported portable settings to " + Path.GetFileName(sfd.FileName);
+                    MessageBox.Show(this,
+                        "Settings exported successfully to:\n" + sfd.FileName + "\n\nMachine-specific paths and VRAM budgets were excluded so this file is safe to share or move to another PC.",
+                        "AMER — Export Settings", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(this, "Failed to export settings:\n" + ex.Message, "AMER — Export Settings", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+        }
+
+        private void ImportSettingsFromFile()
+        {
+            using (OpenFileDialog ofd = new OpenFileDialog())
+            {
+                ofd.Title = "Import AMER Settings (.ini)";
+                ofd.Filter = "INI Settings (*.ini)|*.ini|All files (*.*)|*.*";
+                ofd.InitialDirectory = _larpRoot;
+                if (ofd.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    SettingsShareManager.ImportReport rep = SettingsShareManager.ApplyImport(ofd.FileName, _larpRoot, _configPath, _cfg, IsEffectiveNativePc());
+                    _cfg = LauncherConfig.Load(_configPath, _gpu, _nativeRes);
+                    _cfg.ConfigSchemaVersion = LauncherConfig.CurrentConfigSchemaVersion;
+                    SaveConfigSilent();
+                    PopulateControls();
+                    LoadIniRows();
+                    RefreshKeybindEditor();
+                    UpdateVramMeter();
+                    RefreshPlaySettingsSummary();
+                    RefreshReadiness();
+                    string skipNote = rep.SkippedCount > 0 ? string.Format("\nSkipped (unknown or machine-specific): {0}", rep.SkippedCount) : "";
+                    _lblHeroStatus.Text = "Imported settings from " + Path.GetFileName(ofd.FileName);
+                    MessageBox.Show(this,
+                        string.Format("Settings imported successfully!\n\nGraphics / Engine INI: {0}\nLauncher options: {1}\nControls / Keybinds: {2}{3}\n\nYour previous configs were backed up (*.before-import-{4}.bak).",
+                            rep.SettingsCount, rep.LauncherCount, rep.ControlsCount, skipNote, rep.BackupStamp),
+                        "AMER — Import Settings", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(this, "Failed to import settings:\n" + ex.Message, "AMER — Import Settings", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
         }
 
         private bool HasDlssCore() { return File.Exists(Path.Combine(_larpRoot, @"bin\dlss\nvngx_dlss.dll")); }
@@ -8216,6 +8827,26 @@ namespace AmerLauncher
             StartRuntimeDownload(true, dr == DialogResult.Yes, false, false, dr == DialogResult.Yes && NeedsExternalMfg() && !HasExternalMfgDll());
         }
 
+        private static bool IsResolutionAbove720p(string res, Size nativeRes)
+        {
+            int w = nativeRes.Width;
+            int h = nativeRes.Height;
+            if (!string.IsNullOrWhiteSpace(res) && !string.Equals(res.Trim(), "Auto", StringComparison.OrdinalIgnoreCase))
+            {
+                string[] parts = res.Trim().ToLowerInvariant().Split('x');
+                int pw, ph;
+                if (parts.Length == 2
+                    && int.TryParse(parts[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out pw)
+                    && int.TryParse(parts[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out ph)
+                    && pw > 0 && ph > 0)
+                {
+                    w = pw;
+                    h = ph;
+                }
+            }
+            return w > 1280 || h > 720;
+        }
+
         private void Apply4GbGraphicsPresetToIni(bool enable)
         {
             var updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -8227,10 +8858,11 @@ namespace AmerLauncher
             updates["local_shadow_quality"] = enable ? "low" : "default";
             updates["global_illumination_quality"] = "default";
             updates["reflection_quality"] = enable ? "low" : "default";
+            updates["mirror_quality"] = enable ? "low" : "default";
             updates["bvh_quality"] = enable ? "low" : "default";
             updates["rt_lod_light_shadows"] = enable ? "off" : "default";
-            updates["volumetrics_quality"] = "default";
-            updates["water_quality"] = "default";
+            updates["volumetrics_quality"] = enable ? "low" : "default";
+            updates["water_quality"] = enable ? "low" : "default";
             updates["particle_quality"] = enable ? "low" : "default";
             updates["grass_lod"] = enable ? "0.5" : "default";
             updates["object_detail_distance"] = enable ? "0.5" : "default";
@@ -8276,13 +8908,35 @@ namespace AmerLauncher
                 }
                 if (newEff == "4 GB")
                 {
+                    if (prevEff != "4 GB")
+                    {
+                        _cfg.Pre4GbResolution = _cfg.Resolution;
+                        _cfg.Pre4GbFrameGen = _cfg.FrameGen;
+                        _cfg.Pre4GbDlssRr = _cfg.DlssRr ? "1" : "0";
+                        if (string.IsNullOrEmpty(_cfg.Pre6GbUpscalerScale))
+                            _cfg.Pre6GbUpscalerScale = _cfg.UpscalerScale;
+                    }
                     if (!preserveConsole) _cfg.Console = "series-s";
                     _cfg.StreamBudget = "Auto";
-                    double sc = ParseScale(_cfg.UpscalerScale);
-                    if (sc <= 0.0 || sc > 0.5001) _cfg.UpscalerScale = "0.50";
+                    if (IsResolutionAbove720p(_cfg.Resolution, _nativeRes))
+                        _cfg.Resolution = "1280x720";
+                    // 720p + Quality (0.667 -> 854x480 internal) avoids 360p blur while cutting ~350-450 MiB RT/G-buffer VRAM.
+                    _cfg.UpscalerScale = "0.667";
+                    _cfg.FrameGen = "off";
+                    _cfg.DlssRr = false;
                 }
                 else if (newEff == "6 GB" || newEff == "8 GB")
                 {
+                    if (prevEff == "4 GB")
+                    {
+                        if (!string.IsNullOrEmpty(_cfg.Pre4GbResolution)) _cfg.Resolution = _cfg.Pre4GbResolution;
+                        if (!string.IsNullOrEmpty(_cfg.Pre4GbFrameGen)) _cfg.FrameGen = _cfg.Pre4GbFrameGen;
+                        if (!string.IsNullOrEmpty(_cfg.Pre4GbDlssRr)) _cfg.DlssRr = (_cfg.Pre4GbDlssRr == "1");
+                        if (!string.IsNullOrEmpty(_cfg.Pre6GbUpscalerScale)) _cfg.UpscalerScale = _cfg.Pre6GbUpscalerScale;
+                        _cfg.Pre4GbResolution = "";
+                        _cfg.Pre4GbFrameGen = "";
+                        _cfg.Pre4GbDlssRr = "";
+                    }
                     if (!preserveConsole) _cfg.Console = "series-s";
                     _cfg.StreamBudget = "Auto";
                     // Never silently lower user's chosen render scale on 6 GB / 8 GB.
@@ -8298,10 +8952,16 @@ namespace AmerLauncher
                             : (_gpu.IsLowVram ? "series-s" : "series-x");
                     }
                     _cfg.StreamBudget = !string.IsNullOrEmpty(_cfg.Pre6GbStreamBudget) ? _cfg.Pre6GbStreamBudget : "Auto";
-                    // Only restore UpscalerScale when leaving 4 GB mode (which clamps <= 0.50);
-                    // 6 GB / 8 GB never mutate the user's chosen Render Scale, so preserve it.
-                    if (prevEff == "4 GB" && !string.IsNullOrEmpty(_cfg.Pre6GbUpscalerScale))
-                        _cfg.UpscalerScale = _cfg.Pre6GbUpscalerScale;
+                    if (prevEff == "4 GB")
+                    {
+                        if (!string.IsNullOrEmpty(_cfg.Pre4GbResolution)) _cfg.Resolution = _cfg.Pre4GbResolution;
+                        if (!string.IsNullOrEmpty(_cfg.Pre4GbFrameGen)) _cfg.FrameGen = _cfg.Pre4GbFrameGen;
+                        if (!string.IsNullOrEmpty(_cfg.Pre4GbDlssRr)) _cfg.DlssRr = (_cfg.Pre4GbDlssRr == "1");
+                        if (!string.IsNullOrEmpty(_cfg.Pre6GbUpscalerScale)) _cfg.UpscalerScale = _cfg.Pre6GbUpscalerScale;
+                        _cfg.Pre4GbResolution = "";
+                        _cfg.Pre4GbFrameGen = "";
+                        _cfg.Pre4GbDlssRr = "";
+                    }
                     _cfg.Pre6GbConsole = "";
                     _cfg.Pre6GbStreamBudget = "";
                     _cfg.Pre6GbUpscalerScale = "";
@@ -8309,7 +8969,15 @@ namespace AmerLauncher
                 if (_segVramMode != null) _segVramMode.SelectedValue = newEff;
                 if (_dockVramSeg != null) _dockVramSeg.SelectedValue = newEff;
                 if (_ddStreamBudget != null) _ddStreamBudget.SelectedValue = _cfg.StreamBudget;
+                if (_ddRes != null)
+                {
+                    string resUi = (_cfg.Resolution == "Auto" || string.IsNullOrEmpty(_cfg.Resolution))
+                        ? string.Format("{0}x{1}", _nativeRes.Width, _nativeRes.Height) : _cfg.Resolution;
+                    _ddRes.SelectedValue = resUi;
+                }
                 if (_ddScale != null) _ddScale.SelectedIndex = FindNearestNumericIndex(ScaleValues, _cfg.UpscalerScale, 4);
+                if (_segFgGen != null) _segFgGen.SelectedValue = (_cfg.FrameGen == "2x" || IsMultiFg(_cfg.FrameGen)) ? _cfg.FrameGen : "off";
+                SyncRrControls();
                 SyncProfileAndTuningUi();
                 RefreshGpuTileDesc();
             }
@@ -8333,6 +9001,7 @@ namespace AmerLauncher
             }
             if (prevEff != newEff)
             {
+                SyncLauncherDisplaySettingsToIni();
                 LoadIniRows();
                 RefreshPresetButtons();
             }
@@ -8660,15 +9329,14 @@ namespace AmerLauncher
             string ownedEnv = _cfg.BuildOwnedEnv();
             if (!string.IsNullOrEmpty(ownedEnv)) env["LARP_OWNED"] = ownedEnv;
             if (_cfg.StrictTiledAlias) env["LARP_TILED_STRICT_ALIAS"] = "1";
-            if (_cfg.HdrOutput) env["LARP_HDR"] = "1";
+            ApplyCommonExtraEnv(env, false);
             if (_cfg.NoTearing) env["LARP_NO_TEARING"] = "1";
             if (_cfg.Trainer) env["LARP_TRAINER"] = "1";
 
             int af;
             if (int.TryParse(_cfg.ForceAf, out af) && af > 0) env["LARP_FORCE_AF"] = af.ToString(CultureInfo.InvariantCulture);
 
-            if (!_cfg.DualSense) { env["LARP_DUALSENSE"] = "0"; env["LARP_DS_TRIGGERS"] = "0"; env["LARP_DS_HAPTICS"] = "0"; }
-            else { env["LARP_DS_TRIGGERS"] = "1"; env["LARP_DS_HAPTICS"] = "1"; string sdlOff = Path.Combine(_larpRoot, @"bin\sdl-off"); try { Directory.CreateDirectory(sdlOff); string stray = Path.Combine(sdlOff, "SDL3.dll"); if (File.Exists(stray)) File.Delete(stray); } catch { } env["LARP_SDL_PATH"] = sdlOff; }
+            ApplyDualSenseEnv(env, false, true);
 
             if (_cfg.DisplayMode == "borderless") env["LARP_BORDERLESS_EXACT"] = "1";
             string effUpscaler = (!_gpu.IsNvidia && string.Equals(_cfg.Upscaler, "dlss", StringComparison.OrdinalIgnoreCase)) ? "fsr" : _cfg.Upscaler;
@@ -8996,7 +9664,9 @@ namespace AmerLauncher
                 {
                     fgBackNative = "dlss";
                     env["LARP_PC_STREAMLINE"] = "1";
-                    if (_cfg.FrameGen != "2x") env["LARP_MFG_UNLOCKER"] = "1";
+                    env["LARP_MFG_UNLOCKER"] = "1";
+                    if (HasExternalMfgDll() && (fgBack == "dlss-mfg" || NeedsExternalMfg()))
+                        env["LARP_PC_FG_HELPER"] = Path.Combine(_larpRoot, @"bin\mfg\winmm.dll");
                 }
                 else if (fgBack == "fsr" && HasFsr())
                 {
@@ -9033,7 +9703,8 @@ namespace AmerLauncher
             string capNative = (int.TryParse(_cfg.FpsCap, NumberStyles.Integer, CultureInfo.InvariantCulture, out capParsedNative))
                 ? Math.Max(15, Math.Min(120, capParsedNative)).ToString(CultureInfo.InvariantCulture)
                 : "120";
-            if (_cfg.HdrOutput) env["LARP_HDR"] = "1";
+            ApplyCommonExtraEnv(env, true);
+            ApplyDualSenseEnv(env, true, false);
             env["LARP_NO_TEARING"] = _cfg.NoTearing ? "1" : "0";
 
             // Write Display/Upscaler/FG settings to settings.ini (NOT locking LARP_* env vars)
@@ -9148,6 +9819,84 @@ namespace AmerLauncher
             "LARP_DS_TRIGGERS"
         };
 
+        private void ApplyCommonExtraEnv(Dictionary<string, string> env, bool isNative)
+        {
+            if (env == null) return;
+            if (_cfg.HdrOutput)
+            {
+                env["LARP_HDR"] = "1";
+                if (!string.Equals(_cfg.HdrPaperWhite, "auto", StringComparison.OrdinalIgnoreCase))
+                    env["LARP_HDR_PAPER_WHITE"] = _cfg.HdrPaperWhite;
+                if (!isNative && !string.Equals(_cfg.HdrMaxNits, "auto", StringComparison.OrdinalIgnoreCase))
+                    env["LARP_HDR_MAX_NITS"] = _cfg.HdrMaxNits;
+            }
+            if (string.Equals(_cfg.PerfOverlay, "mini", StringComparison.OrdinalIgnoreCase))
+                env["LARP_PERF_OVERLAY"] = "mini";
+            else if (string.Equals(_cfg.PerfOverlay, "full", StringComparison.OrdinalIgnoreCase))
+                env["LARP_PERF_OVERLAY"] = "1";
+
+            if (!string.Equals(_cfg.MenuFpsCap, "default", StringComparison.OrdinalIgnoreCase))
+                env["LARP_MENU_FPS_CAP"] = _cfg.MenuFpsCap;
+
+            if (isNative)
+            {
+                if (!string.Equals(_cfg.GameLanguage, "auto", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(_cfg.GameLanguage))
+                    env["LARP_GAME_LANGUAGE"] = _cfg.GameLanguage.Trim();
+            }
+            else
+            {
+                if (_cfg.StretchAspect) env["LARP_STRETCH"] = "1";
+                if (!string.Equals(_cfg.ControlsMode, "auto", StringComparison.OrdinalIgnoreCase))
+                    env["LARP_CONTROLS"] = _cfg.ControlsMode;
+            }
+        }
+
+        private void ApplyDualSenseEnv(Dictionary<string, string> env, bool isNative, bool manageSdlOffDir)
+        {
+            if (env == null) return;
+            if (!_cfg.DualSense)
+            {
+                // Classic requires LARP_DUALSENSE=0 when off to avoid SDL3 conflict;
+                // Native PC has no SDL3 conflict, so leaving it unset keeps plug-and-play auto-detect intact.
+                if (!isNative)
+                {
+                    env["LARP_DUALSENSE"] = "0";
+                    env["LARP_DS_TRIGGERS"] = "0";
+                    env["LARP_DS_HAPTICS"] = "0";
+                }
+                return;
+            }
+
+            string trigVal = string.Equals(_cfg.DsTriggers, "off", StringComparison.OrdinalIgnoreCase) ? "0"
+                : (string.Equals(_cfg.DsTriggers, "on", StringComparison.OrdinalIgnoreCase) ? "1" : (isNative ? "auto" : "1"));
+            string hapVal = string.Equals(_cfg.DsHaptics, "off", StringComparison.OrdinalIgnoreCase) ? "0"
+                : (string.Equals(_cfg.DsHaptics, "on", StringComparison.OrdinalIgnoreCase) ? "1" : (isNative ? "auto" : "1"));
+
+            if (trigVal != "auto") env["LARP_DS_TRIGGERS"] = trigVal;
+            if (hapVal != "auto") env["LARP_DS_HAPTICS"] = hapVal;
+            if (!string.Equals(_cfg.DsTriggerStrength, "strong", StringComparison.OrdinalIgnoreCase))
+                env["LARP_DS_TRIGGER_STRENGTH"] = _cfg.DsTriggerStrength;
+            if (!string.Equals(_cfg.DsLightbar, "dynamic", StringComparison.OrdinalIgnoreCase))
+                env["LARP_DS_LIGHTBAR"] = _cfg.DsLightbar;
+            if (!string.Equals(_cfg.DsHapticsGain, "8", StringComparison.OrdinalIgnoreCase))
+                env["LARP_HAPTICS_GAIN_DB"] = _cfg.DsHapticsGain;
+            if (isNative && !string.Equals(_cfg.DsTouchpad, "on", StringComparison.OrdinalIgnoreCase))
+                env["LARP_DS_TOUCHPAD"] = _cfg.DsTouchpad;
+
+            if (!isNative && manageSdlOffDir)
+            {
+                string sdlOff = Path.Combine(_larpRoot, @"bin\sdl-off");
+                try
+                {
+                    Directory.CreateDirectory(sdlOff);
+                    string stray = Path.Combine(sdlOff, "SDL3.dll");
+                    if (File.Exists(stray)) File.Delete(stray);
+                }
+                catch { }
+                env["LARP_SDL_PATH"] = sdlOff;
+            }
+        }
+
         private static string TomlEscape(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
@@ -9194,15 +9943,14 @@ namespace AmerLauncher
             string ownedEnv = _cfg.BuildOwnedEnv();
             if (!string.IsNullOrEmpty(ownedEnv)) env["LARP_OWNED"] = ownedEnv;
             if (_cfg.StrictTiledAlias) env["LARP_TILED_STRICT_ALIAS"] = "1";
-            if (_cfg.HdrOutput) env["LARP_HDR"] = "1";
+            ApplyCommonExtraEnv(env, false);
             if (_cfg.NoTearing) env["LARP_NO_TEARING"] = "1";
             if (_cfg.Trainer) env["LARP_TRAINER"] = "1";
 
             int af;
             if (int.TryParse(_cfg.ForceAf, out af) && af > 0) env["LARP_FORCE_AF"] = af.ToString(CultureInfo.InvariantCulture);
 
-            if (!_cfg.DualSense) { env["LARP_DUALSENSE"] = "0"; env["LARP_DS_TRIGGERS"] = "0"; env["LARP_DS_HAPTICS"] = "0"; }
-            else { env["LARP_DS_TRIGGERS"] = "1"; env["LARP_DS_HAPTICS"] = "1"; }
+            ApplyDualSenseEnv(env, false, false);
 
             if (_cfg.DisplayMode == "borderless") env["LARP_BORDERLESS_EXACT"] = "1";
 

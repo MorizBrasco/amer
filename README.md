@@ -5,7 +5,7 @@
 # AMER
 
 Windows launcher and game runtime (**Native PC**, **Classic**, and **No-RT / Legacy**) by Moriz Brasco.<br/>
-Latest: [**v7.0.1**](https://github.com/MorizBrasco/amer/releases/tag/v7.0.1) · Community: [**Fluxer**](https://fluxer.gg/NloyFNpm)
+Latest: [**v7.0.2**](https://github.com/MorizBrasco/amer/releases/tag/v7.0.2) · Community: [**Fluxer**](https://fluxer.gg/NloyFNpm)
 
 [![Buy Me a Coffee](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20coffee-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/morizbrasco)
 
@@ -17,14 +17,16 @@ Latest: [**v7.0.1**](https://github.com/MorizBrasco/amer/releases/tag/v7.0.1) ·
 
 ## English
 
-### What's New in v7.0.1
-- **Smoother VRAM & Gameplay:** Better memory handling and fewer stutters in long sessions.
-- **Improved Stability:** Extra crash protection and general gameplay fixes.
-- **Better Controls & Launcher:** Improved mouse map controls, `Keyboard & Mouse` toggle, and smarter system warnings.
-- **Instant Update:** Direct update from v7.0.0 with no shader rebuild or settings reset.
+### What's New in v7.0.2
+- **Smoother Performance & Memory:** Better VRAM handling on tight GPUs, cleaner frame pacing, and smoother pause map performance.
+- **Better Multi-Frame Gen & Stability:** Improved DLSS Multi-Frame Generation in Native PC mode and extra gameplay stability fixes.
+- **4 GB Mode & Resolutions:** Better out-of-the-box tuning for 4 GB GPUs plus additional display resolutions.
+- **Launcher & Controls:** Export/Import settings, full DualSense controls in Native PC, and instant update with no shader rebuild.
 
 <details>
-<summary>Previous releases (v6.0.0 – v7.0.0)</summary>
+<summary>Previous releases (v6.0.0 – v7.0.1)</summary>
+
+- **v7.0.1:** Smoother VRAM & gameplay in long sessions, extra crash protection, improved mouse map controls, `Keyboard & Mouse` toggle, and smarter system warnings.
 
 - **v7.0.0:** New Native PC engine with 1-click setup, redesigned dark launcher, synced `F9` / `F10` in-game menus, built-in keybind editor, full Frame Generation across both engines, and cleaner mod management.
 - **v6.1.4:** Fixed random GPU crashes and RT OFF lighting/shadow issues.
@@ -40,7 +42,7 @@ Latest: [**v7.0.1**](https://github.com/MorizBrasco/amer/releases/tag/v7.0.1) ·
 - **NVIDIA driver:** `616.92` or `617.42` recommended (`621.x` has known crashes)
 
 ### Quick Setup
-1. **Download / Update:** Get `AMER-v7.0.1-Win64.zip` from [Releases](https://github.com/MorizBrasco/amer/releases) and extract to an SSD, or accept the update inside `AmerLauncher.exe`.
+1. **Download / Update:** Get `AMER-v7.0.2-Win64.zip` from [Releases](https://github.com/MorizBrasco/amer/releases) and extract to an SSD, or accept the update inside `AmerLauncher.exe`.
 2. **First Run:** Open `AmerLauncher.exe`, pick your game folder, and follow the **Setup** tab (including 1-click **Fix Pagefile** on 16 GB RAM PCs).
 3. **Setup Native PC (1×):** Click **Native** (or **Setup → Setup Native PC**) once to set up the new engine from your own game folder.
 4. **Play:** Click **Compile Shaders** once, then **PLAY** (or **PLAY + MODS**). Press **F9** for FPS overlay and **F10** for in-game settings.
@@ -54,14 +56,16 @@ Latest: [**v7.0.1**](https://github.com/MorizBrasco/amer/releases/tag/v7.0.1) ·
 
 ## Bahasa Indonesia
 
-### Yang Baru di v7.0.1
-- **VRAM & Gameplay Lebih Mulus:** Manajemen memori lebih baik dan lebih minim stutter saat main lama.
-- **Lebih Stabil:** Perlindungan crash tambahan dan berbagai perbaikan gameplay.
-- **Kontrol & Launcher Lebih Rapi:** Kursor map lebih nyaman, toggle `Keyboard & Mouse`, dan peringatan sistem lebih akurat.
-- **Update Langsung Main:** Lanjut dari v7.0.0 tanpa compile shader ulang atau reset setting.
+### Yang Baru di v7.0.2
+- **Performa & Memori Lebih Mulus:** Manajemen VRAM lebih baik di GPU terbatas, frame pacing lebih stabil, dan pause map lebih lancar.
+- **Multi-Frame Gen & Stabilitas:** Dukungan DLSS Multi-Frame Generation lebih baik di mode Native PC beserta perbaikan stabilitas tambahan.
+- **Mode 4 GB & Resolusi:** Pengaturan bawaan lebih optimal untuk GPU 4 GB serta dukungan resolusi layar tambahan.
+- **Launcher & Kontrol:** Export/Import setting, kontrol DualSense penuh di Native PC, dan update langsung main tanpa compile shader ulang.
 
 <details>
-<summary>Rilis sebelumnya (v6.0.0 – v7.0.0)</summary>
+<summary>Rilis sebelumnya (v6.0.0 – v7.0.1)</summary>
+
+- **v7.0.1:** Manajemen VRAM & gameplay lebih mulus saat main lama, perlindungan crash tambahan, kursor map lebih nyaman, toggle `Keyboard & Mouse`, dan peringatan sistem lebih akurat.
 
 - **v7.0.0:** Engine Native PC baru dengan setup 1-klik, tampilan launcher gelap baru, menu in-game `F9` & `F10` tersinkron, editor keybind bawaan, Frame Generation penuh di kedua engine, dan manajemen mod lebih rapi.
 - **v6.1.4:** Perbaikan crash GPU acak serta pencahayaan/bayangan RT OFF.
@@ -77,7 +81,7 @@ Latest: [**v7.0.1**](https://github.com/MorizBrasco/amer/releases/tag/v7.0.1) ·
 - **Driver NVIDIA:** disarankan `616.92` atau `617.42` (`621.x` sering crash)
 
 ### Cara Pasang
-1. **Download / Update:** Unduh `AMER-v7.0.1-Win64.zip` di [Releases](https://github.com/MorizBrasco/amer/releases) lalu ekstrak ke SSD, atau terima auto-update di `AmerLauncher.exe`.
+1. **Download / Update:** Unduh `AMER-v7.0.2-Win64.zip` di [Releases](https://github.com/MorizBrasco/amer/releases) lalu ekstrak ke SSD, atau terima auto-update di `AmerLauncher.exe`.
 2. **Jalankan Pertama:** Buka `AmerLauncher.exe`, pilih folder game kamu, lalu ikuti tab **Setup** (termasuk 1-klik **Fix Pagefile** untuk RAM 16 GB).
 3. **Setup Native PC (1×):** Klik **Native** (atau **Setup → Setup Native PC**) sekali untuk menyiapkan engine baru dari folder game kamu.
 4. **Main:** Klik **Compile Shaders** 1×, lalu **PLAY** (atau **PLAY + MODS**). Tekan **F9** untuk overlay FPS dan **F10** untuk menu pengaturan.
