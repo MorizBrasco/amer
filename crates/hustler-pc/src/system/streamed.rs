@@ -34,8 +34,10 @@ const ELASTIC_STEP: u64 = 32 << 20;
 const ELASTIC_CALM: u64 = 1_800;
 const ELASTIC_SHRINK_EVERY: u64 = 15;
 /// Elastic soft `SHARES` controller (keeps hard `BUDGET` at native 3,977 MiB = 0 refusals,
-/// while voluntarily lowering RAGE9's category streaming target down to `1,536 MiB` when raw VRAM > target).
+/// while voluntarily lowering RAGE9's category streaming target down to `1,536 MiB` on 6 GB or `1,152 MiB` on 4 GB).
 const SOFT_SHARES_FLOOR_6GB: u64 = 1_536 << 20;
+const SOFT_SHARES_BASE_4GB: u64 = 1_536 << 20;
+const SOFT_SHARES_FLOOR_4GB: u64 = 1_152 << 20;
 const SOFT_SHARES_STEP: u64 = 64 << 20;
 const SOFT_SHARES_DOWN_FRAMES: u32 = 15;
 const SOFT_SHARES_UP_FRAMES: u32 = 90;
@@ -125,12 +127,21 @@ fn auto_budget_enabled() -> bool {
     })
 }
 
+fn soft_shares_floor(dedicated: u64) -> u64 {
+    if dedicated > 0 && dedicated < CARD_4GB_UNDER { SOFT_SHARES_FLOOR_4GB } else { SOFT_SHARES_FLOOR_6GB }
+}
+
 /// Resolves `(soft_shares_target, hard_pool_budget, elastic_enabled)` cleanly so soft category targets
 /// (`SHARES`) are NEVER inflated above `asked_target` even when opt-in hard-ceiling clamping is active.
+/// On 4 GB (`< 5 GiB`) cards, starts soft `SHARES` at `1,536 MiB` (while keeping hard `BUDGET` at native 3,977 MiB = 0 refusals)
+/// so RAGE9 does not flood `space` + `files` past the 3,367 MiB WDDM cliff on spawn.
 fn resolve_budget_policy(title_budget: u64, asked_target: Option<u64>, dedicated: u64, auto_budget: bool) -> (Option<u64>, u64, bool) {
-    let soft_target = asked_target.filter(|&t| t > 0 && t < title_budget);
+    let is_4gb = dedicated > 0 && dedicated < CARD_4GB_UNDER;
+    let soft_target = asked_target
+        .filter(|&t| t > 0 && t < title_budget)
+        .map(|t| if is_4gb { t.min(SOFT_SHARES_BASE_4GB) } else { t });
     let is_tight = dedicated > 0 && dedicated <= 6_800 << 20;
-    let auto_floor = if dedicated > 0 && dedicated < CARD_4GB_UNDER { AUTO_FLOOR_4GB } else { AUTO_FLOOR_6GB };
+    let auto_floor = if is_4gb { AUTO_FLOOR_4GB } else { AUTO_FLOOR_6GB };
     if is_tight && auto_budget && title_budget > auto_floor {
         let effective_soft = soft_target.map_or(auto_floor, |t| t.min(auto_floor));
         (Some(effective_soft), auto_floor, true)
@@ -871,14 +882,15 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
                 );
             } else {
                 let is_tight = dedicated > 0 && dedicated <= 6_800 << 20;
-                if is_tight && elastic_shares_enabled() && target > SOFT_SHARES_FLOOR_6GB {
+                let floor = soft_shares_floor(dedicated);
+                if is_tight && elastic_shares_enabled() && target > floor {
                     let _ = SOFT_SHARES.set(Mutex::new(SoftShares {
                         title_budget: budget,
                         title_shares,
                         share_ptrs,
                         used_ptr: figures.used,
                         base_target: target,
-                        floor_target: SOFT_SHARES_FLOOR_6GB,
+                        floor_target: floor,
                         cur_target: target,
                         hot_frames: 0,
                         calm_frames: 0,
@@ -886,7 +898,7 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
                     tracing::info!(
                         "streamed memory: the engine aims for {} MiB (elastic soft shares {}..{} MiB), in a pool of {} MiB (hard budget {} MiB, kept cache {} MiB)",
                         target >> 20,
-                        SOFT_SHARES_FLOOR_6GB >> 20,
+                        floor >> 20,
                         target >> 20,
                         budget >> 20,
                         hard_budget >> 20,

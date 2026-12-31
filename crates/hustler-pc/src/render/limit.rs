@@ -28,6 +28,11 @@ const TIGHT_ROOM: u64 = 6 << 30;
 static OVER: AtomicBool = AtomicBool::new(false);
 /// It has to stay so for this long. (Every scene that begins goes over for a moment.)
 const LASTS: Duration = Duration::from_secs(3);
+/// On 4 GB cards (`<= 4,200 MiB` WDDM budget) or severe overshoot (`> +256 MiB`), engage L0 spill in 1 s
+/// so spawn bursts do not land hundreds of MiB into local VRAM before moving back out.
+const LASTS_URGENT: Duration = Duration::from_secs(1);
+const URGENT_OVER: u64 = 256 << 20;
+const ROOM_4GB: u64 = 4_200 << 20;
 /// It is over when there has been so much room for a while.
 const ROOMY: u64 = 1 << 30;
 const ROOMY_TIGHT: u64 = 160 << 20;
@@ -74,7 +79,12 @@ impl Fullness {
     /// `used` bytes of a limit of `room`, now. Whether textures are to go beside the card.
     fn step(&mut self, [used, room]: [u64; 2], now: Instant) -> bool {
         let (roomy, roomy_lasts) = roomy_for(room);
-        let (turns, lasts) = if self.over { (used.saturating_add(roomy) <= room, roomy_lasts) } else { (used > room, LASTS) };
+        let enter_lasts = if (room > 0 && room <= ROOM_4GB) || used > room.saturating_add(URGENT_OVER) {
+            LASTS_URGENT
+        } else {
+            LASTS
+        };
+        let (turns, lasts) = if self.over { (used.saturating_add(roomy) <= room, roomy_lasts) } else { (used > room, enter_lasts) };
         if !turns {
             self.since = None;
         } else if now.saturating_duration_since(*self.since.get_or_insert(now)) >= lasts {
@@ -224,5 +234,25 @@ mod tests {
         // 32 GB PC keeps strict 2 GiB physical floor.
         assert!(!ordinary_fits(32 * GIB, 1500 * MIB, 18 * GIB, 16 * MIB));
         assert!(ordinary_fits(32 * GIB, 3 * GIB, 18 * GIB, 16 * MIB));
+    }
+
+    #[test]
+    fn four_gb_or_severe_overshoot_engages_spill_in_one_second() {
+        const MIB: u64 = 1 << 20;
+        let begins = Instant::now();
+        // 4 GB card (`3,367 MiB` WDDM budget) engages L0 spill after 1 s instead of waiting 3 s.
+        let mut card4 = Fullness::default();
+        assert!(!card4.step([3500 * MIB, 3367 * MIB], begins));
+        assert!(card4.step([3500 * MIB, 3367 * MIB], begins + Duration::from_secs(1)));
+
+        // Severe spawn overshoot (> +256 MiB) on 6 GB engages in 1 s, while mild +148 MiB still waits 3 s.
+        let mut severe = Fullness::default();
+        assert!(!severe.step([5500 * MIB, 5152 * MIB], begins));
+        assert!(severe.step([5500 * MIB, 5152 * MIB], begins + Duration::from_secs(1)));
+
+        let mut mild = Fullness::default();
+        assert!(!mild.step([5300 * MIB, 5152 * MIB], begins));
+        assert!(!mild.step([5300 * MIB, 5152 * MIB], begins + Duration::from_secs(2)));
+        assert!(mild.step([5300 * MIB, 5152 * MIB], begins + Duration::from_secs(3)));
     }
 }

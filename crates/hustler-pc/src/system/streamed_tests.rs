@@ -405,3 +405,24 @@ fn gate4_elastic_soft_shares_throttles_over_target_and_recovers_with_zero_hard_c
     }
     assert_eq!(cur, base);
 }
+
+#[test]
+fn gate4_4gb_budget_policy_calibrates_soft_shares_with_zero_hard_clamp() {
+    let title = 3_977 * MB as u64;
+    let asked = Some(2_176 * MB as u64);
+    let rtx3050_4gb = 3_962 * MB as u64;
+    let rtx4050_6gb = 5_920 * MB as u64;
+
+    let (soft4, hard4, elastic4) = resolve_budget_policy(title, asked, rtx3050_4gb, false);
+    assert_eq!(soft4, Some(SOFT_SHARES_BASE_4GB), "4 GB cards start soft SHARES at 1,536 MiB");
+    assert_eq!(hard4, title, "hard BUDGET stays native 3,977 MiB (0 refusals)");
+    assert!(!elastic4);
+    assert_eq!(soft_shares_floor(rtx3050_4gb), SOFT_SHARES_FLOOR_4GB);
+
+    // 6 GB remains 100% unchanged.
+    let (soft6, hard6, elastic6) = resolve_budget_policy(title, asked, rtx4050_6gb, false);
+    assert_eq!(soft6, asked);
+    assert_eq!(hard6, title);
+    assert!(!elastic6);
+    assert_eq!(soft_shares_floor(rtx4050_6gb), SOFT_SHARES_FLOOR_6GB);
+}

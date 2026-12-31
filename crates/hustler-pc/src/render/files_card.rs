@@ -72,6 +72,8 @@ const KEPT: Duration = Duration::from_secs(5);
 const MOVES: [(usize, u64); 2] = [(48, 8 << 20), (256, 48 << 20)];
 /// Moderated short-memory compaction batch for tight (`<= 6,800 MiB`) GPUs: prevents 18 GB churn & `making textures` stalls.
 const MOVES_SHORT_TIGHT: (usize, u64) = (96, 16 << 20);
+/// Faster over-budget drain batch on 4 GB (`< 5 GiB`) GPUs while `left < 0` so local heaps clear WDDM paging 2x faster.
+const MOVES_OVER_4GB: (usize, u64) = (192, 32 << 20);
 /// Minimum spares retained during soft `short` pressure on tight GPUs (only dropped to 0 on actual allocation failure `is_full()`).
 const SPARE_FLOOR_TIGHT: u64 = 16 << 20;
 /// A heap that is not empty after so long is used again, and left alone for a while.
@@ -1134,14 +1136,30 @@ impl Card {
                 continue;
             }
             let heap_sz = heap_bytes(kind);
-            if closing == 0
-                && let Some(from) = turns(limit::beside(), self.left.load(Relaxed), heap_sz, comfort)
+            let left = self.left.load(Relaxed);
+            let over = limit::beside() && left < 0;
+            if let Some(from) = turns(limit::beside(), left, heap_sz, comfort)
                 && (from || limit::ordinary_has(heap_sz))
-                && let Some(h) = heaps.iter_mut().flatten().filter(|h| h.beside == from && rested(h) && h.bytes == heap_sz).min_by_key(|h| self.turn_of(h))
             {
-                h.closing = Some(Instant::now());
-                priority.extend(h.of.values().map(|t| (t.clone(), MoveKind::Turn)));
-                continue;
+                let turn_cap = if !from && over && super::card::is_4gb() { 2 } else { 1 };
+                let mut turned = false;
+                while closing < turn_cap {
+                    let Some(h) = heaps
+                        .iter_mut()
+                        .flatten()
+                        .filter(|h| h.beside == from && rested(h) && h.bytes == heap_sz)
+                        .min_by_key(|h| self.turn_of(h, over))
+                    else {
+                        break;
+                    };
+                    h.closing = Some(Instant::now());
+                    closing += 1;
+                    turned = true;
+                    priority.extend(h.of.values().map(|t| (t.clone(), MoveKind::Turn)));
+                }
+                if turned {
+                    continue;
+                }
             }
             let full = self.full.load(Relaxed);
             let (min_free, max_closing, max_used_quarters) = compact_policy(tight, short, full, heap_sz, all);
@@ -1239,8 +1257,13 @@ impl Card {
         }
     }
 
-    /// Heap selection key for beside<->local turns: coldest local heap leaves first; hottest beside heap returns first.
-    fn turn_of(&self, h: &Heap) -> u64 {
+    /// Heap selection key for beside<->local turns.
+    /// While actively over budget (`over && !h.beside`), always drain the lightest local heap (`h.used`) first so
+    /// whole heaps return to Windows immediately instead of trapping free holes behind hot textures.
+    fn turn_of(&self, h: &Heap, over: bool) -> u64 {
+        if over && !h.beside {
+            return h.used;
+        }
         match (self.by_heat.load(Relaxed), h.beside) {
             (false, _) => h.used,
             (true, false) => h.reads,
@@ -1250,6 +1273,8 @@ impl Card {
 
     /// Recomputes heap read-heat and schedules anti-ping-pong `files_heat::exchange` swaps whenever textures
     /// are spilling beside the card (`0` work on cards with headroom).
+    /// Pauses individual heat swaps while `left < 0` so emergency over-budget draining evacuates whole heaps
+    /// cleanly instead of punching Swiss-cheese free holes across local VRAM heaps.
     fn weigh(&self) {
         let left = self.left.load(Relaxed);
         let needed = self.memory_beside().0 > 0 || (limit::beside() && left < 0);
@@ -1263,6 +1288,9 @@ impl Card {
                 }
                 return;
             }
+            if left < 0 {
+                lock(&self.swaps).clear();
+            }
             if at.is_some_and(|l| l.elapsed() < WEIGHED) {
                 return;
             }
@@ -1270,7 +1298,7 @@ impl Card {
         }
         let tight = super::card::is_tight();
         let comfort = if tight { COMFORT_TIGHT } else { COMFORT };
-        let swap = limit::beside() && left < comfort && self.moving().is_none() && lock(&self.swaps).is_empty();
+        let swap = limit::beside() && left >= 0 && left < comfort && self.moving().is_none() && lock(&self.swaps).is_empty();
         let now = self.began.elapsed().as_millis() as u64;
         let mut hot = 0u64;
         for kind in 0..HEAP.len() {
@@ -1370,7 +1398,14 @@ impl Card {
     /// Some of the textures that are to move (heap evacuations first, then heat-driven swaps).
     fn next_moves(&self) -> Vec<(Arc<Tex>, MoveKind)> {
         let short = self.is_short();
-        let (most, mut bytes) = if short && super::card::is_tight() { MOVES_SHORT_TIGHT } else { MOVES[usize::from(short)] };
+        let over_4gb = super::card::is_4gb() && limit::beside() && self.left.load(Relaxed) < 0;
+        let (most, mut bytes) = if over_4gb {
+            MOVES_OVER_4GB
+        } else if short && super::card::is_tight() {
+            MOVES_SHORT_TIGHT
+        } else {
+            MOVES[usize::from(short)]
+        };
         let (mut moves, mut swaps) = (lock(&self.moves), lock(&self.swaps));
         let mut some = Vec::new();
         for queue in [&mut *moves, &mut *swaps] {
@@ -2865,5 +2900,63 @@ mod tests {
         assert!(c.paces_new(), "in-world must defer tex.there() to paced worker");
         c.new_budget = None;
         assert!(!c.paces_new(), "LARP_PC_FILE_NEW_MS=0 must disable deferral");
+    }
+
+    /// Regression test (`v7.0.3`): while over budget (`left < 0`), `files_card` MUST pause `files_heat::exchange`
+    /// swaps and pick the lightest local heap (`h.used`) so whole heaps drain immediately without trapping free holes.
+    #[test]
+    fn over_budget_pauses_heat_swaps_and_drains_lightest_local_heap_first() {
+        let Some(gpu) = Gpu::get() else { return };
+        struct ResetBeside;
+        impl Drop for ResetBeside {
+            fn drop(&mut self) {
+                limit::set_beside(false);
+            }
+        }
+        let _guard = ResetBeside;
+        let card = Card::new(&gpu.device).expect("a card");
+        let heap_sz = heap_bytes(1);
+        card.by_heat.store(true, Relaxed);
+        limit::set_beside(true);
+        card.left.store(i64::MAX, Relaxed);
+        let k = described(3, 1024, 1024, 1, 11, 98);
+        let l = tiles::layout(&k).expect("layout");
+        // Fill local heap 0 mostly with cold (far-mip) textures, and local heap 1 with 1 hot texture (lightest heap).
+        let mut keep_cold = Vec::new();
+        while card.memory().0 < heap_sz * 2 {
+            let t = Tex::new(&card, &k, &l, 3); // cold mip 3
+            let _ = t.there().expect("local");
+            keep_cold.push(t);
+        }
+        // Create 1 extra local heap (heap 2) holding only one hottest (in_passes) texture -> high `reads`, tiny `used`.
+        let hot = Tex::new(&card, &k, &l, 0);
+        hot.in_passes.store(true, Relaxed);
+        let hot_made = hot.there().expect("hot local");
+        let hot_heap = hot_made.place.heap;
+        // Spill one hot texture beside the card so `weigh()` would normally schedule `heat::exchange`.
+        card.left.store(-1, Relaxed);
+        let hot_beside = Tex::new(&card, &k, &l, 0);
+        hot_beside.in_passes.store(true, Relaxed);
+        let beside_made = hot_beside.there().expect("beside");
+        assert!(lock(&card.heaps)[beside_made.place.kind][beside_made.place.heap].as_ref().unwrap().beside);
+        // Under over-budget (`left < 0`), `weigh()` must NOT queue heat swaps and `choose()` must close the lightest heap.
+        *lock(&card.weigh_at) = None;
+        card.weigh();
+        assert!(lock(&card.swaps).is_empty(), "heat exchange must pause while left < 0");
+        card.choose();
+        let heaps = lock(&card.heaps);
+        let lightest_idx = heaps[1]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| h.as_ref().filter(|h| !h.beside && h.used > 0).map(|h| (h.used, i)))
+            .min()
+            .unwrap()
+            .1;
+        assert!(heaps[1][lightest_idx].as_ref().unwrap().closing.is_some(), "expected lightest local heap {lightest_idx} (hot_heap={hot_heap}) to close first");
+        drop(heaps);
+        drop(keep_cold);
+        drop(hot_made);
+        drop(beside_made);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }
