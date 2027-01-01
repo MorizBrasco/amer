@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! The synthetic instructions of [`super::super::sites`](crate::emit::sites) as inline DXIL ray queries
 //! (`AllocateRayQuery`, `TraceRayInline`, `Proceed`, `CommittedStatus`), and the counting
 //! of the sites with a candidate body (diagnostics builds).

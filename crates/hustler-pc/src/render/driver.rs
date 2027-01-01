@@ -42,31 +42,85 @@ const FOLDERS: [&str; 5] = [r"NVIDIA\DXCache\", r"D3DSCache\", r"AMD\DxCache\", 
 /// Whether the driver keeps copies of its own is decided at every start; `0` and `1` decide it by hand.
 const OWN: &str = "LARP_PC_RENDER_DRIVER_CACHE";
 
+/// Whether this GPU/driver is an NVIDIA `616.x` driver (e.g., `32.0.16.1692` = `616.92`) known not to populate
+/// Windows' `D3DSCache` with finished pipeline code.
+///
+/// Under Windows Developer Mode, disabling `IMPLICIT_DRIVER_MANAGED` on `616.x` forces 70-243 ms recompiles
+/// on every launch and severe draw skipping. Drivers `>= 617.00` (e.g., `617.42`, `621.47`) and non-NVIDIA
+/// adapters return `false` and rely on the empirical [`Place::too_small_for`] check.
+fn nvidia_lacks_d3dscache(vendor: u32, driver: u64) -> bool {
+    if vendor != super::driver_profile::NVIDIA || driver == 0 {
+        return false;
+    }
+    let w2 = (driver >> 16) & 0xffff;
+    let w3 = driver & 0xffff;
+    w2 == 16 && w3 < 1700
+}
+
+fn decide_own_cache(
+    asked: Option<u8>,
+    vendor_driver: Option<(u32, u64)>,
+    kept_pipelines: usize,
+    mut says: impl FnMut(D3D12_SHADER_CACHE_CONTROL_FLAGS) -> bool,
+    wake_ok: impl FnOnce() -> bool,
+    place: impl FnOnce() -> Option<Place>,
+) -> &'static str {
+    if asked.is_some_and(|n| n > 0) {
+        return "stays on, as asked";
+    }
+    if asked.is_none() && vendor_driver.is_some_and(|(v, d)| nvidia_lacks_d3dscache(v, d)) {
+        return "stays on: this NVIDIA driver uses its own cache";
+    }
+    if !says(D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE) {
+        return "stays on";
+    }
+    // (Whether Windows has a file for it — and actually stored finished code in it — shows when something was compiled.)
+    if asked.is_some() || !wake_ok() {
+        return "is off";
+    }
+    match place() {
+        Some(p) if !p.too_small_for(kept_pipelines) => "is off",
+        Some(_) => {
+            if says(D3D12_SHADER_CACHE_CONTROL_FLAG_ENABLE) {
+                "stays on: Windows keeps too little for this driver"
+            } else {
+                "is off, and Windows keeps too little for this driver"
+            }
+        }
+        None => {
+            if says(D3D12_SHADER_CACHE_CONTROL_FLAG_ENABLE) {
+                "stays on: Windows keeps nothing for this driver"
+            } else {
+                "is off, and Windows keeps nothing for this driver"
+            }
+        }
+    }
+}
+
 /// Windows lets a program switch the driver's own copies off where the PC is set up for developers. They are of no use where Windows' file has the finished
 /// code ([`Place`]), and stay where it has not. What came of it, for the log.
 ///
-/// Drivers differ in that: 621.47 gives the finished code to Windows, 616.92 gives Windows nothing. With its own copies off as well, that one finished every
-/// pipeline of every start once more: 70 ms each, 3,000 of them. With them on, 3 ms.
+/// Drivers differ in that: 621.47 gives the finished code to Windows, 616.92 gives Windows nothing (yet Windows still maps a tiny empty `.dxcache` file).
+/// With its own copies off as well, that one finished every pipeline of every start once more: 70-243 ms each, 3,000+ of them. With them on, 3 ms.
 ///
 /// `IMPLICIT_D3D_CACHE_FOR_DRIVER` is never touched. It is Windows' file: with that switched off too nothing was ever finished on such a PC, though it was
 /// written down as finished, and every pipeline took 60 ms on average from disk instead of two to four.
-pub(super) fn its_own(device: &ID3D12Device) -> &'static str {
+pub(super) fn its_own(device: &ID3D12Device, kept_pipelines: usize) -> &'static str {
     let says = |flag| {
         // SAFETY: a plain call.
         device.cast::<ID3D12Device9>().and_then(|d| unsafe { d.ShaderCacheControl(D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED, flag) }).is_ok()
     };
     let asked = std::env::var(OWN).ok().and_then(|v| v.trim().parse::<u8>().ok());
-    if asked.is_some_and(|n| n > 0) {
-        return "stays on, as asked";
+    decide_own_cache(asked, super::card::vendor_and_driver(), kept_pipelines, says, || wake(device).is_ok(), || Place::among(&files()))
+}
+
+/// Whether Windows' `D3DSCache` holds finished pipeline code for `pipelines` compiled pipelines,
+/// making it safe to delete the driver's duplicate cache files via [`forget`].
+pub(super) fn windows_holds(names: &[String], pipelines: usize) -> bool {
+    if super::card::vendor_and_driver().is_some_and(|(v, d)| nvidia_lacks_d3dscache(v, d)) {
+        return false;
     }
-    if !says(D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE) {
-        return "stays on";
-    }
-    // (Whether Windows has a file for it shows when something was compiled.)
-    if asked.is_some() || wake(device).is_err() || Place::among(&files()).is_some() {
-        return "is off";
-    }
-    if says(D3D12_SHADER_CACHE_CONTROL_FLAG_ENABLE) { "stays on: Windows keeps nothing for this driver" } else { "is off, and Windows keeps nothing for this driver" }
+    Place::among(names).is_some_and(|p| !p.too_small_for(pipelines))
 }
 
 /// Tells the driver that nothing it has found out about the programs while they ran is of use any more. By that it compiles some of them again, on two
@@ -616,5 +670,66 @@ mod tests {
             );
         }
         assert_eq!(driver_thread_mask(Some("1"), || Some(0x07FF), |_| None), None);
+    }
+
+    #[test]
+    fn nvidia_616_and_empty_d3dscache_keep_driver_cache_enabled() {
+        let ver = |a: u64, b: u64, c: u64, d: u64| (a << 48) | (b << 32) | (c << 16) | d;
+        const NV: u32 = super::super::driver_profile::NVIDIA;
+        const AMD: u32 = 0x1002;
+        let v616_92 = ver(32, 0, 16, 1692);
+        let v617_42 = ver(32, 0, 16, 1742);
+        let v621_47 = ver(32, 0, 16, 2147);
+        let v576_80 = ver(32, 0, 15, 7680);
+
+        assert!(nvidia_lacks_d3dscache(NV, v616_92));
+        assert!(!nvidia_lacks_d3dscache(NV, v617_42));
+        assert!(!nvidia_lacks_d3dscache(NV, v621_47));
+        assert!(!nvidia_lacks_d3dscache(NV, v576_80));
+        assert!(!nvidia_lacks_d3dscache(NV, 0));
+        assert!(!nvidia_lacks_d3dscache(AMD, v616_92));
+
+        let tiny = || Some(Place { name: "abc".into(), made: 1, bytes: 64 << 10 });
+        let full = || Some(Place { name: "abc".into(), made: 1, bytes: 300 << 20 });
+
+        // 1. NVIDIA 616.92 under Dev Mode: stays on without even attempting DISABLE.
+        let mut calls = Vec::new();
+        let res = decide_own_cache(None, Some((NV, v616_92)), 111_447, |f| { calls.push(f); true }, || true, tiny);
+        assert_eq!(res, "stays on: this NVIDIA driver uses its own cache");
+        assert!(calls.is_empty());
+
+        // 2. Explicit LARP_PC_RENDER_DRIVER_CACHE=0 still overrides even on 616.92.
+        let mut calls = Vec::new();
+        let res = decide_own_cache(Some(0), Some((NV, v616_92)), 111_447, |f| { calls.push(f); true }, || true, tiny);
+        assert_eq!(res, "is off");
+        assert_eq!(calls, vec![D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE]);
+
+        // 3. Explicit LARP_PC_RENDER_DRIVER_CACHE=1 always stays on.
+        let res = decide_own_cache(Some(1), Some((NV, v617_42)), 111_447, |_| panic!("must not call"), || panic!("must not wake"), full);
+        assert_eq!(res, "stays on, as asked");
+
+        // 4. Dev Mode OFF (DISABLE refused): stays on identically on all drivers.
+        let res = decide_own_cache(None, Some((NV, v617_42)), 111_447, |_| false, || panic!("must not wake"), full);
+        assert_eq!(res, "stays on");
+
+        // 5. Dev Mode ON + NVIDIA 617.42 + populated D3DSCache: turns driver cache off to save RAM.
+        let mut calls = Vec::new();
+        let res = decide_own_cache(None, Some((NV, v617_42)), 111_447, |f| { calls.push(f); true }, || true, full);
+        assert_eq!(res, "is off");
+        assert_eq!(calls, vec![D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE]);
+
+        // 6. Dev Mode ON + any driver (e.g. 576.80 / 617.42 / AMD) with tiny/empty D3DSCache: re-enables driver cache!
+        for vd in [Some((NV, v576_80)), Some((NV, v617_42)), Some((AMD, v616_92))] {
+            let mut calls = Vec::new();
+            let res = decide_own_cache(None, vd, 111_447, |f| { calls.push(f); true }, || true, tiny);
+            assert_eq!(res, "stays on: Windows keeps too little for this driver");
+            assert_eq!(calls, vec![D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE, D3D12_SHADER_CACHE_CONTROL_FLAG_ENABLE]);
+        }
+
+        // 7. Dev Mode ON + no D3DSCache at all: re-enables driver cache.
+        let mut calls = Vec::new();
+        let res = decide_own_cache(None, Some((NV, v617_42)), 111_447, |f| { calls.push(f); true }, || true, || None);
+        assert_eq!(res, "stays on: Windows keeps nothing for this driver");
+        assert_eq!(calls, vec![D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE, D3D12_SHADER_CACHE_CONTROL_FLAG_ENABLE]);
     }
 }

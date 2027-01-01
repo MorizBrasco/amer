@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! Synthetic Wave64 compute programs adapted from LarpCity #6131. These exercise
 //! translation on a simulated Wave32 host without dispatching a divergent shader.
 

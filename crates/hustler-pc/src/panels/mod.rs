@@ -7,10 +7,12 @@
 //! panel anew when something on it has changed. The renderer asks with every picture what lies over it: a look at one number as long as nothing does.
 pub(crate) mod controls;
 mod figures;
+mod hud;
 mod load;
 mod menu;
 mod page;
 mod paint;
+mod sensors;
 pub(crate) mod waiting;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
@@ -261,7 +263,21 @@ fn leaves() -> Vec<Leaf> {
         }
         out
     };
-    let display = pick_keys(&["display_mode", "resolution", "output_size", "frame_rate", "vsync"]);
+    let display = pick_keys(&[
+        "display_mode",
+        "resolution",
+        "output_size",
+        "frame_rate",
+        "vsync",
+        "color_filter",
+        "color_filter_strength",
+        "filter_black_level",
+        "filter_vibrance",
+        "filter_contrast",
+        "filter_sharpen",
+        "exposure",
+        "gamma",
+    ]);
     let graphics = pick_keys(&[
         "texture_detail",
         "draw_scale",
@@ -272,6 +288,9 @@ fn leaves() -> Vec<Leaf> {
         "aim_vignette",
         "dark_edges",
         "heat_haze",
+        "film_grain",
+        "chromatic_aberration",
+        "lens_flares",
         "sun_shadow_sharpness",
         "first_person",
         "first_person_fov",
@@ -312,6 +331,7 @@ fn leaves() -> Vec<Leaf> {
 fn called(of: &Setting, choice: &str) -> String {
     match (of.target, choice) {
         (Target::UpscalerScale, "native") => "Native (DLAA)".into(),
+        (Target::ColorFilter, "Off") => "Original".into(),
         (_, "windowed") => "Windowed".into(),
         (_, "borderless") => "Borderless".into(),
         (_, "fullscreen") => "Fullscreen".into(),
@@ -491,7 +511,11 @@ impl Panels {
                 load.fill(&mut numbers, now);
             }
             let place = if settings::panel_left() { Place::Left } else { Place::Right };
-            self.painted[1] = self.paint(&numbers.page(all), settings::panel_scale(), place);
+            self.painted[1] = if all {
+                Some(self.paint_medium(&numbers, settings::panel_scale(), place))
+            } else {
+                self.paint(&numbers.page(false), settings::panel_scale(), place)
+            };
         }
         // Auto-hide F9 telemetry HUD while F10 settings menu is open (matched 1:1 with Classic).
         let panes: Vec<_> = if self.menu.is_some() {
@@ -504,7 +528,28 @@ impl Panels {
         ANY.store(any, Release);
     }
 
-    /// A panel for the picture as it is; `scale`: of the usual size of its text.
+    /// Paints the F9 Medium Telemetry HUD (Panel 65% + Shadow 40%), placing its card body
+    /// flush with the corner margin while letting the outer drop shadow bleed softly outward.
+    fn paint_medium(&self, numbers: &Figures, scale: f32, place: Place) -> Arc<Pane> {
+        let k = hud::hud_scale(self.picture, scale);
+        let (size, texels) = hud::paint_medium(numbers, self.picture, scale);
+        let free = [0, 1].map(|i| self.picture[i].saturating_sub(size[i]));
+        let margin = (18.0 * k).round() as u32;
+        let pad_l = (hud::SHADOW_PAD_L * k).round() as u32;
+        let pad_r = (hud::SHADOW_PAD_R * k).round() as u32;
+        let pad_t = (hud::SHADOW_PAD_T * k).round() as u32;
+        let at = match place {
+            Place::Middle => free.map(|n| n / 2),
+            Place::Left => [margin.saturating_sub(pad_l).min(free[0]), margin.saturating_sub(pad_t).min(free[1])],
+            Place::Right => [
+                free[0].saturating_sub(margin.saturating_sub(pad_r)),
+                margin.saturating_sub(pad_t).min(free[1]),
+            ],
+        };
+        Arc::new(Pane { at, size, texels })
+    }
+
+    /// A panel for the picture as it is; scale: of the usual size of its text.
     fn paint(&mut self, page: &Page, scale: f32, place: Place) -> Option<Arc<Pane>> {
         let [width, height] = self.picture.map(|n| n as f32);
         // F10 Pause Menu fills ~78% x 80% of the screen (identical to Classic F10); F9 keeps compact HUD sizing.

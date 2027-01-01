@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! Host ray queries in place of the console compiler's inlined structure walks.
 //!
 //! The title's trace programs are D3D12 inline ray tracing compiled for the console: each

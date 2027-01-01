@@ -354,16 +354,17 @@ fn gate4_6gb_budget_policy_separates_soft_target_from_hard_ceiling_zero_refusal_
     let rtx4050 = 5_920 * MB as u64;
 
     // Default (W4B): soft SHARES stays 2,176 MiB AND hard BUDGET stays native 3,977 MiB (0 refusal storm).
-    let (soft, hard, elastic_on) = resolve_budget_policy(title, asked_6gb, rtx4050, false);
-    assert_eq!(soft, Some(2_176 * MB as u64), "soft SHARES must stay 2,176 MiB, never silently inflated to 2,880 MiB");
-    assert_eq!(hard, title, "hard BUDGET must stay native 3,977 MiB by default to prevent 13M refusal storms");
-    assert!(!elastic_on);
+    let p_def = resolve_budget_policy(title, asked_6gb, None, rtx4050, None);
+    assert_eq!(p_def.soft_target, Some(2_176 * MB as u64), "soft SHARES must stay 2,176 MiB, never silently inflated to 2,880 MiB");
+    assert_eq!(p_def.hard_budget, title, "hard BUDGET must stay native 3,977 MiB by default to prevent 13M refusal storms");
+    assert!(!p_def.elastic_on);
 
     // Opt-in hard clamp (`LARP_AUTO_STREAM_BUDGET=1`): hard BUDGET = 2,880 MiB, soft SHARES STILL <= 2,176 MiB!
-    let (soft_opt, hard_opt, elastic_opt) = resolve_budget_policy(title, asked_6gb, rtx4050, true);
-    assert_eq!(soft_opt, Some(2_176 * MB as u64), "even opt-in auto_budget must NEVER raise soft SHARES above asked_target");
-    assert_eq!(hard_opt, 2_880 * MB as u64);
-    assert!(elastic_opt);
+    let p_opt = resolve_budget_policy(title, asked_6gb, None, rtx4050, Some(true));
+    assert_eq!(p_opt.soft_target, Some(2_176 * MB as u64), "even opt-in auto_budget must NEVER raise soft SHARES above asked_target");
+    assert_eq!(p_opt.hard_budget, 2_880 * MB as u64);
+    assert_eq!(p_opt.max_budget, title);
+    assert!(p_opt.elastic_on);
 
     // 10-minute city stress trace (18,000 frames): combined CPU+GPU working set swings 2.4..3.5 GiB.
     // Under default policy (hard = 3,977 MiB), budget refusals MUST be strictly 0.
@@ -371,7 +372,7 @@ fn gate4_6gb_budget_policy_separates_soft_target_from_hard_ceiling_zero_refusal_
     for frame in 0u64..18_000 {
         let wave = ((frame * 37) % 1_100) * MB as u64;
         let working_set = 2_400 * MB as u64 + wave; // 2,400..3,500 MiB
-        if working_set > hard {
+        if working_set > p_def.hard_budget {
             refusals += 1;
         }
     }
@@ -410,22 +411,98 @@ fn gate4_elastic_soft_shares_throttles_over_target_and_recovers_with_zero_hard_c
 }
 
 #[test]
-fn gate4_4gb_budget_policy_calibrates_soft_shares_with_zero_hard_clamp() {
+fn gate4_4gb_budget_policy_enables_2560_elastic_hard_cap_and_honors_explicit_override() {
     let title = 3_977 * MB as u64;
     let asked = Some(2_176 * MB as u64);
     let rtx3050_4gb = 3_962 * MB as u64;
     let rtx4050_6gb = 5_920 * MB as u64;
+    let rtx4060_8gb = 8_192 * MB as u64;
 
-    let (soft4, hard4, elastic4) = resolve_budget_policy(title, asked, rtx3050_4gb, false);
-    assert_eq!(soft4, Some(SOFT_SHARES_BASE_4GB), "4 GB cards start soft SHARES at 1,536 MiB");
-    assert_eq!(hard4, title, "hard BUDGET stays native 3,977 MiB (0 refusals)");
-    assert!(!elastic4);
+    // Guard against regression: 4 GB floor MUST always be strictly lower than 6 GB floor.
+    assert!(AUTO_FLOOR_4GB < AUTO_FLOOR_6GB, "4 GB hard floor must never be inverted above 6 GB");
+
+    // 4 GB default: soft SHARES = 1,536 MiB (floor 1,152), hard BUDGET = 2,560 MiB (elastic cap 2,816 MiB).
+    let p4 = resolve_budget_policy(title, asked, None, rtx3050_4gb, None);
+    assert_eq!(p4.soft_target, Some(SOFT_SHARES_BASE_4GB));
+    assert_eq!(p4.hard_budget, 2_560 * MB as u64);
+    assert_eq!(p4.max_budget, 2_816 * MB as u64);
+    assert!(p4.elastic_on);
     assert_eq!(soft_shares_floor(rtx3050_4gb), SOFT_SHARES_FLOOR_4GB);
 
-    // 6 GB remains 100% unchanged.
-    let (soft6, hard6, elastic6) = resolve_budget_policy(title, asked, rtx4050_6gb, false);
-    assert_eq!(soft6, asked);
-    assert_eq!(hard6, title);
-    assert!(!elastic6);
+    // 4 GB opt-out (`LARP_AUTO_STREAM_BUDGET=0`): restores native 3,977 MiB hard budget.
+    let p4_off = resolve_budget_policy(title, asked, None, rtx3050_4gb, Some(false));
+    assert_eq!(p4_off.soft_target, Some(SOFT_SHARES_BASE_4GB));
+    assert_eq!(p4_off.hard_budget, title);
+    assert!(!p4_off.elastic_on);
+
+    // Explicit `LARP_STREAM_BUDGET_MB=2048` on 4 GB is honored (clamped safely >= MIN_HARD_BUDGET).
+    let p4_exp = resolve_budget_policy(title, Some(2_048 * MB as u64), Some(2_048 * MB as u64), rtx3050_4gb, None);
+    assert_eq!(p4_exp.soft_target, Some(SOFT_SHARES_BASE_4GB));
+    assert_eq!(p4_exp.hard_budget, 2_048 * MB as u64);
+    assert_eq!(p4_exp.max_budget, 2_304 * MB as u64);
+    assert!(p4_exp.elastic_on);
+
+    // Dangerously low typo `LARP_STREAM_BUDGET_MB=1024` is safely clamped to MIN_HARD_BUDGET (1,792 MiB) & soft floor (1,152 MiB).
+    let p4_low = resolve_budget_policy(title, Some(1_024 * MB as u64), Some(1_024 * MB as u64), rtx3050_4gb, None);
+    assert_eq!(p4_low.hard_budget, MIN_HARD_BUDGET);
+    assert_eq!(p4_low.soft_target, Some(SOFT_SHARES_FLOOR_4GB));
+
+    // Explicit `LARP_STREAM_BUDGET_MB=4096` (>= title_budget) keeps native 3,977 MiB without clamping.
+    let p4_high = resolve_budget_policy(title, Some(4_096 * MB as u64), Some(4_096 * MB as u64), rtx3050_4gb, None);
+    assert_eq!(p4_high.hard_budget, title);
+    assert!(!p4_high.elastic_on);
+
+    // 6 GB and 8 GB default remain 100% untouched.
+    let p6 = resolve_budget_policy(title, asked, None, rtx4050_6gb, None);
+    assert_eq!(p6.soft_target, asked);
+    assert_eq!(p6.hard_budget, title);
+    assert!(!p6.elastic_on);
     assert_eq!(soft_shares_floor(rtx4050_6gb), SOFT_SHARES_FLOOR_6GB);
+
+    let p8 = resolve_budget_policy(title, Some(2_730 * MB as u64), None, rtx4060_8gb, None);
+    assert_eq!(p8.hard_budget, title);
+    assert!(!p8.elastic_on);
+}
+
+#[test]
+fn gate4_4gb_starvation_relief_valve_holds_on_mild_refusals_and_caps_at_2816() {
+    let base = AUTO_FLOOR_4GB; // 2,560 MiB
+    let max_cap = base + RELIEF_HEADROOM_4GB; // 2,816 MiB
+    let vram_target = 3_207 * MB as u64; // 3,367 - 160 MiB
+    let vram_over = 3_300 * MB as u64;
+
+    // Ordinary backpressure (< 64 refusals/frame) while VRAM > target MUST hold strictly at 2,560 MiB.
+    let (mut budget, mut storm) = (base, 0u32);
+    for _ in 0..100 {
+        (budget, storm) = elastic_next_with_relief(budget, base, max_cap, 2_550 * MB as u64, 30, 0, vram_over, vram_target, storm);
+    }
+    assert_eq!(budget, base, "mild refusals over VRAM target must not creep hard budget");
+    assert_eq!(storm, 0);
+
+    // Sustained refusal storm (>= 64/frame for 15 frames) opens +32 MiB relief step.
+    for _ in 0..(RELIEF_SUSTAINED_FRAMES - 1) {
+        (budget, storm) = elastic_next_with_relief(budget, base, max_cap, 2_550 * MB as u64, 80, 0, vram_over, vram_target, storm);
+    }
+    assert_eq!(budget, base);
+    (budget, storm) = elastic_next_with_relief(budget, base, max_cap, 2_550 * MB as u64, 80, 0, vram_over, vram_target, storm);
+    assert_eq!(budget, base + ELASTIC_STEP);
+    assert_eq!(storm, 0);
+
+    // Even under infinite refusal storm, 4 GB hard budget NEVER exceeds max_cap (2,816 MiB).
+    for _ in 0..500 {
+        (budget, storm) = elastic_next_with_relief(budget, base, max_cap, 2_800 * MB as u64, 500, 0, vram_over, vram_target, storm);
+    }
+    assert_eq!(budget, max_cap, "4 GB hard budget must stay capped well below 3+ GiB cliff");
+
+    // Once refusals stop and used drops, shrinks cleanly back to 2,560 MiB.
+    for _ in 0..20 {
+        (budget, storm) = elastic_next_with_relief(budget, base, max_cap, 2_400 * MB as u64, 0, 0, vram_over, vram_target, storm);
+    }
+    assert_eq!(budget, base);
+
+    // Env parser tri-state check.
+    assert_eq!(parse_auto_budget_override(None), None);
+    assert_eq!(parse_auto_budget_override(Some("auto")), None);
+    assert_eq!(parse_auto_budget_override(Some("1")), Some(true));
+    assert_eq!(parse_auto_budget_override(Some("off")), Some(false));
 }

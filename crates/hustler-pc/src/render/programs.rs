@@ -86,6 +86,8 @@ pub(crate) struct Program {
     pub(crate) sample_mask: u32,
     /// What Ray Reconstruction wants of it.
     pub(crate) behind: Option<Behind>,
+    /// Whether this pipeline's pixel stage is the Pause Map composite pass needing `ui_half` `cb128` scaling.
+    pub(crate) map_composite_cbuf: bool,
     /// In how many parts its dispatches run whose numbers of groups the card reads ([`super::parts`]).
     pub(super) parts: u32,
 }
@@ -247,10 +249,11 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let behind = Behind::of(of.compute, of.pixel);
+                let map_composite_cbuf = super::ui_half::is_map_composite_ps(of.pixel);
                 // (Without Ray Reconstruction it is as it always was.)
                 let output = crate::settings::output().map(|(w, h)| [w, h]);
                 let parts = if super::rr::on() { parts::of(of.compute, output) } else { 1 };
-                Some(Arc::new(Program { of, words: words.clone(), whole, quad: OnceLock::new(), samples, sample_mask, behind, parts }))
+                Some(Arc::new(Program { of, words: words.clone(), whole, quad: OnceLock::new(), samples, sample_mask, behind, map_composite_cbuf, parts }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);

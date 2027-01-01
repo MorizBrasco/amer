@@ -77,6 +77,15 @@ fn floor_ms() -> f64 {
     *FLOOR_MS.get_or_init(|| 1000.0 / f64::from(parse_floor_fps(std::env::var("LARP_GUARD_FLOOR_FPS").ok().as_deref())))
 }
 
+/// Never set a tighter frame-time floor than the player's own `frame_rate` cap
+/// (e.g. `frame_rate = 20` -> 50 ms must not trigger false LOD drops below 24 FPS).
+fn effective_floor_ms(base_floor_ms: f64, user_fps_cap: Option<u32>) -> f64 {
+    match user_fps_cap.filter(|&cap| cap > 0) {
+        Some(cap) => base_floor_ms.max(1000.0 / f64::from(cap)),
+        None => base_floor_ms,
+    }
+}
+
 struct GuardController {
     tier: usize,
     last_change: Option<Instant>,
@@ -143,9 +152,10 @@ pub(crate) fn tick_frame() -> bool {
     }
     let ema = crate::render::frames::frame_ms();
     let in_play = crate::render::frames::in_gameplay();
+    let floor = effective_floor_ms(floor_ms(), crate::render::frames::most());
     let mutex = CONTROLLER.get_or_init(|| Mutex::new(GuardController::new()));
     let mut ctrl = mutex.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(new_tier) = ctrl.update(ema, floor_ms(), in_play, Instant::now()) else {
+    let Some(new_tier) = ctrl.update(ema, floor, in_play, Instant::now()) else {
         return false;
     };
     let p = ctrl.profile();
@@ -196,5 +206,20 @@ mod tests {
         for t in TIERS {
             assert!(f64::from(t.lod) >= MIN_SAFE_LOD_SCALE);
         }
+    }
+
+    #[test]
+    fn effective_floor_respects_lower_user_fps_cap() {
+        let base = 1000.0 / 24.0;
+        assert!((effective_floor_ms(base, None) - base).abs() < 1e-6);
+        assert!((effective_floor_ms(base, Some(0)) - base).abs() < 1e-6);
+        assert!((effective_floor_ms(base, Some(60)) - base).abs() < 1e-6);
+        assert!((effective_floor_ms(base, Some(20)) - 50.0).abs() < 1e-6);
+        let mut c = GuardController::new();
+        let t0 = Instant::now();
+        // Steady 20 FPS cap (50 ms) must not tighten when user capped at 20 FPS.
+        assert_eq!(c.update(50.0, effective_floor_ms(base, Some(20)), true, t0), None);
+        // Real drop below 18 FPS (>55 ms) still tightens.
+        assert_eq!(c.update(60.0, effective_floor_ms(base, Some(20)), true, t0), Some(1));
     }
 }

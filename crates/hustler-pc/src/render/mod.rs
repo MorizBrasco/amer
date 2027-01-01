@@ -57,6 +57,7 @@ mod field;
 mod finished;
 mod given_back;
 mod governor;
+pub(crate) mod grade;
 pub(crate) mod files;
 mod files_card;
 mod files_heat;
@@ -188,6 +189,11 @@ pub(crate) fn card_memory() -> u64 {
 /// Active adapter description and dedicated VRAM bytes (for F9 hardware specs).
 pub(crate) fn card_description_and_memory() -> Option<(String, u64)> {
     card::get().map(|c| (c.name.clone(), c.memory))
+}
+
+/// Active adapter PCI vendor ID (`0x10DE` NVIDIA, `0x1002` AMD, `0x8086` Intel; `0` before init).
+pub(crate) fn card_vendor() -> u32 {
+    card::get().map_or(0, |c| c.vendor)
 }
 
 /// What the game has of the card's memory, and what Windows gives it.

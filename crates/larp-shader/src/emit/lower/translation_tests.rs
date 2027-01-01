@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! Instruction lowering checks using the image-load fixture's root constants and UAV sink.
 
 use super::int_image_load_tests::{

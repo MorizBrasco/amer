@@ -853,5 +853,83 @@ fn a_picture_that_waits_for_the_screen_never_goes_past_it() {
     assert!((1..=4).all(|n| [true, false].iter().all(|&past| presented(n, past) == (n, DXGI_PRESENT(0)))));
 }
 
+#[test]
+fn optical_grade_dewashes_scene_and_leaves_hud_untouched() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [16, 8];
+    const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let textures = Textures::new(&gpu.device).unwrap();
+    // Measured GTA 6 washed-out green-gray shadow floor RGB (10, 11, 10) on left half, midtone (128, 128, 128) on right half.
+    let scene = |x: u32, _: u32| if x < 8 { 0xff0a_0b0a } else { 0xff80_8080 };
+    // Opaque HUD strip on x == 12..16, transparent elsewhere.
+    let hud_pixel = 0xffc0_6030u32; // R=0x30, G=0x60, B=0xC0, A=0xFF
+    let over = |x: u32, _: u32| if x >= 12 { hud_pixel } else { 0 };
+    let under_tex = texture(&gpu, &textures, 0x9100, SIZE, 28, scene);
+    let over_tex = texture(&gpu, &textures, 0x9200, SIZE, 28, over);
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    let mut render = |g: grade::Params| unsafe {
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: SIZE[0].into(),
+            Height: SIZE[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let device: ID3D12Device10 = gpu.device.cast().unwrap();
+        let mut target: Option<ID3D12Resource> = None;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        device
+            .CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_RENDER_TARGET, None, None, None, &mut target)
+            .unwrap();
+        let target = target.unwrap();
+        let views: ID3D12DescriptorHeap = gpu
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+            .unwrap();
+        let view = views.GetCPUDescriptorHandleForHeapStart();
+        gpu.device.CreateRenderTargetView(&target, None, view);
+        let mut read = None;
+        gpu.run(|l| {
+            let lent = |t: &Tex| std::mem::transmute::<&ID3D12Resource, &'static ID3D12Resource>(&t.resource);
+            let laid = Laid {
+                under: Part { texture: lent(&under_tex), format: FORMAT, bright: false },
+                over: Some(Part { texture: lent(&over_tex), format: FORMAT, bright: false }),
+                white: 0.0,
+                place: output::place(SIZE, SIZE),
+                scaled: false,
+            };
+            pass.draw_with_grade(&gpu.device, l, 0, view, SIZE, FORMAT, &laid, g).unwrap();
+            barrier(l, &target, Use::Target, Use::CopiedFrom);
+            read = Some(read_back(&gpu.device, l, &target).unwrap());
+        });
+        let (bytes, rows) = read.unwrap();
+        Shot { size: SIZE, format: FORMAT, pitch: rows.RowPitch as usize, rows: mapped(&bytes).unwrap(), white: 0.0 }
+    };
+    let nextgen = grade::Params { active: true, preset: 8, strength: 1.0, black_level: 0.0, vibrance: 0.0, contrast: 0.0, sharpen: 0.0, exposure_mul: 1.0 };
+    let shot = render(nextgen);
+    // Washed-out shadow (10,11,10) is deepened toward true black without hard-crushing to 0.
+    let shadow = eight(at(&shot, 4, 4));
+    assert!(shadow[0] <= 7 && shadow[1] <= 7 && shadow[2] <= 7, "shadow should deepen: {shadow:?}");
+    assert!(shadow[0] >= 3 || shadow[1] >= 3 || shadow[2] >= 3, "shadow should not hard-crush: {shadow:?}");
+    // Midtone (128,128,128) must stay bright (never darkened!).
+    let mid = eight(at(&shot, 9, 4));
+    assert!(mid[0] >= 129 && mid[1] >= 129 && mid[2] >= 129, "Next-Gen midtone must stay bright: {mid:?}");
+    // Natural preset (5) also de-washes gently without darkening midtones.
+    let natural = grade::Params { preset: 5, ..nextgen };
+    let nat_shot = render(natural);
+    let nat_shadow = eight(at(&nat_shot, 4, 4));
+    let nat_mid = eight(at(&nat_shot, 9, 4));
+    assert!(nat_shadow[1] <= 9 && nat_shadow[1] >= 5, "Natural shadow should gently de-wash: {nat_shadow:?}");
+    assert!(nat_mid[0] >= 128 && nat_mid[1] >= 128 && nat_mid[2] >= 128, "Natural midtone must not darken: {nat_mid:?}");
+    // Opaque HUD pixel stays bit-identical (within 1 LSB).
+    assert!(near(eight(at(&shot, 14, 4)), eight(hud_pixel), 1), "HUD must remain untouched: {:x}", at(&shot, 14, 4));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 #[path = "framegen_tests.rs"]
 mod framegen;

@@ -1085,7 +1085,7 @@ impl Textures {
             0
         };
         let halved = (shape.width, shape.height) == super::ui_half::FULL
-            && super::ui_half::should_halve(&shape, own);
+            && super::ui_half::should_halve(&shape, own, object, address);
         match self.make_for(shape, object, address, own, halved) {
             Ok(mut t) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 // The entries of `by_hash::PROFILES`: per-shader optimization profiles (`OptProfile`),
 // keyed by the program's 16-hex BLAKE3 hash. This file is not in `crate::sources()`: each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).

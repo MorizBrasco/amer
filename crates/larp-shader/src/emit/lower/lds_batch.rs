@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! Coalesces barriers before runs of LDS accesses executed by a single 32-lane half of a
 //! console wave64 wavefront (`lds_batch::one_half`).
 //!

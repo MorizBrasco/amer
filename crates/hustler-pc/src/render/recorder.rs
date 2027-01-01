@@ -35,6 +35,7 @@ use super::kept::Kept;
 use super::clock;
 use super::crash;
 use super::decode::BufferView;
+use super::desc::Stage;
 use super::layouts::{Bound, Range, Tracker};
 use super::listing;
 use super::parts::{self, Parts};
@@ -2165,6 +2166,37 @@ impl Recorder {
         Some(found)
     }
 
+    /// Per-draw upload-ring copy of `cb128` (`b0.6`, 0x150 B) for the halved Pause Map composite
+    /// pixel shader (`ui_half`), with inverse screen-to-world X/Y columns (`reg 7..8`) scaled by 2.0.
+    /// Never mutates title memory or the shared `beside`/`kept` constant cache.
+    unsafe fn patched_map_composite_cbv(&mut self, n: usize, i: usize, entry: u32) -> Option<u64> {
+        // SAFETY: the caller's: a record the engine wrote, and bytes the card would read.
+        unsafe {
+            let record = self.cell(n, i, entry).record;
+            if record == 0 {
+                return None;
+            }
+            let (raw_addr, raw_size) = Views::constants_at(record)?;
+            let size = raw_size.min(65536);
+            if (size as usize) < super::ui_half::MAP_COMPOSITE_CBV_MIN_BYTES {
+                return None;
+            }
+            let address = self.r.space.title_address(raw_addr);
+            self.reach("a view of bytes", address, u64::from(size));
+            let (at, to) = self.room(u64::from(size), 256);
+            if !self.r.space.read(address, to.cast(), u64::from(size)) {
+                return None;
+            }
+            let slice = std::slice::from_raw_parts_mut(to.cast::<u8>(), size as usize);
+            super::ui_half::scale_map_composite_cbuf(slice);
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Relaxed) {
+                tracing::info!("PC renderer: ui_half map composite cb128 (b0.{entry}, {size:#x} B) scaled 2x (+0 MiB VRAM)");
+            }
+            Some(self.r.views.tables.va + at)
+        }
+    }
+
     /// `count` slots of the ring in a row.
     fn ring_slots(&mut self, count: u32) -> u32 {
         debug_assert!(count <= BLOCK);
@@ -2328,12 +2360,21 @@ impl Recorder {
                 self.set(list, n, param, Kind::Unordered, r.rays.pool());
             }
             for v in &stage.cbvs {
-                let va = match roots.table_at(v.slot) {
-                    Some(i) => match self.bytes_of(n, i, v.entry) {
-                        va if va % 256 == 0 => va,
-                        _ => self.beside(n, i, v.entry).map_or(0, |(va, _)| va),
-                    },
-                    None => 0,
+                let va = if matches!(stage.stage, Stage::Pixel | Stage::Quad)
+                    && self.targets_halved.0
+                    && self.program.as_ref().is_some_and(|(_, p)| p.map_composite_cbuf)
+                    && super::ui_half::is_map_composite_cbv(v.slot, v.entry)
+                    && let Some(patched) = roots.table_at(v.slot).and_then(|i| self.patched_map_composite_cbv(n, i, v.entry))
+                {
+                    patched
+                } else {
+                    match roots.table_at(v.slot) {
+                        Some(i) => match self.bytes_of(n, i, v.entry) {
+                            va if va % 256 == 0 => va,
+                            _ => self.beside(n, i, v.entry).map_or(0, |(va, _)| va),
+                        },
+                        None => 0,
+                    }
                 };
                 if va == 0 {
                     let c = roots.table_at(v.slot).map(|i| self.cell(n, i, v.entry)).filter(|c| c.record != 0);

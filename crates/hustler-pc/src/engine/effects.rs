@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! What the engine lays over the whole picture and the player can leave out: darker corners, darker edges, the shimmer over hot ground, and the blur
 //! of what is out of focus.
 //!
@@ -27,6 +29,9 @@ pub fn keep(effect: ScreenEffect, kept: bool) {
         ScreenEffect::HeatHaze => HAZE,
         ScreenEffect::DepthOfField => FOCUS,
         ScreenEffect::AimVignette => return,
+        ScreenEffect::FilmGrain => return super::screenfx::set(super::screenfx::Effect::FilmGrain, !kept),
+        ScreenEffect::ChromaticAberration => return super::screenfx::set(super::screenfx::Effect::ChromaticAberration, !kept),
+        ScreenEffect::LensFlares => return super::screenfx::set(super::screenfx::Effect::LensFlares, !kept),
     };
     WITHOUT[effect].store(!kept, Relaxed);
 }

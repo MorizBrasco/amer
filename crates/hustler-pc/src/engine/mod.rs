@@ -43,6 +43,7 @@ mod ranges;
 pub(crate) mod reflections;
 pub(crate) mod rt_tune;
 pub(crate) mod sceneguard;
+pub(crate) mod screenfx;
 mod script_rate;
 mod secondary_cull;
 mod shared_pages;
@@ -148,6 +149,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         order::install(base, hooks)?;
         pool::install(base);
         effects::install(base)?;
+        screenfx::install(crate::title::BUILD, base);
         sun_shadow::install(base)?;
         hair::install(base);
         first_person::install(base, hooks)?;

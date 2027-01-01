@@ -28,6 +28,12 @@ pub(super) struct Figures {
     pub(super) memory: Option<[u64; 2]>,
     /// Pipelines that are being made.
     pub(super) waiting: u64,
+    /// Universal hardware sensors (NVML / ADL / Afterburner / HWiNFO); `None` when unavailable.
+    pub(super) gpu_watt: Option<f32>,
+    pub(super) gpu_tgp: Option<f32>,
+    pub(super) gpu_temp: Option<f32>,
+    pub(super) gpu_clock_mhz: Option<u32>,
+    pub(super) cpu_temp: Option<f32>,
 }
 
 /// Columns of the graph.

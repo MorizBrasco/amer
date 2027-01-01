@@ -193,6 +193,11 @@ pub(crate) fn init(card: LUID) {
         return;
     }
     helper();
+    // Register load-time Ada DLL notification BEFORE `slInit` / `slSetD3DDevice` so `nvngx_dlssg.dll`
+    // and NVIDIA OTA `.bin` modules have both `ngx_mfg_gate` and `DLSSG.MultiFrameCountMax` patched
+    // before `sl.dlss_g.dll` queries and caches the card's max generated frames.
+    super::mfg::install_load_hook();
+    super::mfg::try_unlock_loaded_providers();
     if let Err(why) = load_and_init(card) {
         tracing::warn!(folder = %folder().display(), "Streamline: {why}; no frame generation and no Reflex");
         let _ = MISSING.set(why);
@@ -1213,5 +1218,101 @@ mod tests {
         assert_eq!(effective_most(0, false), super::super::mfg::effective_max_generated(1).clamp(1, 5));
         assert_eq!(effective_most(99, false), super::super::mfg::effective_max_generated(5).clamp(1, 5));
         assert!(effective_most(1, false) >= 1 && effective_most(1, false) <= 5);
+    }
+
+    #[test]
+    #[ignore = "requires live NVIDIA RTX 40 GPU + Streamline + nvngx_dlssg.dll without external winmm.dll"]
+    fn live_ada_builtin_mfg_unlocks_streamline_3x_to_6x() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::D3D12CreateDevice;
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
+            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6,
+        };
+
+        assert!(
+            std::env::var_os("LARP_PC_FG_HELPER").is_none(),
+            "test must run purely built-in without external LARP_PC_FG_HELPER"
+        );
+        // SAFETY: single-threaded ignored silicon test process.
+        unsafe {
+            std::env::set_var("LARP_PC_STREAMLINE", "1");
+            std::env::set_var("LARP_MFG_UNLOCKER", "1");
+        }
+        let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.expect("DXGI factory");
+        let mut chosen: Option<(IDXGIAdapter1, LUID, String)> = None;
+        for idx in 0..16 {
+            let Ok(adapter) = (unsafe {
+                factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+            }) else {
+                break;
+            };
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 && desc.VendorId == 0x10DE {
+                let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..len]);
+                chosen = Some((adapter, desc.AdapterLuid, name));
+                break;
+            }
+        }
+        let (adapter, luid, name) = chosen.expect("NVIDIA adapter");
+        eprintln!("[live_ada_mfg] adapter={name}");
+
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice");
+        let device = device.expect("device");
+
+        init(luid);
+        assert!(MISSING.get().is_none(), "Streamline init failed: {:?}", MISSING.get());
+        let native_queue = device_made(&device);
+        assert!(native_queue.is_some(), "device_made failed: {:?}", MISSING.get());
+        assert!(!super::super::mfg::external_loaded(), "external unlocker must not be loaded");
+        assert!(super::super::mfg::gate_patched(), "Gate #1 (ngx_mfg_gate) must be patched");
+        assert!(super::super::mfg::cap_gate_patched(), "Gate #2 (cap_mfg_gate) must be patched");
+
+        let functions = FUNCTIONS.get().expect("Streamline functions");
+        let viewport = abi::ViewportHandle::new(VIEWPORT);
+        let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
+        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        options.num_back_buffers = 4;
+        options.color_width = 1920;
+        options.color_height = 1080;
+        options.num_frames_to_generate = 1;
+
+        let mut state = abi::DlssgState::default();
+        let code = unsafe { (functions.dlssg_get_state)(&viewport, &mut state, &options) };
+        eprintln!(
+            "[live_ada_mfg] slDLSSGGetState code={code} ({}) num_frames_to_generate_max={}",
+            abi::result_name(code),
+            state.num_frames_to_generate_max
+        );
+        assert!(
+            code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM,
+            "slDLSSGGetState failed: {code}"
+        );
+        assert!(
+            state.num_frames_to_generate_max >= 3,
+            "expected Streamline native max >= 3 (4x+), got {}",
+            state.num_frames_to_generate_max
+        );
+
+        for gen_count in 1..=state.num_frames_to_generate_max {
+            options.num_frames_to_generate = gen_count;
+            let set_code = unsafe { (functions.dlssg_set_options)(&viewport, &options) };
+            eprintln!(
+                "[live_ada_mfg] slDLSSGSetOptions({}x / gen={gen_count}) -> code={set_code} ({})",
+                gen_count + 1,
+                abi::result_name(set_code)
+            );
+            assert!(
+                set_code == abi::RESULT_OK || set_code == abi::RESULT_WARN_OUT_OF_VRAM,
+                "slDLSSGSetOptions rejected {}x (gen={gen_count}): code={set_code} ({})",
+                gen_count + 1,
+                abi::result_name(set_code)
+            );
+        }
+        // Cleanly switch off before process exit.
+        options.mode = abi::DLSSG_OFF;
+        let _ = unsafe { (functions.dlssg_set_options)(&viewport, &options) };
     }
 }

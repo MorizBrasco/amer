@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! Rules for single programs, keyed by hash: what the general forms cannot give a program, and
 //! what in its console code justifies the exception. The title is never updated, so a program's
 //! code never changes and a rule here is for good. A rule belongs here when only that program

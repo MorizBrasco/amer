@@ -27,7 +27,7 @@ pub fn limit(most: Option<u32>) {
     MOST.store(most.unwrap_or(0), Relaxed);
 }
 
-pub(super) fn most() -> Option<u32> {
+pub(crate) fn most() -> Option<u32> {
     Some(MOST.load(Relaxed)).filter(|&n| n > 0)
 }
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! The queue that puts memory behind the card's addresses ([`Mapper`]).
 //!
 //! `UpdateTileMappings` is work of a queue, done some 0.1 ms after it was asked for. Nobody waits for it here: the processor writes through a
@@ -23,6 +25,45 @@ pub(super) struct Row {
     pub(super) to: u32,
     pub(super) from: u32,
     pub(super) tiles: u32,
+}
+
+/// One GPU-side buffer copy submitted on the mapper's copy queue before tile remapping.
+#[derive(Clone)]
+pub(super) struct CopyOp {
+    pub(super) dst: ID3D12Resource,
+    pub(super) dst_offset: u64,
+    pub(super) src: ID3D12Resource,
+    pub(super) src_offset: u64,
+    pub(super) bytes: u64,
+}
+
+/// Ring of copy command allocators/lists for background tile compaction on [`Mapper::queue`].
+struct Copier {
+    slots: [(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64); 4],
+    next: usize,
+}
+
+// SAFETY: accessed only behind `Mapper::copier` mutex.
+unsafe impl Send for Copier {}
+
+impl Copier {
+    fn new(device: &ID3D12Device) -> Result<Copier, String> {
+        let mut slots = Vec::with_capacity(4);
+        for _ in 0..4 {
+            // SAFETY: plain D3D12 copy allocator & closed copy list creation.
+            let pair = unsafe {
+                let alloc: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).map_err(err("a compaction copy allocator"))?;
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &alloc, None).map_err(err("a compaction copy list"))?;
+                list.Close().map_err(err("closing a compaction copy list"))?;
+                (alloc, list, 0u64)
+            };
+            slots.push(pair);
+        }
+        let slots: [(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64); 4] = slots.try_into().ok().expect("four slots");
+        Ok(Copier { slots, next: 0 })
+    }
 }
 
 /// So long others may come with the first, before the thread goes to the queue with them.
@@ -53,6 +94,8 @@ pub(crate) struct Mapper {
     some: Condvar,
     /// (One batch after the other, and the fence's values go up.)
     telling: Mutex<()>,
+    /// Lazy ring of copy lists for GPU-side tile compaction on [`Self::queue`].
+    copier: Mutex<Option<Copier>>,
     /// The last value the queue was asked for.
     told: AtomicU64,
     calls: AtomicU64,
@@ -99,6 +142,7 @@ impl Mapper {
             pending: Mutex::new(Pending { rows: Vec::new(), value: 1, asleep: false }),
             some: Condvar::new(),
             telling: Mutex::new(()),
+            copier: Mutex::new(None),
             told: AtomicU64::new(0),
             calls: AtomicU64::new(0),
             asked: AtomicU64::new(0),
@@ -135,9 +179,66 @@ impl Mapper {
         p.value - u64::from(p.rows.is_empty())
     }
 
+    /// Records and submits `ops` (`CopyBufferRegion`) on the mapper's copy queue in FIFO order, returning the fence value
+    /// signalled right after the copies complete.
+    pub(super) fn copy_tiles(&self, device: &ID3D12Device, ops: &[CopyOp]) -> Result<u64, String> {
+        if ops.is_empty() {
+            return Ok(self.done());
+        }
+        // Flush any pending tile mappings first under `telling` so fence values stay strictly monotonic.
+        let _one = self.telling.lock().unwrap_or_else(|e| e.into_inner());
+        self.tell_locked()?;
+        let mut guard = self.copier.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(Copier::new(device)?);
+        }
+        let copier = guard.as_mut().expect("just initialized");
+        let idx = copier.next;
+        let (alloc, list, prev_val) = &mut copier.slots[idx];
+        if *prev_val != 0 && self.done() < *prev_val {
+            self.wait_value(*prev_val);
+        }
+        // SAFETY: `prev_val` has completed on `self.queue`; resources in `ops` remain alive until the caller waits on the returned fence.
+        unsafe {
+            alloc.Reset().map_err(err("resetting compaction copy allocator"))?;
+            list.Reset(&*alloc, None).map_err(err("resetting compaction copy list"))?;
+            for op in ops {
+                list.CopyBufferRegion(&op.dst, op.dst_offset, &op.src, op.src_offset, op.bytes);
+            }
+            list.Close().map_err(err("closing compaction copy list"))?;
+            let raw: ID3D12CommandList = list.cast().map_err(err("casting compaction copy list"))?;
+            self.queue.ExecuteCommandLists(&[Some(raw)]);
+        }
+        let value = {
+            let mut p = self.pending();
+            let v = p.value;
+            p.value += 1;
+            v
+        };
+        // SAFETY: our queue and fence.
+        unsafe { self.queue.Signal(&self.fence, value) }.map_err(err("signalling compaction copy fence"))?;
+        self.told.store(value, Release);
+        *prev_val = value;
+        copier.next = (idx + 1) % copier.slots.len();
+        Ok(value)
+    }
+
+    /// Blocks the calling thread until the mapper's copy queue reaches `value`.
+    pub(super) fn wait_value(&self, value: u64) {
+        if value == 0 || self.done() >= value {
+            return;
+        }
+        // SAFETY: our fence; null event handle waits synchronously until `value` completes.
+        let _ = unsafe { self.fence.SetEventOnCompletion(value, Default::default()) };
+    }
+
     /// Tells the queue of what it does not know yet.
     pub(super) fn tell(&self) -> Result<(), String> {
         let _one = self.telling.lock().unwrap_or_else(|e| e.into_inner());
+        self.tell_locked()
+    }
+
+    fn tell_locked(&self) -> Result<(), String> {
         let (asked, value) = {
             let mut p = self.pending();
             if p.rows.is_empty() {

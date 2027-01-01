@@ -92,6 +92,20 @@ pub enum Target {
     /// Which top corner the F9 performance overlay sits in
     /// (`larp_gpu::overlay::ask_panel_side`): 0 left, 1 right.
     PanelSide,
+    /// Built-in optical color filter preset (`0` = Off, `5` = Natural, `8` = Next-Gen, `1..4,6..7` = cinematic).
+    ColorFilter,
+    /// Blend intensity for the active color filter (`0.25..=1.0`, default `1.0`).
+    FilterStrength,
+    /// Additional linear black-floor de-wash strength (`0.0..=1.0`, default `0.0`).
+    FilterBlackLevel,
+    /// Skin-protected color vibrance (`-0.20..=0.40`, default `0.0`).
+    FilterVibrance,
+    /// Filmic S-curve contrast (`-0.15..=0.25`, default `0.0`).
+    FilterContrast,
+    /// Edge-aware CAS-lite sharpening (`0.0..=0.50`, default `0.0`).
+    FilterSharpen,
+    /// Live scene exposure offset in EV (`-2.0..=2.0`, default `0.0`).
+    Exposure,
 }
 
 impl Target {
@@ -121,6 +135,11 @@ impl Target {
             Target::VSync | Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::PanelSide => Some("right"),
+            Target::ColorFilter => Some("Next-Gen"),
+            Target::FilterStrength => Some("100%"),
+            Target::FilterBlackLevel | Target::FilterVibrance | Target::FilterContrast => Some("0%"),
+            Target::FilterSharpen => Some("off"),
+            Target::Exposure => Some("0.0"),
         }
     }
 
@@ -150,7 +169,14 @@ impl Target {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
-            | Target::PanelSide => false,
+            | Target::PanelSide
+            | Target::ColorFilter
+            | Target::FilterStrength
+            | Target::FilterBlackLevel
+            | Target::FilterVibrance
+            | Target::FilterContrast
+            | Target::FilterSharpen
+            | Target::Exposure => false,
         }
     }
 }
@@ -170,6 +196,12 @@ pub enum ScreenEffect {
     /// Heat-haze shimmer distortion in `PS_EarlyComposite_HeatHaze_*` and
     /// `CS_*ApplyDiffusionInScattering_HeatHaze` (`larp_gpu::shader_cache`).
     HeatHaze,
+    /// Subtle camera film grain noise overlay (`postfx_noise`).
+    FilmGrain,
+    /// RGB lens color fringing near screen edges (`chrom_aberration_coeff`).
+    ChromaticAberration,
+    /// Bright camera lens flares and glare halos (`postfx_lens_flares_intensity`).
+    LensFlares,
 }
 
 impl ScreenEffect {
@@ -751,6 +783,155 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_HEAT_HAZE"),
     },
     Setting {
+        key: "film_grain",
+        page: Page::Picture,
+        label: "Film grain",
+        about: "Off: removes subtle camera film grain noise live.",
+        target: Target::ScreenEffect(ScreenEffect::FilmGrain),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FILM_GRAIN"),
+    },
+    Setting {
+        key: "chromatic_aberration",
+        page: Page::Picture,
+        label: "Chromatic aberration",
+        about: "Off: removes RGB color fringing near screen edges live.",
+        target: Target::ScreenEffect(ScreenEffect::ChromaticAberration),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_CHROMATIC_ABERRATION"),
+    },
+    Setting {
+        key: "lens_flares",
+        page: Page::Picture,
+        label: "Lens flares",
+        about: "Off: removes camera glare halos and lens flares live.",
+        target: Target::ScreenEffect(ScreenEffect::LensFlares),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_LENS_FLARES"),
+    },
+    Setting {
+        key: "color_filter",
+        page: Page::Picture,
+        label: "Color filter",
+        about: "Optical de-wash and color grading on the 3D scene only (HUD untouched).",
+        target: Target::ColorFilter,
+        choices: &[
+            c("Off", 0.0),
+            c("Natural", 5.0),
+            c("Next-Gen", 8.0),
+            c("Vice", 1.0),
+            c("Noir", 2.0),
+            c("Sunset", 3.0),
+            c("Bleach", 4.0),
+            c("Neon", 6.0),
+            c("Gold", 7.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_COLOR_FILTER"),
+    },
+    Setting {
+        key: "color_filter_strength",
+        page: Page::Picture,
+        label: "Filter strength",
+        about: "Blend intensity of the active color filter (25% to 100%).",
+        target: Target::FilterStrength,
+        choices: &[c("25%", 0.25), c("50%", 0.50), c("75%", 0.75), c("100%", 1.00)],
+        when: When::Now,
+        env: Some("LARP_FILTER_STRENGTH"),
+    },
+    Setting {
+        key: "filter_black_level",
+        page: Page::Picture,
+        label: "Black level",
+        about: "Extra smooth black-floor de-wash to deepen shadows without crushing.",
+        target: Target::FilterBlackLevel,
+        choices: &[c("0%", 0.0), c("25%", 0.25), c("50%", 0.50), c("75%", 0.75), c("100%", 1.00)],
+        when: When::Now,
+        env: Some("LARP_FILTER_BLACK_LEVEL"),
+    },
+    Setting {
+        key: "filter_vibrance",
+        page: Page::Picture,
+        label: "Vibrance",
+        about: "Skin-protected color vibrance (-20% to +40%) on the 3D scene only.",
+        target: Target::FilterVibrance,
+        choices: &[
+            c("-20%", -0.20),
+            c("-10%", -0.10),
+            c("0%", 0.0),
+            c("+10%", 0.10),
+            c("+20%", 0.20),
+            c("+30%", 0.30),
+            c("+40%", 0.40),
+        ],
+        when: When::Now,
+        env: Some("LARP_FILTER_VIBRANCE"),
+    },
+    Setting {
+        key: "filter_contrast",
+        page: Page::Picture,
+        label: "Contrast",
+        about: "Filmic S-curve contrast (-15% to +25%) with highlight protection.",
+        target: Target::FilterContrast,
+        choices: &[
+            c("-15%", -0.15),
+            c("-10%", -0.10),
+            c("-5%", -0.05),
+            c("0%", 0.0),
+            c("+5%", 0.05),
+            c("+10%", 0.10),
+            c("+15%", 0.15),
+            c("+20%", 0.20),
+            c("+25%", 0.25),
+        ],
+        when: When::Now,
+        env: Some("LARP_FILTER_CONTRAST"),
+    },
+    Setting {
+        key: "filter_sharpen",
+        page: Page::Picture,
+        label: "Filter sharpen",
+        about: "Lightweight edge-aware CAS-lite sharpening (off to 0.5) on 3D scene.",
+        target: Target::FilterSharpen,
+        choices: &[
+            c("off", 0.0),
+            c("0.1", 0.1),
+            c("0.2", 0.2),
+            c("0.3", 0.3),
+            c("0.4", 0.4),
+            c("0.5", 0.5),
+        ],
+        when: When::Now,
+        env: Some("LARP_FILTER_SHARPEN"),
+    },
+    Setting {
+        key: "exposure",
+        page: Page::Picture,
+        label: "Exposure (EV)",
+        about: "Live scene brightness offset (-2.0 to +2.0 EV), HUD untouched.",
+        target: Target::Exposure,
+        choices: &[
+            c("-2.0", -2.0),
+            c("-1.5", -1.5),
+            c("-1.0", -1.0),
+            c("-0.75", -0.75),
+            c("-0.5", -0.5),
+            c("-0.25", -0.25),
+            c("0.0", 0.0),
+            c("+0.25", 0.25),
+            c("+0.5", 0.5),
+            c("+0.75", 0.75),
+            c("+1.0", 1.0),
+            c("+1.5", 1.5),
+            c("+2.0", 2.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_EXPOSURE"),
+    },
+    Setting {
         key: "draw_scale",
         page: Page::Picture,
         label: "Draw distance scale",
@@ -1110,7 +1291,7 @@ mod tests {
 
     #[test]
     fn the_screen_effects_keep_the_titles_look_unless_asked() {
-        let keys = ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"];
+        let keys = ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze", "film_grain", "chromatic_aberration", "lens_flares"];
         for key in keys {
             let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
             assert!(matches!(s.target, Target::ScreenEffect(_)), "{key}");

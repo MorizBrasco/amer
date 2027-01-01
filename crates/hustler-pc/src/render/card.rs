@@ -87,6 +87,7 @@ pub(super) struct Card {
     pub(super) name: String,
     pub(super) memory: u64,
     pub(super) vendor: u32,
+    pub(super) driver: u64,
     pub(super) blackwell: bool,
     /// (Kept, so that the samplers keep their places.)
     _samplers: Vec<ID3D12RootSignature>,
@@ -129,6 +130,11 @@ pub(crate) fn share_pool() -> bool {
 /// Whether the active graphics adapter is an NVIDIA GPU (`vendor == 0x10DE`).
 pub(crate) fn is_nvidias() -> bool {
     get().is_some_and(|c| c.vendor == driver_profile::NVIDIA)
+}
+
+/// Vendor ID and packed DXGI UMD driver version (`w0.w1.w2.w3`) of the active adapter.
+pub(super) fn vendor_and_driver() -> Option<(u32, u64)> {
+    get().map(|c| (c.vendor, c.driver))
 }
 
 /// So much of what Windows gives us is left free, or the card's memory is short.
@@ -422,6 +428,7 @@ pub(super) fn make() -> Result<(), String> {
             name,
             memory: said.DedicatedVideoMemory as u64,
             vendor: said.VendorId,
+            driver,
             blackwell,
             _samplers: samplers,
         });

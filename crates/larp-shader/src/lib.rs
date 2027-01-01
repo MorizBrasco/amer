@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! Xbox Series shaders to host shaders.
 //!
 //! An Xbox Series shader is a standard DXBC container ([`dxbc`]). Its `DXIL`

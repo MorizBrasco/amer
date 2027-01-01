@@ -95,6 +95,12 @@ fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
     if by_screen || text.eq_ignore_ascii_case("default") {
         return Some(None);
     }
+    let text = match of.target {
+        Target::ColorFilter if text.eq_ignore_ascii_case("original") => "Off",
+        Target::ColorFilter if text.eq_ignore_ascii_case("clean") => "Natural",
+        Target::ColorFilter if text.eq_ignore_ascii_case("nextgen") || text.eq_ignore_ascii_case("next_gen") => "Next-Gen",
+        _ => text,
+    };
     let by_text = of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text));
     let by_number = || text.parse::<f64>().ok().and_then(|n| of.choices.iter().position(|c| (c.value - n).abs() < 1e-4));
     by_text.or_else(by_number).map(Some)
@@ -324,6 +330,13 @@ fn tell(o: &Opt) {
         }
         Target::UpscalerScale => engine::upscaler::wants_part(value.map(|v| v as f32)),
         Target::RayReconstruction => crate::upscaler::wants_rays(value == Some(1.0)),
+        Target::ColorFilter => crate::render::grade::set_preset(value.map_or(8, |v| v.round().clamp(0.0, 8.0) as u32)),
+        Target::FilterStrength => crate::render::grade::set_strength(value.unwrap_or(1.0)),
+        Target::FilterBlackLevel => crate::render::grade::set_black_level(value.unwrap_or(0.0)),
+        Target::FilterVibrance => crate::render::grade::set_vibrance(value.unwrap_or(0.0)),
+        Target::FilterContrast => crate::render::grade::set_contrast(value.unwrap_or(0.0)),
+        Target::FilterSharpen => crate::render::grade::set_sharpen(value.unwrap_or(0.0)),
+        Target::Exposure => crate::render::grade::set_exposure(value.unwrap_or(0.0)),
         _ => {}
     }
 }
@@ -1040,10 +1053,10 @@ mod tests {
     #[test]
     fn a_file_of_the_program_before_brings_no_heap_of_warnings() {
         use before::Says::*;
-        let text = "exposure = 0.5\nhdr_peak_nits = default\nlive_drop_late = DEFAULT\nquality_preset = ultra\nf10_menu_style = dock_right\nreflex = boost\nexposur = 1\n";
+        let text = "field_of_view = 90\nhdr_peak_nits = default\nlive_drop_late = DEFAULT\nquality_preset = ultra\nf10_menu_style = dock_right\nreflex = boost\nexposur = 1\n";
         let file = file::File::parse(text);
         // (What has a key here and nothing behind it is named with the options.)
-        assert_eq!(not_yet(&file), ["exposure = 0.5", "f10_menu_style = dock_right"]);
+        assert_eq!(not_yet(&file), ["field_of_view = 90", "f10_menu_style = dock_right"]);
         let said: Vec<_> = file.entries().filter(|e| !SETTINGS.iter().any(|s| s.key == e.key)).map(|e| before::says(e.key, e.value)).collect();
         assert_eq!(said, [NotYet, Nothing, Nothing, Nothing, NotYet, Unknown]);
     }

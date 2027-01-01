@@ -122,8 +122,8 @@ pub(super) fn kept(
         n => Err(format!("another part of this process (an overlay? a mod?) had samplers before the game's, or had when they were compiled: {n} would be others")),
     });
     let compiled = compiled.map_err(say).ok();
-    if compiled.is_some() {
-        let off = driver::its_own(device);
+    if let Some(compiled) = &compiled {
+        let off = driver::its_own(device, compiled.len());
         tracing::info!(off, "PC renderer: compiled pipelines are kept in {}; the driver's own cache", folder.display());
     }
     match Drawn::open(folder) {

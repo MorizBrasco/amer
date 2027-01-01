@@ -10,6 +10,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
 
 use super::figures::Figures;
+use super::sensors::SensorHub;
 use crate::render;
 
 /// Time on all processors together: with this program, with nothing, and all there was.
@@ -44,6 +45,7 @@ impl Spent {
 pub(super) struct Load {
     spent: Option<(Instant, Spent)>,
     processor: Option<[f32; 2]>,
+    sensors: SensorHub,
 }
 
 impl Load {
@@ -64,10 +66,17 @@ impl Load {
         }
         figures.processor = self.processor;
         figures.memory = memory();
-        figures.card = render::card_busy();
+        let adapter_name = render::card_description_and_memory().map(|(n, _)| n).unwrap_or_default();
+        let tele = self.sensors.poll(render::card_vendor(), &adapter_name, now);
+        figures.card = render::card_busy().or(tele.gpu_util);
         figures.card_memory = render::card_memory_used();
         figures.waiting = render::pipelines_waiting();
         figures.specs = hardware_specs();
+        figures.gpu_watt = tele.gpu_watt;
+        figures.gpu_tgp = tele.gpu_tgp;
+        figures.gpu_temp = tele.gpu_temp;
+        figures.gpu_clock_mhz = tele.gpu_clock_mhz;
+        figures.cpu_temp = tele.cpu_temp;
     }
 }
 

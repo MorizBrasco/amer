@@ -423,10 +423,11 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
         }
         std::thread::sleep(LOOK);
     };
-    look(sheet.far());
+    let far = sheet.far();
+    look(far);
     let names = sheet.names();
-    // (Where Windows has nothing the finished code is in there.)
-    let freed = if Place::among(&names).is_some() { driver::forget(&names) } else { 0 };
+    // (Where Windows has nothing, or its file is too small to hold the compiled pipelines, the finished code is in the driver's cache.)
+    let freed = if driver::windows_holds(&names, far.looked as usize) { driver::forget(&names) } else { 0 };
     if freed > 0 {
         tracing::info!("PC renderer: {} MiB that the driver had kept of the same are deleted", freed >> 20);
     }

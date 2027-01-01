@@ -35,7 +35,7 @@ use super::slow::{self, On};
 use super::submit::lock;
 use super::textures::{Tex, Textures};
 use super::way::Ways;
-use super::{framegen, frames, pace, pictures, reflex, streamline, xefg};
+use super::{framegen, frames, grade, pace, pictures, reflex, streamline, xefg};
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
@@ -1212,7 +1212,7 @@ impl Pass {
         let parameters = [
             D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 8, ..Default::default() } },
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 16, ..Default::default() } },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
             // A panel's texels.
@@ -1344,9 +1344,26 @@ impl Pass {
         format: DXGI_FORMAT,
         laid: &Laid,
     ) -> Result<(), String> {
+        // SAFETY: forwarded from caller.
+        unsafe { self.draw_with_grade(device, list, n, target, size, format, laid, grade::snapshot()) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_with_grade(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList7,
+        n: u32,
+        target: D3D12_CPU_DESCRIPTOR_HANDLE,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        laid: &Laid,
+        g: grade::Params,
+    ) -> Result<(), String> {
         const COVERED: u32 = 1;
         const UNDER_IS_PLAIN: u32 = 2;
         const OVER_IS_PLAIN: u32 = 4;
+        const GRADE_ACTIVE: u32 = 8;
         let pipeline = self.pipeline(device, format, if laid.scaled { Draws::Scaled } else { Draws::Pictures })?;
         let slot = 2 * (n % SLOTS);
         // SAFETY: the caller's; the slots are this picture's alone.
@@ -1371,7 +1388,27 @@ impl Pass {
             }
             let Place { at: [left, top], size: [width, height] } = laid.place;
             let [x, y, w, h] = [left, top, width, height].map(|n| n as f32);
-            let constants = [slot, slot + 1, what, laid.white.to_bits(), w.to_bits(), h.to_bits(), x.to_bits(), y.to_bits()];
+            if g.active {
+                what |= GRADE_ACTIVE;
+            }
+            let constants = [
+                slot,
+                slot + 1,
+                what,
+                laid.white.to_bits(),
+                w.to_bits(),
+                h.to_bits(),
+                x.to_bits(),
+                y.to_bits(),
+                g.preset,
+                g.strength.to_bits(),
+                g.black_level.to_bits(),
+                g.vibrance.to_bits(),
+                g.contrast.to_bits(),
+                g.sharpen.to_bits(),
+                g.exposure_mul.to_bits(),
+                0u32,
+            ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetGraphicsRootSignature(&self.signature);
             list.SetPipelineState(&pipeline);

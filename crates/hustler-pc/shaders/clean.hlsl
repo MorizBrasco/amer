@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 // The picture, or how it moved, without what is no number: an upscaler spreads one such texel over its block and keeps it (src/render/dlss_inputs.rs).
 // From Tequila's crates/larp-gpu/src/dlss/sanitize.rs (GPL-3.0-or-later).
 //

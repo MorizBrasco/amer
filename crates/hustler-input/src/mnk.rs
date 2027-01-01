@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! Mouse and keyboard as a pad, from `bindings.ini` (`LARP_MNK_BINDINGS`,
 //! the file's path; unset or a file that does not read: off). Ported from
 //! Darner's `mnk.rs` (v2026.12.04.01): keys and mouse buttons press the
@@ -959,7 +961,7 @@ fn decode_bindings(file: &str) -> Decoded {
                 b.enabled = flag(input).ok_or_else(err)?;
                 return Ok(());
             }
-            if out.eq_ignore_ascii_case("Sensitivity") {
+            if out.eq_ignore_ascii_case("Sensitivity") || out.eq_ignore_ascii_case("StickSensitivity") {
                 b.sensitivity =
                     input.trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0).ok_or_else(err)?;
                 return Ok(());
@@ -1948,8 +1950,11 @@ impl AnalogTriggers {
                 // Never build up a hidden mouse squeeze behind a hold.
                 self.level[i] = 0.0;
             } else if mode == TriggerMode::Scripted {
-                let rate = if held[i] { 0.8 } else { -0.6 };
-                self.level[i] = (self.level[i] + rate * dt).clamp(0.0, 1.0);
+                // Direct LMB/RMB clicks must register immediately at 1.0 so digital
+                // scripted prompts (e.g. Sinfrontera Vault Borescope `[LMB] HOOK`, where
+                // `INPUT_SCRIPT_LT` and `INPUT_SCRIPT_RT` remain paired) never ignore
+                // quick clicks. Fine analog pressure remains available on `U`/`O` + trim.
+                self.level[i] = if held[i] { 1.0 } else { 0.0 };
             }
         }
     }
@@ -1963,8 +1968,12 @@ impl AnalogTriggers {
                 *trigger = trigger.max(p);
             }
         }
-        // Where keys set a pressure, presses are not counted one by one.
-        Sample { pad, retain_taps: retain_taps && self.mode == TriggerMode::Off }
+        // Only disable tap retention while an analog pressure hold (`U`/`O`) or manual
+        // right-stick modifier is active; plain clicks in scripted minigames keep
+        // `retain_taps` so fast clicks at 20-30 FPS are never dropped between frames.
+        let any_pressure = self.pressure.iter().any(Option::is_some);
+        let keep_taps = retain_taps && !any_pressure && !matches!(self.mode, TriggerMode::Manual(_));
+        Sample { pad, retain_taps: keep_taps }
     }
 }
 
@@ -2621,7 +2630,7 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         m.stick,
         gameplay_controls,
     );
-    Some(m.triggers.finish(pad, on_foot && !unlocked))
+    Some(m.triggers.finish(pad, (on_foot || analog) && !unlocked))
 }
 
 /// A frame has Shift, Ctrl and Alt by side only (`0xA0`..=`0xA5`).
@@ -3233,22 +3242,18 @@ mod tests {
     }
 
     #[test]
-    fn scripted_triggers_ramp_independently_and_limit_hitches() {
+    fn scripted_triggers_click_immediately_and_stay_independent() {
         let mut analog = AnalogTriggers::default();
         let at = Instant::now();
         let mut step = |ms, held| {
             analog.step(at + Duration::from_millis(ms), TriggerMode::Scripted, held, [None; 2]);
             analog.level
         };
-        assert_eq!(step(0, [true, true]), [0.0; 2]);
-        let [lt, rt] = step(100, [true, true]);
-        assert!((lt - 0.08).abs() < 1e-6 && lt == rt);
-        let [lt, rt] = step(1100, [true, false]);
-        assert!((lt - 0.16).abs() < 1e-6 && (rt - 0.02).abs() < 1e-6);
-        for n in 12..25 {
-            step(n * 100, [true, false]);
-        }
-        assert_eq!(step(2500, [true, false]), [1.0, 0.0]);
+        // Even a single-frame click at t=0 must reach 1.0 immediately (fixes Sinfrontera `[LMB] HOOK`).
+        assert_eq!(step(0, [true, true]), [1.0, 1.0]);
+        assert_eq!(step(16, [false, true]), [0.0, 1.0]);
+        assert_eq!(step(32, [true, false]), [1.0, 0.0]);
+        assert_eq!(step(48, [false, false]), [0.0, 0.0]);
     }
 
     fn trigger_sample(
@@ -3302,11 +3307,8 @@ mod tests {
         assert_eq!(press(60000, b"UO"), [0.5; 2]);
         assert_eq!(press(60008, b"O"), [0.0, 0.5]);
         assert_eq!(press(60016, &[]), [0.0; 2]);
-        for n in 1..=20 {
-            let [lt, rt] = press(60016 + n * 100, &[b'U', 2, 1]);
-            assert_eq!(lt, 0.5);
-            assert!((rt - (n as f32 * 0.08).min(1.0)).abs() < 1e-6);
-        }
+        // While `U` holds 0.5 analog LT, direct LMB press hits 1.0 RT immediately.
+        assert_eq!(press(60116, &[b'U', 2, 1]), [0.5, 1.0]);
         assert_eq!(press(62116, &[1]), [0.0, 1.0]);
         assert_eq!(press(62216, b"O"), [0.0, 0.5]);
         assert_eq!(press(62316, &[]), [0.0; 2]);
@@ -3398,7 +3400,8 @@ mod tests {
             let mut mouse = Mouse::default();
             let mut press = |ms, keys: &[u8]| {
                 let s = pressure_sample(&mut mouse, &b, at + Duration::from_millis(ms), seat, paired, true, keys);
-                assert_eq!(s.retain_taps, keys.is_empty() && !paired);
+                // Tap retention is only paused while analog pressure/manual stick keys are held.
+                assert_eq!(s.retain_taps, keys.is_empty());
                 [s.pad.left_trigger, s.pad.right_trigger]
             };
             assert_eq!(press(0, &[0xA4, b'U', b'O']), [0.5; 2]);
@@ -3609,11 +3612,16 @@ mod tests {
         assert_eq!(frame(false, 1300, &[2]), 1.0);
         // No frame without the focus, no WM_RBUTTONUP, same foreground window.
         assert_eq!(frame(true, 1308, &[]), 0.25);
-        assert!((frame(false, 1408, &[2]) - 0.08).abs() < 1e-6);
+        assert_eq!(frame(false, 1408, &[2]), 1.0);
+        // Analog trim pressure (`U` + `8`) also resets cleanly on focus loss.
+        assert_eq!(frame(false, 1500, b"U"), 0.5);
+        assert!((frame(false, 1600, b"U8") - 0.625).abs() < 1e-6);
+        assert_eq!(frame(true, 1608, &[]), 0.25);
+        assert_eq!(frame(false, 1700, b"U"), 0.5);
     }
 
     #[test]
-    fn scripted_mouse_release_decays_and_hands_back_each_trigger() {
+    fn scripted_mouse_release_hands_back_each_trigger() {
         use larp_core::pad::PadControl;
         for (lt, binding) in [(2, "Mouse2"), (5, "Mouse4")] {
             let b = parse(&format!(
@@ -3630,21 +3638,13 @@ mod tests {
                 (pad.left_trigger, pad.right_trigger)
             };
             let both = [lt, 1];
-            for ms in (0..1300).step_by(100) {
-                frame(ms, &both, true);
-            }
-            assert_eq!(frame(1300, &both, true), (1.0, 1.0));
-            let (left, right) = frame(1400, &[1], true);
-            assert!((left - 0.94).abs() < 1e-6);
-            assert_eq!(right, 1.0);
-            for ms in (1500..3000).step_by(100) {
-                frame(ms, &[1], true);
-            }
-            assert_eq!(frame(3000, &[1], true), (0.25, 1.0));
+            assert_eq!(frame(0, &both, true), (1.0, 1.0));
+            // Releasing LT immediately hands LT back to host pad (0.25) while RT stays 1.0.
+            assert_eq!(frame(100, &[1], true), (0.25, 1.0));
             // The drill ends while RT is held. Only a new press may fire.
-            assert_eq!(frame(3008, &[1], false), (0.25, 0.0));
-            assert_eq!(frame(3016, &[], false), (0.25, 0.0));
-            assert_eq!(frame(3024, &[1], false), (0.25, 1.0));
+            assert_eq!(frame(108, &[1], false), (0.25, 0.0));
+            assert_eq!(frame(116, &[], false), (0.25, 0.0));
+            assert_eq!(frame(124, &[1], false), (0.25, 1.0));
         }
     }
 
@@ -5001,5 +5001,13 @@ mod tests {
             GameplayControls::default(),
         );
         assert_eq!(off_aim_x.buttons & X, X);
+    }
+
+    #[test]
+    fn stick_sensitivity_alias_updates_sensitivity() {
+        let a = parse("StickSensitivity = 0.27\n").expect("StickSensitivity alias parses");
+        assert!((a.sensitivity - 0.27).abs() < 1e-6);
+        let b = parse("StickSensitivity = 0.27\nSensitivity = 0.09\n").expect("explicit Sensitivity overrides alias");
+        assert!((b.sensitivity - 0.09).abs() < 1e-6);
     }
 }

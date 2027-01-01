@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 // Same texels as clean.hlsl for equal colour and motion-vector areas.
 //   dxc -T cs_6_0 -E main -Fo clean_pair.dxil clean_pair.hlsl
 #include "clean.hlsli"

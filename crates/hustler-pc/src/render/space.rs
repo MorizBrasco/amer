@@ -40,7 +40,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -59,6 +59,8 @@ use crate::system::pieces;
 
 #[path = "space_turns.rs"]
 mod turns;
+#[path = "space_compact.rs"]
+mod compact;
 
 /// Title addresses lie below this, as all of a program's do. (The title's own heaps lie where Windows puts them: terabytes up.)
 pub(crate) const SPAN: u64 = 1 << 47;
@@ -126,11 +128,17 @@ struct Heap {
 struct Tiles {
     /// (Gone when nothing was in it for a while.)
     heap: Option<Heap>,
-    /// How many of its tiles are dealt out.
+    /// How many of its tiles are dealt out (including tiles currently retiring after compaction).
     used: u32,
     /// Segregated pool class (`true` for streamed pool addresses, `false` for static/engine addresses)
     /// so permanent static buffers never pin ephemeral streamed heaps.
     streamed: bool,
+    /// True while cold compaction is draining this heap (excluded from `Backing::free`).
+    draining: bool,
+    /// Bitmask of tiles currently waiting in `Backing::retiring` after being relocated elsewhere.
+    retiring_mask: u64,
+    /// Reverse map from physical tile index -> active granule `g` (empty for `Tiles::whole`).
+    granules: Vec<Option<u64>>,
     /// For each tile the places in the windows it was mapped to; some show another one by now. None for a heap that is somebody's as a whole:
     /// that stays for good.
     shows: Vec<Vec<Place>>,
@@ -138,10 +146,11 @@ struct Tiles {
 
 impl Tiles {
     fn whole(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, streamed: false, shows: Vec::new() }
+        Tiles { heap: Some(heap), used: 0, streamed: false, draining: false, retiring_mask: 0, granules: Vec::new(), shows: Vec::new() }
     }
     fn dealt(heap: Heap, heap_bytes: u64, streamed: bool) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, streamed, shows: vec![Vec::new(); (heap_bytes / GRANULE) as usize] }
+        let count = (heap_bytes / GRANULE) as usize;
+        Tiles { heap: Some(heap), used: 0, streamed, draining: false, retiring_mask: 0, granules: vec![None; count], shows: vec![Vec::new(); count] }
     }
     fn there(&self) -> &Heap {
         self.heap.as_ref().expect("a heap something lies in is there")
@@ -278,6 +287,43 @@ impl TilePool {
         self.len -= 1;
         Some((heap, tile))
     }
+
+    fn free_count_except(&self, excluded: u32) -> usize {
+        let own = self.masks.get(excluded as usize).map_or(0, |m| m.count_ones() as usize);
+        self.len.saturating_sub(own)
+    }
+
+    fn pop_fullest_except(&mut self, excluded: u32) -> Option<(u32, u32)> {
+        for bucket in 0..self.by_free.len() {
+            let Some(&heap) = self.by_free[bucket].iter().find(|&&h| h != excluded) else {
+                continue;
+            };
+            self.by_free[bucket].remove(&heap);
+            let old = self.masks[heap as usize];
+            let tile = old.trailing_zeros();
+            let next = old & !(1u64 << tile);
+            self.masks[heap as usize] = next;
+            if next != 0 {
+                self.by_free[bucket - 1].insert(heap);
+            }
+            self.len -= 1;
+            return Some((heap, tile));
+        }
+        None
+    }
+
+    fn restore_heap_tiles(&mut self, heap: u32, free_mask: u64) {
+        self.drop_heap(heap);
+        let mask = free_mask & self.full_mask;
+        if mask == 0 {
+            return;
+        }
+        self.ensure(heap);
+        let count = mask.count_ones() as usize;
+        self.masks[heap as usize] = mask;
+        self.by_free[count - 1].insert(heap);
+        self.len += count;
+    }
 }
 
 struct Backing {
@@ -305,6 +351,8 @@ struct Backing {
     left: HashMap<u64, u64>,
     /// Granules populated by [`Space::copy_for_now`] (not owned by a real buffer) that must be re-copied on reuse.
     copied: BTreeSet<u64>,
+    /// Source tiles relocated by cold compaction, kept pinned until `frame + FRAMES` AND `mapper.done() >= sent`.
+    retiring: VecDeque<(u64, u64, u32, u32)>,
     /// Tiles shared across non-overlapping render-graph buffer lifetimes (`space_turns.rs`).
     turns: turns::Turns,
 }
@@ -418,6 +466,9 @@ pub(crate) struct Space {
     parts: Box<[OnceLock<Box<Part>>]>,
     shown: Box<[OnceLock<Shown>]>,
     backing: Mutex<Backing>,
+    /// Guards CPU `read()`/`write()` against pointer swaps during compaction commit (read-shared on hot path, write-locked < 5 us on commit).
+    /// Lock ordering: always acquire `backing` BEFORE `io_lock`; `write()`/`read()` never acquire `backing` while holding `io_lock`.
+    io_lock: RwLock<()>,
     copied_granules: AtomicUsize,
     mapper: Arc<Mapper>,
     /// Somebody is in [`Space::work`], and is to look at the books.
@@ -434,6 +485,7 @@ pub(crate) struct Space {
     spare_heaps: usize,
     /// True when render-graph buffer turn-sharing (`space_turns.rs`) is active.
     takes_turns: AtomicBool,
+    compact: compact::State,
     pub(crate) counts: Counts,
 }
 
@@ -686,8 +738,10 @@ impl Space {
                 leaving: VecDeque::new(),
                 left: HashMap::new(),
                 copied: BTreeSet::new(),
+                retiring: VecDeque::new(),
                 turns: turns::Turns::default(),
             }),
+            io_lock: RwLock::new(()),
             copied_granules: AtomicUsize::new(0),
             mapper: Mapper::new(device)?,
             worker: AtomicBool::new(false),
@@ -699,6 +753,7 @@ impl Space {
             low_tiles: if tight { LOW_TIGHT } else { LOW },
             spare_heaps: if tight { SPARE_TIGHT } else { SPARE },
             takes_turns: AtomicBool::new(false),
+            compact: compact::State::default(),
             counts: Counts::default(),
         })
     }
@@ -1432,13 +1487,18 @@ impl Space {
                 self.copied_granules.store(b.copied.len(), Release);
                 let in_turns = b.turns.leaves(g);
                 if !in_turns {
-                    let heap = &mut b.heaps[tile.0 as usize];
-                    let cls = usize::from(heap.streamed);
-                    heap.used -= 1;
-                    if heap.used == 0 {
+                    let (cls, empty_now, draining) = {
+                        let heap = &mut b.heaps[tile.0 as usize];
+                        heap.granules[tile.1 as usize] = None;
+                        heap.used -= 1;
+                        (usize::from(heap.streamed), heap.used == 0, heap.draining)
+                    };
+                    if empty_now {
                         b.empty.push_back((now, tile.0, Instant::now()));
                     }
-                    b.free[cls].insert(tile);
+                    if !draining {
+                        b.free[cls].insert(tile);
+                    }
                 }
                 // Its old place in the window still shows the tile until the address is used again: nothing reads there.
                 self.set_granule(g, 0);
@@ -1453,6 +1513,7 @@ impl Space {
                 self.counts.given_back.fetch_add(GRANULE, Relaxed);
             }
         }
+        self.retire_compacted(&mut b, now);
         self.heaps_go(&mut b, now);
         if self.worker.load(Acquire) {
             let need_more = self.ahead_class(&b).is_some();
@@ -1503,17 +1564,25 @@ impl Space {
 
     /// One round of that; `wait`: until there is something to do. Whether there was.
     fn round(&self, wait: bool) -> Result<bool, String> {
-        let (gone, more) = {
+        let (gone, more, timed_out) = {
             let mut b = self.lock();
             loop {
                 let (gone, more) = (self.past(&mut b), self.ahead_class(&b));
                 if more.is_some() || !gone.is_empty() {
-                    break (gone, more);
+                    break (gone, more, false);
                 }
                 if !wait {
                     return Ok(false);
                 }
-                b = self.called.wait(b).unwrap_or_else(|e| e.into_inner());
+                if compact::enabled() {
+                    let (next, res) = self.called.wait_timeout(b, compact::POLL_INTERVAL).unwrap_or_else(|e| e.into_inner());
+                    b = next;
+                    if res.timed_out() {
+                        break (self.past(&mut b), self.ahead_class(&b), true);
+                    }
+                } else {
+                    b = self.called.wait(b).unwrap_or_else(|e| e.into_inner());
+                }
             }
         };
         self.let_heaps_go(gone);
@@ -1521,6 +1590,9 @@ impl Space {
             let heap = self.heap_of(self.heap_bytes, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?;
             self.counts.ahead.fetch_add(1, Relaxed);
             self.deal(&mut self.lock(), heap, streamed);
+        }
+        if wait && (timed_out || compact::enabled()) {
+            self.compact_background();
         }
         Ok(true)
     }
@@ -1552,11 +1624,16 @@ impl Space {
     }
 
     /// Heaps nothing was in for `kept_frames`, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for `spare_heaps`.
+    /// Heaps intentionally emptied by cold compaction (`draining`) bypass `kept_frames` (their tiles already passed the `FRAMES` + fence retire window)
+    /// and are released immediately whenever `free` stays at or above `low_tiles` (or recycled into `free` otherwise to avoid worker ping-pong).
     fn heaps_go(&self, b: &mut Backing, now: u64) {
         let (mut going, mut spared) = (Vec::new(), Vec::new());
-        while let Some(&(since, n, at)) = b.empty.front()
-            && (since + self.kept_frames <= now || card::is_done_with(at))
-        {
+        let worker_on = self.worker.load(Acquire);
+        while let Some(&(since, n, at)) = b.empty.front() {
+            let draining = b.heaps.get(n as usize).is_some_and(|t| t.draining);
+            if !draining && since + self.kept_frames > now && !card::is_done_with(at) {
+                break;
+            }
             b.empty.pop_front();
             let idle = |t: &Tiles| t.used == 0 && t.heap.is_some() && !t.shows.is_empty();
             // (Used again since: if it ran empty again, that is written down behind this one.)
@@ -1564,12 +1641,32 @@ impl Space {
                 continue;
             }
             let streamed = b.heaps[n as usize].streamed;
+            let cls = usize::from(streamed);
+            if draining {
+                let per_heap = (self.heap_bytes / GRANULE) as usize;
+                let min_free = if !worker_on {
+                    0
+                } else if crate::system::streamed::is_active() && !streamed {
+                    per_heap
+                } else {
+                    self.low_tiles
+                };
+                if b.free[cls].len() < min_free {
+                    // Recycle immediately into `free` instead of dropping and having `ahead_class` recreate a heap.
+                    b.heaps[n as usize].draining = false;
+                    b.free[cls].deal_heap(n);
+                    spared.push((now, n, Instant::now()));
+                    continue;
+                }
+                going.extend(self.nothing_leads_to(b, n));
+                continue;
+            }
             let spare_for = if crate::system::streamed::is_active() && !streamed {
                 self.spare_heaps.min(1)
             } else {
                 self.spare_heaps
             };
-            if b.heaps.iter().filter(|t| idle(t) && t.streamed == streamed).count() <= spare_for {
+            if b.heaps.iter().filter(|t| idle(t) && !t.draining && t.streamed == streamed).count() <= spare_for {
                 spared.push((now, n, Instant::now()));
                 continue;
             }
@@ -1647,6 +1744,7 @@ impl Space {
                     // (The fullest partially-used heaps first: sparse and empty heaps behind them drain completely.)
                     let tile = b.free[cls].pop_fullest().ok_or("no tile")?;
                     b.heaps[tile.0 as usize].used += 1;
+                    b.heaps[tile.0 as usize].granules[tile.1 as usize] = Some(g);
                     b.places.insert(g, tile);
                 }
                 runs.add(g / PER, 0, (g % PER) as u32, b.places[&g]);
@@ -1946,8 +2044,9 @@ impl Space {
         while done < len {
             let at = address + done;
             let n = (GRANULE - at % GRANULE).min(len - done);
+            let _io = self.io_lock.read().unwrap_or_else(|e| e.into_inner());
             let Some(from) = self.pointer(at) else { return false };
-            // SAFETY: inside one granule, which has memory; the caller's for the other side.
+            // SAFETY: inside one granule, which has memory and is pinned by `_io`; the caller's for the other side.
             unsafe { std::ptr::copy_nonoverlapping(from, to.add(done as usize), n as usize) };
             done += n;
         }
@@ -1964,23 +2063,33 @@ impl Space {
         while done < len {
             let at = address + done;
             let n = (GRANULE - at % GRANULE).min(len - done);
-            let to = match self.pointer(at) {
-                Some(to) => to,
-                // (It begins in the title's memory, and nobody asked for the rest of it there.)
-                None => {
-                    self.back(at, n)?;
-                    self.pointer(at).ok_or("a granule without memory")?
-                }
-            };
             // SAFETY: `n` bytes stay in the granule; the source is the caller's.
-            let from = unsafe { from.add(done as usize) };
-            // (Memory shown in place is its own source.)
-            if from != to {
-                // SAFETY: as above; what is not the same place does not overlap.
-                unsafe { std::ptr::copy_nonoverlapping(from, to, n as usize) };
-                if let Some(p) = self.part(at / STEP) {
-                    p.written[(at % STEP / GRANULE) as usize].fetch_add(1, Release);
+            let src = unsafe { from.add(done as usize) };
+            let mut wrote = false;
+            for attempt in 0..2 {
+                {
+                    let _io = self.io_lock.read().unwrap_or_else(|e| e.into_inner());
+                    if let Some(to) = self.pointer(at) {
+                        // (Memory shown in place is its own source.)
+                        if src != to {
+                            // SAFETY: as above; what is not the same place does not overlap, and `_io` pins `to`.
+                            unsafe { std::ptr::copy_nonoverlapping(src, to, n as usize) };
+                            if let Some(p) = self.part(at / STEP) {
+                                p.written[(at % STEP / GRANULE) as usize].fetch_add(1, Release);
+                            }
+                        }
+                        wrote = true;
+                        break;
+                    }
                 }
+                if attempt == 0 {
+                    // (It begins in the title's memory, and nobody asked for the rest of it there.)
+                    // Acquire `backing` outside `io_lock` to preserve strict lock ordering.
+                    self.back(at, n)?;
+                }
+            }
+            if !wrote {
+                return Err("a granule without memory".into());
             }
             done += n;
         }
@@ -2036,6 +2145,7 @@ impl Space {
                 format!("; the frames' data: {} MiB of the card's and {} MiB of ordinary memory{cached}", b.on_card >> 20, (b.len - b.on_card) >> 20)
             })
             + &self.turns_line()
+            + &self.compact_line()
             + "; "
             + &self.mapper.line()
     }

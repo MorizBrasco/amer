@@ -45,6 +45,11 @@ impl Turns {
         self.tiles[*self.of.get(&g)? as usize].who.iter().find(|(granule, _)| *granule == g).map(|(_, turn)| *turn)
     }
 
+    /// Returns true if granule `g` is currently backed by turn-sharing.
+    pub(super) fn contains(&self, g: u64) -> bool {
+        self.of.contains_key(&g)
+    }
+
     /// Removes granule `g` from its shared tile. Returns `false` if `g` was not in `Turns`.
     pub(super) fn leaves(&mut self, g: u64) -> bool {
         let Some(n) = self.of.remove(&g) else { return false };

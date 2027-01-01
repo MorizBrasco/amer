@@ -7,14 +7,19 @@
 //!
 //! Whatever the output, the title draws its interface (start screen, menus, HUD) and
 //! Pause Map into 3840x2160 targets (`own_memory` RGBA8 UI planes + `pool 0` / non-own
-//! BGRA8 Map RTs, RGBA8_SRGB menu RT, A8 mask, and D32S8 UI/Map depth buffers). On a
+//! BGRA8 Map RTs, RGBA8_SRGB menu RT, and D32S8 UI/Map depth buffers). On a
 //! `<= 1080p` output every second row and column is downsampled away; keeping the host
-//! copies at 1920x1080 saves ~238–270 MiB of physical VRAM (and eliminates the +96–128 MiB
+//! copies at 1920x1080 saves ~230–264 MiB of physical VRAM (and eliminates the +96–128 MiB
 //! Map-open spike on 4 GB GPUs) with identical 1:1 sharpness at `<= 1080p`.
 //!
+//! `A8_UNORM` (`fmt=65`, 8 MiB Pause Map fog-of-war alpha mask) is intentionally kept
+//! at native 4K so screen-space UV / texel sampling never stretches fog shadows 2x over
+//! the map.
+//!
 //! 1440p / 4K / ultrawide outputs and `>= 10 GB` cards stay at native 4K automatically.
-//! Opt out globally with `LARP_UI_HALF=0`, or opt out of pool/non-own 4K halving only
-//! with `LARP_UI_HALF_POOL=0`.
+//! Opt out globally with `LARP_UI_HALF=0`, opt out of pool/non-own 4K halving with
+//! `LARP_UI_HALF_POOL=0`, or opt out of Pause Map `BGRA8`+`D32S8` halving with
+//! `LARP_UI_HALF_MAP=0`.
 use std::sync::OnceLock;
 
 use super::textures::{DEPTH, Shape, TARGET, UNORDERED};
@@ -29,13 +34,27 @@ const TEX2D: u32 = 3;
 const RGBA8_UNORM: u32 = 28;
 /// `DXGI_FORMAT_R8G8B8A8_UNORM_SRGB`, render target (menu/UI target).
 const RGBA8_SRGB: u32 = 29;
-/// `DXGI_FORMAT_A8_UNORM`, render target (Pause Map mask).
-const A8_UNORM: u32 = 65;
 /// `DXGI_FORMAT_B8G8R8A8_UNORM`, render target / target+UAV (Pause Map pool 0 targets).
 const BGRA8_UNORM: u32 = 87;
 const TARGET_UNORDERED: u32 = TARGET | UNORDERED;
 /// `DXGI_FORMAT_R32G8X24_TYPELESS`, depth target only (UI & Pause Map depth+stencil).
 const DEPTH_FORMAT: u32 = 19;
+/// Max `pool 0` step span for the Pause Map depth target (`tex660`: `steps=[180..181]`, span 1).
+/// UI depth (`tex7`) spans `steps=[133..191]` (span 58); non-pool depth (`tex5`) has `None`.
+const MAP_DEPTH_MAX_STEP_SPAN: u32 = 4;
+
+/// Pixel shader hash of the Pause Map composite pass (`tex647`/`tex648`/`tex645` + blurred
+/// fog `tex558` -> `tex644`). It queries `GetDimensions(tex647)` (returning 1920x1080 when
+/// halved) and multiplies `(W*u, H*v)` by `cb128` (`b0.6`, 0x150 B) registers 7 and 8
+/// (inverse screen-to-world X/Y columns). Scaling those two columns by `2.0` restores exact
+/// 1:1 fog-of-war alignment with `+0 MiB` VRAM overhead.
+const MAP_COMPOSITE_PS: u64 = 0xa81ef4e3589ae3fa;
+const MAP_COMPOSITE_CBV_SLOT: u8 = 0;
+const MAP_COMPOSITE_CBV_ENTRY: u32 = 6;
+/// Byte range of `cb128` registers 7 and 8 (`2 * 16 = 32` bytes = 8 `f32` lanes).
+pub(crate) const MAP_COMPOSITE_CBV_MIN_BYTES: usize = 9 * 16;
+const MAP_COMPOSITE_XY_START: usize = 7 * 16;
+const MAP_COMPOSITE_XY_END: usize = 9 * 16;
 
 fn parse_env_bool(name: &str) -> Option<bool> {
     match std::env::var(name).ok().as_deref().map(str::trim) {
@@ -53,6 +72,11 @@ fn override_flag() -> Option<bool> {
 fn pool_override_flag() -> Option<bool> {
     static FLAG: OnceLock<Option<bool>> = OnceLock::new();
     *FLAG.get_or_init(|| parse_env_bool("LARP_UI_HALF_POOL"))
+}
+
+fn map_override_flag() -> Option<bool> {
+    static FLAG: OnceLock<Option<bool>> = OnceLock::new();
+    *FLAG.get_or_init(|| parse_env_bool("LARP_UI_HALF_MAP"))
 }
 
 fn eligible_for_card(shares: bool, flag: Option<bool>) -> bool {
@@ -74,6 +98,14 @@ fn pool_enabled_now() -> bool {
     pool_override_flag().unwrap_or(true)
 }
 
+fn map_enabled_now() -> bool {
+    map_override_flag().unwrap_or(true)
+}
+
+fn is_map_depth_span(pool_steps: Option<[u32; 2]>) -> bool {
+    pool_steps.is_some_and(|[first, last]| last >= first && last - first <= MAP_DEPTH_MAX_STEP_SPAN)
+}
+
 fn is_4k_2d_single(shape: &Shape) -> bool {
     shape.dimension == TEX2D
         && (shape.width, shape.height) == FULL
@@ -93,32 +125,54 @@ pub(crate) fn wanted(shape: &Shape, own_memory: bool, eligible: bool) -> bool {
         && (shape.flags & 7) == TARGET_UNORDERED
 }
 
-/// Whether a non-`own_memory` 4K UI / Pause Map colour target (`BGRA8` Map RTs,
-/// `RGBA8_SRGB` UI RT, `A8_UNORM` Map mask — verified 0 compute UAV writes and 0 copies)
-/// should be allocated at 1920x1080.
-pub(crate) fn pool_color_wanted(shape: &Shape, own_memory: bool, eligible: bool, pool_ok: bool) -> bool {
+/// Whether a non-`own_memory` 4K UI / Pause Map colour target (`RGBA8_SRGB` UI RT,
+/// and optionally `BGRA8` Pause Map RTs when `map_ok` is true) should be allocated at
+/// 1920x1080. `A8_UNORM` (Pause Map fog-of-war mask) is always excluded.
+pub(crate) fn pool_color_wanted(shape: &Shape, own_memory: bool, eligible: bool, pool_ok: bool, map_ok: bool) -> bool {
     if own_memory || !eligible || !pool_ok || !is_4k_2d_single(shape) {
         return false;
     }
     let flags = shape.flags & 7;
-    matches!(
-        (shape.format, flags),
-        (BGRA8_UNORM, TARGET | TARGET_UNORDERED) | (RGBA8_SRGB, TARGET) | (A8_UNORM, TARGET)
-    )
+    match (shape.format, flags) {
+        (RGBA8_SRGB, TARGET) => true,
+        (BGRA8_UNORM, TARGET | TARGET_UNORDERED) => map_ok,
+        _ => false,
+    }
 }
 
 /// Whether a title texture of `shape` is a 4K depth+stencil target (`D32S8`, `DEPTH` only,
 /// never UAV) that should be halved alongside the UI & Pause Map targets.
-pub(crate) fn depth_wanted(shape: &Shape, own_memory: bool, eligible: bool, pool_ok: bool) -> bool {
+/// When `map_ok` is false, short-window `pool 0` Map depth (`tex660`, `steps=[180..181]`)
+/// stays 4K so its dimensions always match the 4K `BGRA8` Pause Map RTVs.
+pub(crate) fn depth_wanted(
+    shape: &Shape,
+    own_memory: bool,
+    eligible: bool,
+    pool_ok: bool,
+    map_ok: bool,
+    pool_steps: Option<[u32; 2]>,
+) -> bool {
     (own_memory || pool_ok)
         && eligible
         && is_4k_2d_single(shape)
         && shape.format == DEPTH_FORMAT
         && (shape.flags & 7) == DEPTH
+        && (map_ok || !is_map_depth_span(pool_steps))
+}
+
+/// Looks up the `pool 0` step window for `(object, address)` if present.
+fn pool_steps_of(object: usize, address: u64) -> Option<[u32; 2]> {
+    if object < 0x1_0000 || address == 0 {
+        return None;
+    }
+    crate::engine::pool::all().iter().find_map(|pool| {
+        let it = pool.at(address).filter(|it| it.object == object)?;
+        (it.steps[0] <= it.steps[1]).then_some(it.steps)
+    })
 }
 
 /// Runtime check for whether `shape` (`own_memory`) should be allocated at 1920x1080.
-pub(crate) fn should_halve(shape: &Shape, own_memory: bool) -> bool {
+pub(crate) fn should_halve(shape: &Shape, own_memory: bool, object: usize, address: u64) -> bool {
     if (shape.width, shape.height) != FULL {
         return false;
     }
@@ -127,9 +181,17 @@ pub(crate) fn should_halve(shape: &Shape, own_memory: bool) -> bool {
         return false;
     }
     let pool_ok = pool_enabled_now();
+    let map_ok = map_enabled_now();
     wanted(shape, own_memory, eligible)
-        || pool_color_wanted(shape, own_memory, eligible, pool_ok)
-        || depth_wanted(shape, own_memory, eligible, pool_ok)
+        || pool_color_wanted(shape, own_memory, eligible, pool_ok, map_ok)
+        || depth_wanted(
+            shape,
+            own_memory,
+            eligible,
+            pool_ok,
+            map_ok,
+            if !map_ok && !own_memory && shape.format == DEPTH_FORMAT { pool_steps_of(object, address) } else { None },
+        )
 }
 
 /// Whether the current draw's viewport and scissor must be halved for `ui_half`.
@@ -162,6 +224,32 @@ pub(crate) fn scissor([left, top, right, bottom]: [i32; 4]) -> [i32; 4] {
     [left.div_euclid(2), top.div_euclid(2), (right + 1).div_euclid(2), (bottom + 1).div_euclid(2)]
 }
 
+/// Whether `pixel` is the Pause Map composite shader whose `cb128` inverse-screen columns
+/// need `2.0` compensation when the 4K Map targets are halved to 1920x1080.
+#[inline]
+pub(crate) const fn is_map_composite_ps(pixel: Option<u64>) -> bool {
+    matches!(pixel, Some(MAP_COMPOSITE_PS))
+}
+
+/// Whether table CBV `(slot, entry)` is `cb128` (`b0.6`) of the Pause Map composite shader.
+#[inline]
+pub(crate) const fn is_map_composite_cbv(slot: u8, entry: u32) -> bool {
+    slot == MAP_COMPOSITE_CBV_SLOT && entry == MAP_COMPOSITE_CBV_ENTRY
+}
+
+/// Scales `cb128` registers 7 and 8 (`+0x70..+0x90`, 8 little-endian `f32` lanes) by `2.0`
+/// in place so `GetDimensions(1920x1080) * uv * (2 * col)` matches `GetDimensions(3840x2160) * uv * col`.
+pub(crate) fn scale_map_composite_cbuf(bytes: &mut [u8]) -> bool {
+    if bytes.len() < MAP_COMPOSITE_XY_END {
+        return false;
+    }
+    for lane in bytes[MAP_COMPOSITE_XY_START..MAP_COMPOSITE_XY_END].chunks_exact_mut(4) {
+        let v = f32::from_le_bytes([lane[0], lane[1], lane[2], lane[3]]);
+        lane.copy_from_slice(&(v * 2.0).to_le_bytes());
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,32 +275,42 @@ mod tests {
 
     #[test]
     fn pool_4k_map_and_ui_targets_match_strictly() {
-        // Pause Map BGRA8 RTs (TARGET and TARGET|UNORDERED).
-        assert!(pool_color_wanted(&shape(3840, 2160, BGRA8_UNORM, TARGET, 1), false, true, true));
-        assert!(pool_color_wanted(&shape(3840, 2160, BGRA8_UNORM, TARGET_UNORDERED, 1), false, true, true));
-        // UI RGBA8_SRGB and Map A8_UNORM mask (TARGET only).
-        assert!(pool_color_wanted(&shape(3840, 2160, RGBA8_SRGB, TARGET, 1), false, true, true));
-        assert!(pool_color_wanted(&shape(3840, 2160, A8_UNORM, TARGET, 1), false, true, true));
+        // Pause Map BGRA8 RTs (TARGET and TARGET|UNORDERED) require map_ok.
+        assert!(pool_color_wanted(&shape(3840, 2160, BGRA8_UNORM, TARGET, 1), false, true, true, true));
+        assert!(pool_color_wanted(&shape(3840, 2160, BGRA8_UNORM, TARGET_UNORDERED, 1), false, true, true, true));
+        assert!(!pool_color_wanted(&shape(3840, 2160, BGRA8_UNORM, TARGET, 1), false, true, true, false));
+        assert!(!pool_color_wanted(&shape(3840, 2160, BGRA8_UNORM, TARGET_UNORDERED, 1), false, true, true, false));
+        // UI RGBA8_SRGB (TARGET only) stays halved even when map_ok is false.
+        assert!(pool_color_wanted(&shape(3840, 2160, RGBA8_SRGB, TARGET, 1), false, true, true, true));
+        assert!(pool_color_wanted(&shape(3840, 2160, RGBA8_SRGB, TARGET, 1), false, true, true, false));
+        // Pause Map A8_UNORM (fmt=65) fog-of-war mask is NEVER halved (prevents 2x stretched fog shadows).
+        assert!(!pool_color_wanted(&shape(3840, 2160, 65, TARGET, 1), false, true, true, true));
         // Opt-out / ineligible / own_memory.
-        assert!(!pool_color_wanted(&shape(3840, 2160, BGRA8_UNORM, TARGET, 1), false, true, false));
-        assert!(!pool_color_wanted(&shape(3840, 2160, BGRA8_UNORM, TARGET, 1), false, false, true));
-        assert!(!pool_color_wanted(&shape(3840, 2160, BGRA8_UNORM, TARGET, 1), true, true, true));
+        assert!(!pool_color_wanted(&shape(3840, 2160, BGRA8_UNORM, TARGET, 1), false, true, false, true));
+        assert!(!pool_color_wanted(&shape(3840, 2160, BGRA8_UNORM, TARGET, 1), false, false, true, true));
+        assert!(!pool_color_wanted(&shape(3840, 2160, BGRA8_UNORM, TARGET, 1), true, true, true, true));
         // Never touch unverified HDR/composite pool formats (fmt 24 R10G10B10A2, fmt 26 R11G11B10F) or UAV-only.
-        assert!(!pool_color_wanted(&shape(3840, 2160, 24, TARGET_UNORDERED, 1), false, true, true));
-        assert!(!pool_color_wanted(&shape(3840, 2160, 26, TARGET, 1), false, true, true));
-        assert!(!pool_color_wanted(&shape(3840, 2160, BGRA8_UNORM, UNORDERED, 1), false, true, true));
-        assert!(!pool_color_wanted(&shape(3840, 2160, RGBA8_SRGB, TARGET_UNORDERED, 1), false, true, true));
-        assert!(!pool_color_wanted(&shape(1920, 1080, BGRA8_UNORM, TARGET, 1), false, true, true));
+        assert!(!pool_color_wanted(&shape(3840, 2160, 24, TARGET_UNORDERED, 1), false, true, true, true));
+        assert!(!pool_color_wanted(&shape(3840, 2160, 26, TARGET, 1), false, true, true, true));
+        assert!(!pool_color_wanted(&shape(3840, 2160, BGRA8_UNORM, UNORDERED, 1), false, true, true, true));
+        assert!(!pool_color_wanted(&shape(3840, 2160, RGBA8_SRGB, TARGET_UNORDERED, 1), false, true, true, true));
+        assert!(!pool_color_wanted(&shape(1920, 1080, BGRA8_UNORM, TARGET, 1), false, true, true, true));
     }
 
     #[test]
     fn depth_target_matches_own_and_pool_when_enabled() {
         let ds = shape(3840, 2160, DEPTH_FORMAT, DEPTH, 1);
-        assert!(depth_wanted(&ds, true, true, false));
-        assert!(!depth_wanted(&ds, false, true, false));
-        assert!(depth_wanted(&ds, false, true, true));
-        assert!(!depth_wanted(&ds, false, false, true));
-        assert!(!depth_wanted(&shape(3840, 2160, DEPTH_FORMAT, DEPTH | UNORDERED, 1), false, true, true));
+        assert!(depth_wanted(&ds, true, true, false, true, None));
+        assert!(!depth_wanted(&ds, false, true, false, true, None));
+        assert!(depth_wanted(&ds, false, true, true, true, None));
+        assert!(depth_wanted(&ds, false, true, true, true, Some([180, 181])));
+        // When map_ok is false: UI depth (tex5 None, tex7 [133..191]) stays halved,
+        // while Pause Map depth (tex660 [180..181]) stays 4K to match 4K BGRA8 RTVs.
+        assert!(depth_wanted(&ds, false, true, true, false, None));
+        assert!(depth_wanted(&ds, false, true, true, false, Some([133, 191])));
+        assert!(!depth_wanted(&ds, false, true, true, false, Some([180, 181])));
+        assert!(!depth_wanted(&ds, false, false, true, true, None));
+        assert!(!depth_wanted(&shape(3840, 2160, DEPTH_FORMAT, DEPTH | UNORDERED, 1), false, true, true, true, None));
     }
 
     #[test]
@@ -256,5 +354,38 @@ mod tests {
         assert!(!exceeds([0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0]));
         assert_eq!(scissor([1, 3, 3839, 2159]), [0, 1, 1920, 1080]);
         assert_eq!(scissor([0, 0, 3840, 2160]), [0, 0, 1920, 1080]);
+    }
+
+    #[test]
+    fn map_composite_cbuf_scales_only_xy_inverse_matrix_columns() {
+        assert!(is_map_composite_ps(Some(0xa81ef4e3589ae3fa)));
+        assert!(!is_map_composite_ps(Some(0xb4cd8ffc694ed96e)));
+        assert!(!is_map_composite_ps(None));
+        assert!(is_map_composite_cbv(0, 6));
+        assert!(!is_map_composite_cbv(0, 5));
+        assert!(!is_map_composite_cbv(1, 6));
+
+        // Too-short buffer must be rejected without modifying any bytes.
+        let mut short = vec![0xABu8; MAP_COMPOSITE_CBV_MIN_BYTES - 4];
+        assert!(!scale_map_composite_cbuf(&mut short));
+        assert!(short.iter().all(|&b| b == 0xAB));
+
+        // Full 0x150-byte cb128 (b0.6): only registers 7 and 8 (f32 lanes 28..36) double.
+        let mut raw = [0u8; 0x150];
+        for lane in 0..(0x150 / 4) {
+            let val = if lane % 2 == 0 { (lane as f32) + 0.25 } else { -((lane as f32) + 0.5) };
+            raw[lane * 4..(lane + 1) * 4].copy_from_slice(&val.to_le_bytes());
+        }
+        let before = raw;
+        assert!(scale_map_composite_cbuf(&mut raw));
+        for lane in 0..(0x150 / 4) {
+            let orig = f32::from_le_bytes(before[lane * 4..(lane + 1) * 4].try_into().unwrap());
+            let now = f32::from_le_bytes(raw[lane * 4..(lane + 1) * 4].try_into().unwrap());
+            if (28..36).contains(&lane) {
+                assert_eq!(now, orig * 2.0, "lane {lane} in reg 7..8 must double");
+            } else {
+                assert_eq!(now.to_bits(), orig.to_bits(), "lane {lane} outside reg 7..8 must stay bit-exact");
+            }
+        }
     }
 }

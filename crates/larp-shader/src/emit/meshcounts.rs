@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! A mesh program's own counts in place of the declared maxima
 //! (`LARP_MESH_EXACT`, `super::super::meshexact`): the lowering's side.
 //!
