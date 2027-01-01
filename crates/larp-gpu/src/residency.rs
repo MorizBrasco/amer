@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! WDDM video-memory residency priorities (`ID3D12Device1::SetResidencyPriority`).
 //!
 //! By default every D3D12 heap and committed resource receives

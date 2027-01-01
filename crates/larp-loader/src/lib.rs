@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! Runs a title's original x86-64 code natively, inside our process.
 //!
 //! Xbox Series X|S executables are x86-64 PE32+ images built for a Zen 2

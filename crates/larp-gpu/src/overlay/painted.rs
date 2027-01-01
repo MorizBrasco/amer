@@ -9,6 +9,7 @@
 mod canvas;
 mod full;
 mod paint;
+mod sensors;
 mod small;
 
 use std::collections::VecDeque;
@@ -140,9 +141,16 @@ impl Recorder {
             recent_ms: if full { self.recent.iter().copied().collect() } else { Vec::new() },
             gpu_busy: if full { super::perf::gpu_busy() } else { None },
             vram: if full { super::perf::live_vram_bytes() } else { None },
+            cpu: None,
             ram_bytes: if full { crate::host::private_bytes() } else { 0 },
+            ram_free_bytes: 0,
             compiling: waiting,
             specs: if full { super::perf::hardware_specs_lines() } else { Default::default() },
+            gpu_watt: None,
+            gpu_tgp: None,
+            gpu_temp: None,
+            gpu_clock_mhz: None,
+            cpu_temp: None,
             height,
         }
     }
@@ -168,6 +176,8 @@ fn painter() -> Sender<Snapshot> {
 }
 
 fn paint_loop(from: Receiver<Snapshot>) {
+    let mut sensor_hub = sensors::SensorHub::default();
+    let mut cpu_ram = sensors::CpuRamSampler::default();
     while let Ok(mut s) = from.recv() {
         // Only the newest.
         while let Ok(newer) = from.try_recv() {
@@ -177,41 +187,31 @@ fn paint_loop(from: Receiver<Snapshot>) {
             continue;
         }
         let mut canvas = if s.full {
+            let now = Instant::now();
+            let (vendor, adapter_name) = crate::host::host_if_initialized()
+                .map(|h| {
+                    (
+                        h.adapter_vendor().unwrap_or(0),
+                        h.adapter_description_and_memory().map(|(n, _)| n).unwrap_or_default(),
+                    )
+                })
+                .unwrap_or((0, String::new()));
+            let tele = sensor_hub.poll(vendor, &adapter_name, now);
+            let (cpu, free_ram) = cpu_ram.sample(now);
+            s.gpu_busy = s.gpu_busy.or(tele.gpu_util);
+            s.cpu = cpu;
+            s.ram_free_bytes = free_ram;
+            s.gpu_watt = tele.gpu_watt;
+            s.gpu_tgp = tele.gpu_tgp;
+            s.gpu_temp = tele.gpu_temp;
+            s.gpu_clock_mhz = tele.gpu_clock_mhz;
+            s.cpu_temp = tele.cpu_temp;
             full::paint(&s, s.height)
         } else {
             small::paint(&s, s.height)
         };
         let colour = super::panels::background();
-        if s.full {
-            // AMER 7.0 crisp flat Obsidian card + 1px hairline border (#383C47), matched with Native PC F9 Full.
-            let s_op = super::panels::opacity().clamp(0.72, 0.96);
-            let (w_u, h_u) = (canvas.w as usize, canvas.h as usize);
-            let border = [56.0f32, 60.0, 71.0];
-            for (y, row) in canvas.px.chunks_exact_mut(w_u * 4).enumerate() {
-                let fy = y as f32 / (h_u.max(2) - 1) as f32;
-                let on_y_edge = y == 0 || y + 1 == h_u;
-                for (x, p) in row.chunks_exact_mut(4).enumerate() {
-                    let on_edge = on_y_edge || x == 0 || x + 1 == w_u;
-                    let a = f32::from(p[3]) / 255.0;
-                    if on_edge && a < 0.85 {
-                        for i in 0..3 {
-                            p[i] = (border[i] * s_op).round().min(255.0) as u8;
-                        }
-                        p[3] = (s_op * 255.0).round().min(255.0) as u8;
-                        continue;
-                    }
-                    let fx = x as f32 / (w_u.max(2) - 1) as f32;
-                    let under = s_op * (1.0 - a);
-                    for i in 0..3 {
-                        let top = colour[0][i] + (colour[1][i] - colour[0][i]) * fx;
-                        let bottom = colour[2][i] + (colour[3][i] - colour[2][i]) * fx;
-                        let at = top + (bottom - top) * fy;
-                        p[i] = (f32::from(p[i]) + under * at).round().min(255.0) as u8;
-                    }
-                    p[3] = ((a + under) * 255.0).round().min(255.0) as u8;
-                }
-            }
-        } else {
+        if !s.full {
             // S6 Edge-Fade Vignette: soft elliptical shadow fading cleanly to 0 at all edges (zero hard box).
             let base_op = (super::panels::opacity() * 0.92).clamp(0.0, 0.88);
             let (w_f, h_f) = (canvas.w.max(2) as f32, canvas.h.max(2) as f32);

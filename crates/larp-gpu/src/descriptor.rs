@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! Descriptor heaps: zeroed memory, with handles that are plain addresses
 //! (CPU and GPU alike, as on the console).
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! Names the faulting code when title code crashes.
 //!
 //! A vectored handler sees every exception first, so it only prints the
