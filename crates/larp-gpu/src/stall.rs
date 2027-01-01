@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! What our threads are waiting for when the title stops making frames.
 //!
 //! Each thread that waits at one of our locks or conditions notes what it

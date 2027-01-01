@@ -27,27 +27,23 @@ pub(super) struct Snapshot {
     pub(super) counted: bool,
     /// Recent frametimes in ms (oldest first) for the F9 Full graph.
     pub(super) recent_ms: Vec<f32>,
-    /// Live GPU busy %, VRAM [used, budget], RAM commit bytes, and shaders compiling.
+    /// Live GPU busy %, VRAM [used, budget], CPU [game%, sys%], RAM commit/free bytes, and shaders compiling.
     pub(super) gpu_busy: Option<f32>,
     pub(super) vram: Option<[u64; 2]>,
+    pub(super) cpu: Option<[f32; 2]>,
     pub(super) ram_bytes: u64,
+    pub(super) ram_free_bytes: u64,
     pub(super) compiling: u64,
     /// Compact 3-line hardware summary `[CPU, GPU (VRAM), RAM]`.
     pub(super) specs: [String; 3],
+    /// Universal hardware sensors populated on the background painter thread.
+    pub(super) gpu_watt: Option<f32>,
+    pub(super) gpu_tgp: Option<f32>,
+    pub(super) gpu_temp: Option<f32>,
+    pub(super) gpu_clock_mhz: Option<u32>,
+    pub(super) cpu_temp: Option<f32>,
     pub(super) height: u32,
 }
-
-// AMER 7.0 Obsidian Carbon + Crimson HUD palette (F9 Full, unified across Native PC, AmerAsli & Legacy).
-pub(super) const O_HEAD: [u8; 3] = [19, 21, 26];      // #13151A
-pub(super) const O_LINE: [u8; 3] = [35, 38, 46];      // #23262E
-pub(super) const O_EDGE: [u8; 3] = [56, 60, 71];      // #383C47
-pub(super) const O_WHITE: [u8; 3] = [245, 246, 248];  // #F5F6F8
-pub(super) const O_LABEL: [u8; 3] = [161, 168, 184];  // #A1A8B8
-pub(super) const O_MUTED: [u8; 3] = [108, 115, 132];  // #6C7384
-pub(super) const O_FG: [u8; 3] = [52, 211, 153];      // #34D399 Emerald
-pub(super) const O_WARN: [u8; 3] = [251, 191, 36];    // #FBBF24 Amber
-pub(super) const O_BAD: [u8; 3] = [244, 63, 94];      // #F43F5E Rose
-pub(super) const O_ACCENT: [u8; 3] = [217, 33, 54];   // #D92136 Crimson
 
 // AMER S6 Edge-Fade Vignette palette (F9 Small, unified across Native PC, AmerAsli & Legacy).
 pub(super) const O_S6_WHITE: [u8; 3] = [244, 240, 242];

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! Readback objects: the buffers the title creates with the readback mark
 //! (bit 2 of the GPU's kind, `(mem_flags >> 3) & 2`) and a GPU-write bind,
 //! in either heap: the members of the readback rings `gbuf_readback_create`

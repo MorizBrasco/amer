@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! Textures the GPU writes and the title's CPU reads.
 //!
 //! **Readback buffers** ([`buffers`]): one per texture the card writes and

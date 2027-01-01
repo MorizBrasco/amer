@@ -1,248 +1,1174 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Original work Copyright (C) larpcity/larp contributors (GNU GPL v3.0).
 // Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
-//! Unified AAA GDI anti-aliased F9 Full telemetry card (100% matched with Native PC F9 Full).
-//! Zero VGA bitmap dump, zero developer pool clutter, never clips off the right screen edge.
+//! AMER F9 Medium Telemetry HUD renderer (`Panel 65%` + `Shadow 40%`), matched 1:1 with Native PC.
+//!
+//! Renders on the background painter thread (`larp-perf-panel`) into premultiplied RGBA pixels
+//! using a thread-local supersampled GDI glyph cache (`Bahnschrift SemiBold Condensed` +
+//! `Cascadia Mono`/`Consolas`) and analytical SDF primitives.
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use super::super::panels;
-use super::canvas::{Align, Canvas};
-use super::paint::{
-    O_ACCENT, O_BAD, O_EDGE, O_FG, O_HEAD, O_LABEL, O_LINE, O_MUTED, O_WARN, O_WHITE, Snapshot,
-};
-use super::small::scale;
+use super::canvas::Canvas;
+use super::paint::Snapshot;
 
-fn pace_ms_col(ms: f64) -> [u8; 3] {
-    if ms <= 0.0 {
-        O_MUTED
-    } else if ms <= 17.5 {
-        O_FG
-    } else if ms <= 34.5 {
-        O_WARN
-    } else {
-        O_BAD
+type Rgb = [u8; 3];
+
+// AMER S6 Daylight-Tuned Palette (high-readability v2, 100% matched with Native PC).
+const C_WHITE: Rgb = [252, 250, 251];  // #FCFAFB
+const C_LABEL: Rgb = [234, 227, 231];  // #EAE3E7
+const C_MUTED: Rgb = [220, 211, 216];  // #DCD3D8
+const C_FG: Rgb = [146, 235, 176];     // #92EBB0
+const C_NATIVE: Rgb = [247, 209, 84];  // #F7D154
+const C_WINE: Rgb = [229, 107, 143];   // #E56B8F
+const C_BAD: Rgb = [251, 77, 106];     // #FB4D6A
+const C_BLACK: Rgb = [0, 0, 0];
+
+const DEFAULT_PANEL_ALPHA: f32 = 0.65;
+const SHADOW_ALPHA: f32 = 0.40;
+const CARD_RADIUS: f32 = 16.0;
+
+const SHADOW_PAD_L: f32 = 18.0;
+const SHADOW_PAD_R: f32 = 18.0;
+const SHADOW_PAD_T: f32 = 14.0;
+const SHADOW_PAD_B: f32 = 26.0;
+
+const CARD_W: f32 = 440.0;
+const PAD_X: f32 = 18.0;
+const INSIDE: f32 = CARD_W - 2.0 * PAD_X;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Face {
+    Display,
+    Ui,
+}
+
+impl Face {
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Face::Display => &["Bahnschrift SemiBold", "Bahnschrift SemiBold Condensed", "Segoe UI"],
+            Face::Ui => &["Segoe UI Semibold", "Segoe UI", "Arial"],
+        }
     }
 }
 
-fn vram_col(part: f32) -> [u8; 3] {
-    if part > 0.94 {
-        O_BAD
-    } else if part > 0.80 {
-        O_WARN
-    } else {
-        O_FG
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Bolt,
+    Therm,
+    Cpu,
+    Gauge,
+    Vram,
+}
+
+struct Surface {
+    w: usize,
+    h: usize,
+    px: Vec<[f32; 4]>,
+}
+
+impl Surface {
+    fn new(w: usize, h: usize) -> Self {
+        Self { w, h, px: vec![[0.0; 4]; w * h] }
     }
+
+    #[inline]
+    fn blend(&mut self, x: i32, y: i32, [r, g, b]: Rgb, alpha: f32) {
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || alpha <= 0.0005 {
+            return;
+        }
+        let a = alpha.min(1.0);
+        let inv = 1.0 - a;
+        let p = &mut self.px[y as usize * self.w + x as usize];
+        p[0] = (f32::from(r) / 255.0) * a + p[0] * inv;
+        p[1] = (f32::from(g) / 255.0) * a + p[1] * inv;
+        p[2] = (f32::from(b) / 255.0) * a + p[2] * inv;
+        p[3] = a + p[3] * inv;
+    }
+
+    #[inline]
+    fn sdf_rrect(px: f32, py: f32, x0: f32, y0: f32, w: f32, h: f32, r: f32) -> f32 {
+        let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+        let cx = x0 + w * 0.5;
+        let cy = y0 + h * 0.5;
+        let qx = (px - cx).abs() - (w * 0.5 - r);
+        let qy = (py - cy).abs() - (h * 0.5 - r);
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    }
+
+    fn draw_card_and_shadow(&mut self, x0: f32, y0: f32, w: f32, h: f32, r: f32, k: f32, panel_alpha: f32) {
+        let sh_dy = 6.0 * k;
+        let sh_sigma = 10.5 * k;
+        let inv_2s2 = 1.0 / (2.0 * sh_sigma * sh_sigma).max(1.0);
+        let inv_w = 1.0 / w.max(1.0);
+        let inv_h = 1.0 / h.max(1.0);
+        let max_d = 18.0 * k;
+
+        for y in 0..self.h {
+            let py = y as f32 + 0.5;
+            let fy = ((py - y0) * inv_h).clamp(0.0, 1.0);
+            for x in 0..self.w {
+                let px = x as f32 + 0.5;
+                let d_card = Self::sdf_rrect(px, py, x0, y0, w, h, r);
+                let cov_card = (0.5 - d_card).clamp(0.0, 1.0);
+
+                if cov_card < 1.0 {
+                    let d_sh = Self::sdf_rrect(px, py - sh_dy, x0, y0, w, h, r);
+                    let outside_card = 1.0 - cov_card;
+                    let dist = d_sh.max(0.0);
+                    if dist < max_d {
+                        let edge_fade = 1.0 - (dist / max_d);
+                        let a_sh = SHADOW_ALPHA * (-(dist * dist) * inv_2s2).exp() * edge_fade * outside_card;
+                        if a_sh > 0.002 {
+                            self.blend(x as i32, y as i32, C_BLACK, a_sh);
+                        }
+                    }
+                }
+
+                if cov_card > 0.0 {
+                    let fx = ((px - x0) * inv_w).clamp(0.0, 1.0);
+                    let t = (0.34 * fx + 0.94 * fy).clamp(0.0, 1.0);
+                    let cr = (11.0 + 2.0 * t).round() as u8;
+                    let cg = (12.0 + 3.0 * t).round() as u8;
+                    let cb = (16.0 + 4.0 * t).round() as u8;
+                    let a_card = panel_alpha * (1.0 - 0.16 * t) * cov_card;
+                    self.blend(x as i32, y as i32, [cr, cg, cb], a_card);
+
+                    let bw = (1.0 * k).max(1.0);
+                    if d_card > -(bw + 0.75) {
+                        let rim_inner = ((d_card + bw + 0.5).clamp(0.0, 1.0)) * cov_card;
+                        if rim_inner > 0.0 {
+                            self.blend(x as i32, y as i32, [255, 255, 255], 0.08 * rim_inner);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn fill_rrect(&mut self, x0: f32, y0: f32, w: f32, h: f32, r: f32, col: Rgb, alpha: f32) {
+        if w <= 0.0 || h <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        let ix0 = (x0.floor() as i32 - 1).max(0);
+        let iy0 = (y0.floor() as i32 - 1).max(0);
+        let ix1 = ((x0 + w).ceil() as i32 + 1).min(self.w as i32);
+        let iy1 = ((y0 + h).ceil() as i32 + 1).min(self.h as i32);
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            for x in ix0..ix1 {
+                let px = x as f32 + 0.5;
+                let cov = (0.5 - Self::sdf_rrect(px, py, x0, y0, w, h, r)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend(x, y, col, alpha * cov);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_rrect_hgrad(&mut self, x0: f32, y0: f32, w: f32, h: f32, r: f32, col: Rgb, alpha_l: f32, alpha_r: f32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let ix0 = (x0.floor() as i32 - 1).max(0);
+        let iy0 = (y0.floor() as i32 - 1).max(0);
+        let ix1 = ((x0 + w).ceil() as i32 + 1).min(self.w as i32);
+        let iy1 = ((y0 + h).ceil() as i32 + 1).min(self.h as i32);
+        let inv_w = 1.0 / w.max(1.0);
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            for x in ix0..ix1 {
+                let px = x as f32 + 0.5;
+                let cov = (0.5 - Self::sdf_rrect(px, py, x0, y0, w, h, r)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let t = ((px - x0) * inv_w).clamp(0.0, 1.0);
+                    self.blend(x, y, col, (alpha_l + (alpha_r - alpha_l) * t) * cov);
+                }
+            }
+        }
+    }
+
+    fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, col: Rgb, alpha: f32) {
+        let ix0 = ((cx - radius - 1.5).floor() as i32).max(0);
+        let iy0 = ((cy - radius - 1.5).floor() as i32).max(0);
+        let ix1 = ((cx + radius + 1.5).ceil() as i32).min(self.w as i32);
+        let iy1 = ((cy + radius + 1.5).ceil() as i32).min(self.h as i32);
+        for y in iy0..iy1 {
+            let dy = y as f32 + 0.5 - cy;
+            for x in ix0..ix1 {
+                let dx = x as f32 + 0.5 - cx;
+                let cov = (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend(x, y, col, alpha * cov);
+                }
+            }
+        }
+    }
+
+    fn glow_circle(&mut self, cx: f32, cy: f32, radius: f32, col: Rgb, peak_alpha: f32) {
+        let ix0 = ((cx - radius).floor() as i32).max(0);
+        let iy0 = ((cy - radius).floor() as i32).max(0);
+        let ix1 = ((cx + radius).ceil() as i32).min(self.w as i32);
+        let iy1 = ((cy + radius).ceil() as i32).min(self.h as i32);
+        let inv_r = 1.0 / radius.max(1.0);
+        for y in iy0..iy1 {
+            let dy = y as f32 + 0.5 - cy;
+            for x in ix0..ix1 {
+                let dx = x as f32 + 0.5 - cx;
+                let d = dx.hypot(dy) * inv_r;
+                if d < 1.0 {
+                    let fall = (1.0 - d) * (1.0 - d);
+                    self.blend(x, y, col, peak_alpha * fall);
+                }
+            }
+        }
+    }
+
+    fn glow_pill(&mut self, x0: f32, y0: f32, w: f32, h: f32, col: Rgb, k: f32) {
+        let spread = 9.0 * k;
+        let ix0 = ((x0 - spread).floor() as i32).max(0);
+        let iy0 = ((y0 - spread).floor() as i32).max(0);
+        let ix1 = ((x0 + w + spread).ceil() as i32).min(self.w as i32);
+        let iy1 = ((y0 + h + spread).ceil() as i32).min(self.h as i32);
+        let r = w * 0.5;
+        let inv_s = 1.0 / spread.max(1.0);
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            for x in ix0..ix1 {
+                let px = x as f32 + 0.5;
+                let d = Self::sdf_rrect(px, py, x0, y0, w, h, r);
+                if d > 0.0 && d < spread {
+                    let fall = (1.0 - d * inv_s).powi(2);
+                    self.blend(x, y, col, 0.36 * fall);
+                }
+            }
+        }
+        self.fill_rrect(x0, y0, w, h, r, col, 1.0);
+    }
+
+    fn gradient_hairline(&mut self, x0: f32, y0: f32, w: f32, h: f32, strong_wine: bool) {
+        let ix0 = (x0.floor() as i32).max(0);
+        let ix1 = ((x0 + w).ceil() as i32).min(self.w as i32);
+        let iy0 = (y0.round() as i32).max(0);
+        let iy1 = (iy0 + (h.round() as i32).max(1)).min(self.h as i32);
+        let inv_w = 1.0 / w.max(1.0);
+        let mid_stop = if strong_wine { 0.45 } else { 0.58 };
+        let a0 = if strong_wine { 0.92 } else { 0.78 };
+        let a_mid = if strong_wine { 0.45 } else { 0.35 };
+        for x in ix0..ix1 {
+            let t = ((x as f32 + 0.5 - x0) * inv_w).clamp(0.0, 1.0);
+            let (col, a) = if t < mid_stop {
+                let u = t / mid_stop;
+                let lerp = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * u).round() as u8;
+                ([lerp(C_WINE[0], C_LABEL[0]), lerp(C_WINE[1], C_LABEL[1]), lerp(C_WINE[2], C_LABEL[2])], a0 + (a_mid - a0) * u)
+            } else {
+                let u = (t - mid_stop) / (1.0 - mid_stop);
+                (C_LABEL, a_mid * (1.0 - u))
+            };
+            for y in iy0..iy1 {
+                self.blend(x, y, col, a);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn progress_bar(&mut self, x0: f32, y0: f32, w: f32, h: f32, frac: f32, col: Rgb, k: f32, grad: bool) {
+        let r = h * 0.5;
+        self.fill_rrect(x0, y0 + 1.0 * k, w, h, r, C_BLACK, 0.55);
+        let rim = (0.6 * k).max(0.5);
+        self.fill_rrect(x0 - rim, y0 - rim, w + 2.0 * rim, h + 2.0 * rim, r + rim, [255, 255, 255], 0.16);
+        self.fill_rrect(x0, y0, w, h, r, [6, 7, 10], 0.72);
+        let fw = (w * frac.clamp(0.0, 1.0)).max(0.0);
+        if fw > 0.5 {
+            if grad {
+                self.fill_rrect_hgrad(x0, y0, fw, h, r, col, 0.58, 1.0);
+            } else {
+                self.fill_rrect(x0, y0, fw, h, r, col, 0.98);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_seg(&mut self, ax: f32, ay: f32, bx: f32, by: f32, half_w: f32, col: Rgb, alpha: f32) {
+        let pad = half_w + 1.2;
+        let ix0 = (ax.min(bx) - pad).floor().max(0.0) as i32;
+        let iy0 = (ay.min(by) - pad).floor().max(0.0) as i32;
+        let ix1 = ((ax.max(bx) + pad).ceil() as i32).min(self.w as i32);
+        let iy1 = ((ay.max(by) + pad).ceil() as i32).min(self.h as i32);
+        let (dx, dy) = (bx - ax, by - ay);
+        let len2 = (dx * dx + dy * dy).max(1e-6);
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            for x in ix0..ix1 {
+                let px = x as f32 + 0.5;
+                let t = (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0);
+                let dist = (px - (ax + dx * t)).hypot(py - (ay + dy * t));
+                let cov = (half_w + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend(x, y, col, alpha * cov);
+                }
+            }
+        }
+    }
+
+    fn draw_icon(&mut self, icon: Icon, x0: f32, y0: f32, size: f32, col: Rgb) {
+        let s = size / 24.0;
+        let hw = (1.35 * s).max(0.55);
+        let pt = |ux: f32, uy: f32| (x0 + ux * s, y0 + uy * s);
+        match icon {
+            Icon::Bolt => {
+                let pts = [(13.0, 2.0), (4.0, 13.5), (12.0, 13.5), (11.0, 22.0), (20.0, 10.5), (12.0, 10.5), (13.0, 2.0)];
+                for w in pts.windows(2) {
+                    let (a, b) = (pt(w[0].0, w[0].1), pt(w[1].0, w[1].1));
+                    self.stroke_seg(a.0, a.1, b.0, b.1, hw, col, 0.96);
+                }
+            }
+            Icon::Therm => {
+                let (t, b) = (pt(12.0, 3.0), pt(12.0, 16.0));
+                self.stroke_seg(t.0, t.1, b.0, b.1, hw * 1.15, col, 0.95);
+                let (cx, cy) = pt(12.0, 18.0);
+                self.fill_circle(cx, cy, 4.2 * s, col, 0.98);
+            }
+            Icon::Cpu => {
+                let (ax, ay) = pt(4.0, 4.0);
+                let (bx, by) = pt(20.0, 20.0);
+                self.stroke_seg(ax, ay, bx, ay, hw, col, 0.95);
+                self.stroke_seg(bx, ay, bx, by, hw, col, 0.95);
+                self.stroke_seg(bx, by, ax, by, hw, col, 0.95);
+                self.stroke_seg(ax, by, ax, ay, hw, col, 0.95);
+                let (ix, iy) = pt(9.0, 9.0);
+                self.fill_rrect(ix, iy, 6.0 * s, 6.0 * s, 1.0 * s, col, 0.92);
+            }
+            Icon::Gauge => {
+                let (cx, cy) = pt(12.0, 14.0);
+                self.fill_circle(cx, cy, 2.4 * s, col, 0.95);
+                let (nx, ny) = pt(18.5, 7.5);
+                self.stroke_seg(cx, cy, nx, ny, hw, col, 0.95);
+                let (lx, ly) = pt(4.0, 16.0);
+                let (rx, ry) = pt(20.0, 16.0);
+                self.stroke_seg(lx, ly, cx, pt(12.0, 4.0).1, hw * 0.8, col, 0.72);
+                self.stroke_seg(rx, ry, cx, pt(12.0, 4.0).1, hw * 0.8, col, 0.72);
+            }
+            Icon::Vram => {
+                let (ax, ay) = pt(3.5, 6.0);
+                let (bx, by) = pt(20.5, 18.0);
+                self.stroke_seg(ax, ay, bx, ay, hw, col, 0.95);
+                self.stroke_seg(bx, ay, bx, by, hw, col, 0.95);
+                self.stroke_seg(bx, by, ax, by, hw, col, 0.95);
+                self.stroke_seg(ax, by, ax, ay, hw, col, 0.95);
+                self.fill_rrect(x0 + 7.0 * s, y0 + 9.5 * s, 4.0 * s, 5.0 * s, 0.8 * s, col, 0.90);
+                self.fill_rrect(x0 + 13.0 * s, y0 + 9.5 * s, 4.0 * s, 5.0 * s, 0.8 * s, col, 0.90);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_wave(&mut self, x0: f32, y0: f32, w: f32, h: f32, samples: &[f32], col: Rgb, k: f32) {
+        let mut vals: Vec<f32> = if samples.len() >= 2 {
+            let take = samples.len().min(64);
+            samples[samples.len() - take..].to_vec()
+        } else if samples.len() == 1 {
+            vec![samples[0]; 16]
+        } else {
+            vec![16.67; 16]
+        };
+        if vals.len() < 16 {
+            let first = vals[0];
+            let pad = 16 - vals.len();
+            let mut padded = vec![first; pad];
+            padded.extend_from_slice(&vals);
+            vals = padded;
+        }
+        let max_v = vals.iter().copied().fold(36.0f32, f32::max) * 1.15;
+        let pad_top = 4.0 * k;
+        let pad_bot = 3.5 * k;
+        let usable_h = (h - pad_top - pad_bot).max(4.0);
+        let usable_w = (w - 6.0 * k).max(4.0);
+        let n = vals.len();
+        let pts: Vec<[f32; 2]> = vals
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let fx = i as f32 / (n - 1).max(1) as f32;
+                let px = x0 + 1.5 * k + fx * usable_w;
+                let py = y0 + h - pad_bot - (v / max_v).clamp(0.0, 1.0) * usable_h;
+                [px, py]
+            })
+            .collect();
+
+        let dash = (4.0 * k).max(2.0);
+        let period = (10.0 * k).max(5.0);
+        for ref_ms in [33.33f32, 16.67] {
+            let ry = y0 + h - pad_bot - (ref_ms / max_v).clamp(0.0, 1.0) * usable_h;
+            if ry > y0 + 2.0 * k && ry < y0 + h - 2.0 * k {
+                let iy = ry.round() as i32;
+                let ix0 = x0.floor() as i32;
+                let ix1 = (x0 + w).ceil() as i32;
+                for x in ix0..ix1 {
+                    let phase = (x as f32 - x0).rem_euclid(period);
+                    if phase < dash {
+                        let edge_fade = Self::wave_hfade((x as f32 - x0) / w.max(1.0));
+                        self.blend(x, iy, [255, 255, 255], 0.24 * edge_fade);
+                    }
+                }
+            }
+        }
+
+        let ix0 = (x0.floor() as i32).max(0);
+        let ix1 = ((x0 + w).ceil() as i32).min(self.w as i32);
+        let iy0 = (y0.floor() as i32).max(0);
+        let iy1 = ((y0 + h).ceil() as i32).min(self.h as i32);
+        let r_back = 2.65 * k;
+        let r_glow = 4.2 * k;
+        let r_line = 1.55 * k;
+        let search_x = r_glow + 2.0;
+
+        let segs: Vec<([f32; 2], [f32; 2], f32, f32)> = pts
+            .windows(2)
+            .map(|s| (s[0], s[1], s[0][0] - search_x, s[1][0] + search_x))
+            .collect();
+
+        for x in ix0..ix1 {
+            let px = x as f32 + 0.5;
+            let fx_all = ((px - x0) / w.max(1.0)).clamp(0.0, 1.0);
+            let hfade = Self::wave_hfade(fx_all);
+            if hfade <= 0.002 {
+                continue;
+            }
+            let mut curve_y = None;
+            for &(a, b, _, _) in &segs {
+                if px >= a[0] && px <= b[0] {
+                    let t = ((px - a[0]) / (b[0] - a[0]).max(1e-5)).clamp(0.0, 1.0);
+                    curve_y = Some(a[1] + (b[1] - a[1]) * t);
+                    break;
+                }
+            }
+            for y in iy0..iy1 {
+                let py = y as f32 + 0.5;
+                if let Some(cy) = curve_y {
+                    if py >= cy {
+                        let fy = ((py - y0) / h.max(1.0)).clamp(0.0, 1.0);
+                        let fill_a = if fy < 0.75 {
+                            0.46 + (0.11 - 0.46) * (fy / 0.75)
+                        } else {
+                            0.11 * (1.0 - (fy - 0.75) / 0.25)
+                        };
+                        self.blend(x, y, col, fill_a * hfade);
+                    }
+                }
+                let mut d_min = f32::MAX;
+                for &(a, b, sx0, sx1) in &segs {
+                    if px < sx0 || px > sx1 {
+                        continue;
+                    }
+                    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                    let len2 = (dx * dx + dy * dy).max(1e-6);
+                    let t = (((px - a[0]) * dx + (py - a[1]) * dy) / len2).clamp(0.0, 1.0);
+                    let dist = (px - (a[0] + dx * t)).hypot(py - (a[1] + dy * t));
+                    if dist < d_min {
+                        d_min = dist;
+                    }
+                }
+                if d_min < r_glow + 1.0 {
+                    let back_cov = (r_back + 0.5 - d_min).clamp(0.0, 1.0);
+                    if back_cov > 0.0 {
+                        self.blend(x, y, C_BLACK, 0.76 * back_cov * hfade);
+                    }
+                    if d_min < r_glow {
+                        let g_fall = (1.0 - d_min / r_glow).powi(2);
+                        self.blend(x, y, col, 0.36 * g_fall * hfade);
+                    }
+                    let line_cov = (r_line + 0.5 - d_min).clamp(0.0, 1.0);
+                    if line_cov > 0.0 {
+                        self.blend(x, y, col, line_cov * hfade);
+                    }
+                }
+            }
+        }
+
+        if let Some(&[lx, ly]) = pts.last() {
+            self.glow_circle(lx, ly, 6.0 * k, col, 0.45);
+            self.fill_circle(lx, ly, 3.0 * k, C_BLACK, 0.84);
+            self.fill_circle(lx, ly, 2.0 * k, [255, 255, 255], 1.0);
+        }
+    }
+
+    #[inline]
+    fn wave_hfade(t: f32) -> f32 {
+        if t < 0.09 {
+            (t / 0.09).clamp(0.0, 1.0)
+        } else if t > 0.95 {
+            1.0 - 0.55 * ((t - 0.95) / 0.05).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    fn measure_text(size: f32, weight: i32, face: Face, tracking: f32, text: &str) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        GDI_CACHE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let gdi = borrow.get_or_insert_with(GdiCache::new);
+            gdi.render(face, size, weight, tracking, text).map_or(0.0, |m| m.0 as f32)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text(
+        &mut self,
+        x: f32,
+        y: f32,
+        size: f32,
+        weight: i32,
+        face: Face,
+        tracking: f32,
+        col: Rgb,
+        alpha: f32,
+        align: Align,
+        text: &str,
+    ) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let Some(mask) = GDI_CACHE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let gdi = borrow.get_or_insert_with(GdiCache::new);
+            gdi.render(face, size, weight, tracking, text)
+        }) else {
+            return 0.0;
+        };
+        let (gw, gh, buf) = (mask.0, mask.1, &mask.2);
+        let x0 = match align {
+            Align::Left => x,
+            Align::Center => x - gw as f32 * 0.5,
+            Align::Right => x - gw as f32,
+        }
+        .round() as i32;
+        let y0 = y.round() as i32;
+        let off = (size / 22.0).round().clamp(1.0, 2.0) as i32;
+
+        let side_a = if size <= 17.0 { 0.36 * alpha } else { 0.52 * alpha };
+        let drop_a = if size <= 17.0 { 0.78 * alpha } else { 0.86 * alpha };
+        let passes: [(i32, i32, Rgb, f32); 5] = [
+            (-off, 0, C_BLACK, side_a),
+            (off, 0, C_BLACK, side_a),
+            (0, off, C_BLACK, drop_a),
+            (off, off, C_BLACK, drop_a * 0.82),
+            (0, 0, col, alpha),
+        ];
+        for (dx, dy, c, a) in passes {
+            for yy in 0..gh {
+                let row = &buf[(yy * gw) as usize..((yy + 1) * gw) as usize];
+                for xx in 0..gw {
+                    let m = row[xx as usize];
+                    if m > 0 {
+                        self.blend(x0 + xx as i32 + dx, y0 + yy as i32 + dy, c, a * (f32::from(m) / 255.0));
+                    }
+                }
+            }
+        }
+        gw as f32
+    }
+
+    fn into_canvas(self, k: f32) -> Canvas {
+        let mut px = Vec::with_capacity(self.w * self.h * 4);
+        for p in self.px {
+            px.push((p[0] * 255.0).round().clamp(0.0, 255.0) as u8);
+            px.push((p[1] * 255.0).round().clamp(0.0, 255.0) as u8);
+            px.push((p[2] * 255.0).round().clamp(0.0, 255.0) as u8);
+            px.push((p[3] * 255.0).round().clamp(0.0, 255.0) as u8);
+        }
+        Canvas {
+            w: self.w as u32,
+            h: self.h as u32,
+            px,
+            face: super::canvas::Face::Plain,
+            k,
+        }
+    }
+}
+
+thread_local! {
+    static GDI_CACHE: RefCell<Option<GdiCache>> = const { RefCell::new(None) };
+}
+
+type GlyphEntry = Rc<(u32, u32, Vec<u8>)>;
+
+struct GdiCache {
+    dc: windows_sys::Win32::Graphics::Gdi::HDC,
+    bitmap: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+    bits: *mut u8,
+    bw: u32,
+    bh: u32,
+    resolved: HashMap<Face, &'static str>,
+    fonts: HashMap<(&'static str, u32, i32), windows_sys::Win32::Graphics::Gdi::HFONT>,
+    cache: HashMap<(Face, u32, i32, i32, String), GlyphEntry>,
+}
+
+impl Drop for GdiCache {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Graphics::Gdi::{DeleteDC, DeleteObject};
+        // SAFETY: DC deleted before bitmap and fonts; none used after drop.
+        unsafe {
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+            }
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
+            for &font in self.fonts.values() {
+                DeleteObject(font);
+            }
+        }
+    }
+}
+
+impl GdiCache {
+    fn new() -> Self {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        let (bw, bh) = (2048u32, 320u32);
+        // SAFETY: memory DC and 32-bit top-down DIB owned for thread lifetime.
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = bw as i32;
+            bi.bmiHeader.biHeight = -(bh as i32);
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            if !dc.is_null() && !bitmap.is_null() {
+                SelectObject(dc, bitmap);
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(dc, 0x00FF_FFFF);
+            }
+            Self {
+                dc,
+                bitmap,
+                bits: bits.cast(),
+                bw,
+                bh,
+                resolved: HashMap::new(),
+                fonts: HashMap::new(),
+                cache: HashMap::new(),
+            }
+        }
+    }
+
+    fn resolve_face(&mut self, face: Face) -> &'static str {
+        if let Some(&name) = self.resolved.get(&face) {
+            return name;
+        }
+        use windows_sys::Win32::Graphics::Gdi::GetTextFaceW;
+        let mut picked = *face.names().last().unwrap_or(&"Segoe UI");
+        for &candidate in face.names() {
+            self.select_font(candidate, 24, 600);
+            let mut buf = [0u16; 64];
+            // SAFETY: valid DC and buffer.
+            let n = unsafe { GetTextFaceW(self.dc, buf.len() as i32, buf.as_mut_ptr()) };
+            let got = String::from_utf16_lossy(&buf[..(n.max(0) as usize).min(buf.len())]);
+            if got.trim_end_matches('\0').eq_ignore_ascii_case(candidate) {
+                picked = candidate;
+                break;
+            }
+        }
+        self.resolved.insert(face, picked);
+        picked
+    }
+
+    fn select_font(&mut self, family: &'static str, px_height: u32, weight: i32) {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        let key = (family, px_height.max(1), weight);
+        let font = *self.fonts.entry(key).or_insert_with(|| {
+            let wide: Vec<u16> = family.encode_utf16().chain([0]).collect();
+            // SAFETY: valid NUL-terminated UTF-16 family name.
+            unsafe {
+                CreateFontW(
+                    -(key.1 as i32),
+                    0,
+                    0,
+                    0,
+                    weight,
+                    0,
+                    0,
+                    0,
+                    u32::from(DEFAULT_CHARSET),
+                    u32::from(OUT_TT_PRECIS),
+                    u32::from(CLIP_DEFAULT_PRECIS),
+                    u32::from(ANTIALIASED_QUALITY),
+                    u32::from(DEFAULT_PITCH),
+                    wide.as_ptr(),
+                )
+            }
+        });
+        // SAFETY: valid DC and owned HFONT.
+        unsafe { SelectObject(self.dc, font) };
+    }
+
+    fn render(&mut self, face: Face, size: f32, weight: i32, tracking: f32, text: &str) -> Option<GlyphEntry> {
+        if self.dc.is_null() || self.bits.is_null() || text.is_empty() {
+            return None;
+        }
+        let key = (face, (size * 4.0).round() as u32, weight, (tracking * 4.0).round() as i32, text.to_owned());
+        if let Some(hit) = self.cache.get(&key) {
+            return Some(hit.clone());
+        }
+        if self.cache.len() > 2048 {
+            self.cache.clear();
+        }
+
+        let family = self.resolve_face(face);
+        // 2x supersample on body/UI text preserves crisp stems without 3x box-filter softening.
+        let times = if size <= 20.0 {
+            2
+        } else {
+            (self.bh / (size.round().max(1.0) as u32 * 2)).clamp(1, 3)
+        };
+        let hi_size = (size * times as f32).round().max(2.0) as u32;
+        self.select_font(family, hi_size, weight);
+
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let extra = (tracking * times as f32).round() as i32;
+        use windows_sys::Win32::Graphics::Gdi::*;
+
+        // SAFETY: writes strictly inside our `bw x bh` DIB bounds.
+        unsafe {
+            let mut places: Vec<i32> = Vec::with_capacity(wide.len());
+            let mut total_w: i32 = 0;
+            let mut max_h: i32 = hi_size as i32;
+            let mut sz = windows_sys::Win32::Foundation::SIZE::default();
+
+            if extra == 0 {
+                GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
+                total_w = sz.cx.max(1);
+                max_h = sz.cy.max(1);
+            } else {
+                for (i, &unit) in wide.iter().enumerate() {
+                    GetTextExtentPoint32W(self.dc, &unit, 1, &mut sz);
+                    places.push(total_w);
+                    total_w += sz.cx.max(1);
+                    if i + 1 < wide.len() {
+                        total_w += extra;
+                    }
+                    max_h = max_h.max(sz.cy);
+                }
+            }
+
+            let w = ((total_w.max(1) as u32).div_ceil(times) + 2).min(self.bw / times);
+            let h = ((max_h.max(1) as u32).div_ceil(times) + 2).min(self.bh / times);
+            let (lw, lh) = (w * times, h * times);
+            for row in 0..lh {
+                std::ptr::write_bytes(self.bits.add((row * self.bw * 4) as usize), 0, (lw * 4) as usize);
+            }
+            if extra == 0 {
+                TextOutW(self.dc, 0, 0, wide.as_ptr(), wide.len() as i32);
+            } else {
+                for (&unit, &at) in wide.iter().zip(&places) {
+                    TextOutW(self.dc, at, 0, &unit, 1);
+                }
+            }
+            GdiFlush();
+
+            let mut sum = vec![0u32; (w * h) as usize];
+            for row in 0..lh {
+                let dst_row = (row / times) * w;
+                let src_row = row * self.bw;
+                for col in 0..lw {
+                    let p = self.bits.add(((src_row + col) * 4) as usize);
+                    let cov = (*p).max(*p.add(1)).max(*p.add(2));
+                    sum[(dst_row + col / times) as usize] += u32::from(cov);
+                }
+            }
+            let whole = (times * times * 255) as f32;
+            let mask: Vec<u8> = sum
+                .into_iter()
+                .map(|v| ((v as f32 / whole).powf(0.70) * 255.0).round().clamp(0.0, 255.0) as u8)
+                .collect();
+
+            let entry = Rc::new((w, h, mask));
+            self.cache.insert(key, entry.clone());
+            Some(entry)
+        }
+    }
+}
+
+fn temp_col(t: f32, hot: f32, warm: f32) -> Rgb {
+    if t >= hot { C_BAD } else if t >= warm { C_NATIVE } else { C_FG }
+}
+
+fn fg_title(name: &str, times: u32) -> (String, bool) {
+    if times <= 1 {
+        return ("NATIVE".into(), false);
+    }
+    let title = match name {
+        "XeSS" => format!("XeSS FG {times}x"),
+        "DLSS" if times >= 3 => format!("DLSS 4 MFG {times}x"),
+        "DLSS" => "DLSS 3 FG".into(),
+        "FSR" => "FSR 3 FG".into(),
+        "MVFG" => format!("MVFG {times}x"),
+        "" => format!("FG {times}x"),
+        other => format!("{other} {times}x"),
+    };
+    (title, true)
+}
+
+fn compact_ram_spec(raw: &str) -> String {
+    raw.trim().strip_suffix(" RAM").unwrap_or(raw.trim()).to_owned()
 }
 
 fn gb(bytes: u64) -> f64 {
     bytes as f64 / f64::from(1u32 << 30)
 }
 
-pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
-    let k = scale(height) * panels::scale();
-    let w_ref = 316.0f32;
-    let pad = 14.0f32;
-    let inside = w_ref - 2.0 * pad;
-    let fg_on = s.generation.0 > 1;
-    let has_gpu = s.gpu_busy.is_some();
-    let has_vram = s.vram.is_some();
-    let has_ram = s.ram_bytes > 0;
-    let has_comp = s.compiling > 0;
+pub(super) fn paint(sn: &Snapshot, height: u32) -> Canvas {
+    let k = ((height as f32 / 1080.0).max(0.55) * panels::scale()).clamp(0.45, 2.6);
+    // Respect user `panel_opacity` slider around default `78% -> 0.65` (`Panel 65%` locked).
+    let panel_alpha = (DEFAULT_PANEL_ALPHA * (panels::opacity() / 0.78)).clamp(0.35, 0.85);
 
-    // Pre-calculate exact reference height so card never clips or leaves empty slack.
-    let mut h_ref = 4.0 + 62.0 + 1.0 + 8.0 + 54.0 + 8.0; // accent + header + rule + graph
-    h_ref += 22.0; // FRAME GEN row
-    h_ref += 3.0 * 21.0; // 1% LOW, 0.1% LOW, MAX FRAME
-    if has_gpu || has_vram {
-        h_ref += 11.0;
-        if has_gpu {
-            h_ref += 28.0;
-        }
-        if has_vram {
-            h_ref += 28.0;
-        }
+    let has_gpu_bar = sn.gpu_busy.is_some();
+    let has_vram_bar = sn.vram.is_some();
+    let has_cpu_bar = sn.cpu.is_some();
+    let has_ram_bar = sn.ram_bytes > 0;
+    let has_shaders = sn.compiling > 0;
+    let has_hw_section = has_gpu_bar || has_vram_bar || has_cpu_bar || has_ram_bar || has_shaders;
+
+    let mut card_h = 15.0;
+    card_h += 42.0;
+    card_h += 1.0 + 10.0;
+    card_h += 74.0;
+    card_h += 4.0 + 40.0 + 11.0;
+    card_h += 58.0;
+    if has_hw_section {
+        card_h += 17.0;
+        if has_gpu_bar { card_h += 24.0; }
+        if has_vram_bar { card_h += 24.0; }
+        if has_cpu_bar { card_h += 24.0; }
+        if has_ram_bar { card_h += 22.0; }
+        if has_shaders { card_h += 22.0; }
     }
-    if has_ram || has_comp {
-        h_ref += 11.0;
-        if has_ram {
-            h_ref += 21.0;
-        }
-        if has_comp {
-            h_ref += 21.0;
-        }
+    card_h += 17.0;
+    card_h += 40.0;
+    card_h += 15.0;
+
+    let total_w = ((CARD_W + SHADOW_PAD_L + SHADOW_PAD_R) * k).ceil().clamp(64.0, 4096.0) as usize;
+    let total_h = ((card_h + SHADOW_PAD_T + SHADOW_PAD_B) * k).ceil().clamp(64.0, 4096.0) as usize;
+    let mut s = Surface::new(total_w, total_h);
+
+    let ox = SHADOW_PAD_L;
+    let oy = SHADOW_PAD_T;
+    let lx = ox + PAD_X;
+    let rx = ox + CARD_W - PAD_X;
+
+    s.draw_card_and_shadow(ox * k, oy * k, CARD_W * k, card_h * k, CARD_RADIUS * k, k, panel_alpha);
+
+    let mut y = oy + 15.0;
+
+    // 1. Clean Header: `AMER` left (no filler subtitle), 2-line crisp specs right.
+    s.glow_pill(lx * k, (y + 2.0) * k, 4.5 * k, 34.0 * k, C_WINE, k);
+    s.text((lx + 13.0) * k, (y - 2.0) * k, 36.0 * k, 700, Face::Display, 4.5 * k, C_WHITE, 1.0, Align::Left, "AMER");
+
+    let spec_line1 = match (sn.specs[0].is_empty(), sn.specs[2].is_empty()) {
+        (false, false) => format!("{} · {}", sn.specs[0], compact_ram_spec(&sn.specs[2])),
+        (false, true) => sn.specs[0].clone(),
+        (true, false) => sn.specs[2].clone(),
+        (true, true) => String::new(),
+    };
+    if !spec_line1.is_empty() {
+        s.text(rx * k, (y + 1.0) * k, 15.0 * k, 700, Face::Ui, 0.0, C_WHITE, 1.0, Align::Right, &spec_line1);
     }
-    h_ref += 10.0;
+    if !sn.specs[1].is_empty() {
+        s.text(rx * k, (y + 20.0) * k, 14.5 * k, 600, Face::Ui, 0.0, C_LABEL, 0.98, Align::Right, &sn.specs[1]);
+    }
+    y += 42.0;
 
-    let w = (w_ref * k).ceil().max(64.0) as u32;
-    let h = (h_ref * k).ceil().max(64.0) as u32;
-    let mut c = Canvas::new(w, h);
-    c.k = k;
+    s.gradient_hairline(lx * k, y * k, INSIDE * k, (1.0 * k).max(1.0), true);
+    y += 11.0;
 
-    // 1. Top Crimson #D92136 accent bar + Obsidian Header band (#13151A)
-    let mut y = 0.0f32;
-    c.fill_rect(0.0, 0.0, w_ref * k, 3.5 * k, O_ACCENT, 0.96);
-    y += 3.5;
-    c.fill_rect(0.0, y * k, w_ref * k, 62.0 * k, O_HEAD, 0.92);
+    // 2. Hero Row: Big FPS + ms/clock left | Clean `NATIVE` or `XeSS FG 2x` badge right.
+    let (fg_label, fg_on) = fg_title(sn.fg_name, sn.generation.0);
+    let fg_col = if fg_on { C_FG } else { C_NATIVE };
+    let shown_fps = if fg_on { sn.screen_fps } else { sn.fps };
+    let add_fps = if fg_on { (sn.screen_fps - sn.fps).max(0.0) } else { 0.0 };
+    let shown_ms = if shown_fps > 0.0 { 1000.0 / shown_fps } else { sn.frame_ms };
 
-    // Header Left: Primary FPS readout + frame time underneath
-    if s.fps > 0.0 {
-        if fg_on {
-            let fg_txt = format!("{:.0}", s.screen_fps);
-            let fx = c.text(pad * k, (y + 6.0) * k, 28.0 * k, 700, O_FG, 1.0, Align::Left, &fg_txt) / k;
-            let nat_txt = format!("({:.0}) fps", s.fps);
-            c.text((pad + fx + 5.0) * k, (y + 15.0) * k, 14.0 * k, 600, O_WHITE, 0.95, Align::Left, &nat_txt);
-            let shown_ms = if s.screen_fps > 0.0 { 1000.0 / s.screen_fps } else { s.frame_ms };
-            c.text(
-                pad * k,
-                (y + 40.0) * k,
-                13.0 * k,
-                400,
-                O_LABEL,
-                0.95,
-                Align::Left,
-                &format!("{shown_ms:.1} ms  ·  base {:.1} ms", s.frame_ms),
-            );
-        } else {
-            let fps_txt = format!("{:.0}", s.fps);
-            let fx = c.text(pad * k, (y + 6.0) * k, 28.0 * k, 700, O_WHITE, 1.0, Align::Left, &fps_txt) / k;
-            c.text((pad + fx + 5.0) * k, (y + 15.0) * k, 14.0 * k, 600, O_LABEL, 0.95, Align::Left, "fps");
-            c.text(
-                pad * k,
-                (y + 40.0) * k,
-                13.0 * k,
-                400,
-                O_LABEL,
-                0.95,
-                Align::Left,
-                &format!("{:.1} ms", s.frame_ms),
-            );
-        }
+    let big_txt = if shown_fps > 0.0 { format!("{shown_fps:.0}") } else { "--".into() };
+    let mut fx = lx;
+    fx += s.text(fx * k, (y - 6.0) * k, 56.0 * k, 700, Face::Display, 0.0, fg_col, 1.0, Align::Left, &big_txt) / k;
+    if fg_on {
+        let base_txt = if sn.fps > 0.0 { format!("({:.0})", sn.fps) } else { "(-)".into() };
+        fx += 6.0;
+        fx += s.text(fx * k, (y + 18.0) * k, 27.0 * k, 700, Face::Display, 0.0, C_NATIVE, 1.0, Align::Left, &base_txt) / k;
+    }
+    fx += 6.0;
+    s.text(fx * k, (y + 28.0) * k, 16.0 * k, 700, Face::Ui, 0.4 * k, C_LABEL, 0.98, Align::Left, "FPS");
+
+    let sub_y = y + 51.0;
+    s.fill_rrect(lx * k, (sub_y + 3.0) * k, 3.5 * k, 13.0 * k, 1.2 * k, C_WINE, 0.98);
+    let ms_val = if shown_ms > 0.0 { format!("{shown_ms:.1}") } else { "-".into() };
+    let mut sx = lx + 9.5;
+    sx += s.text(sx * k, sub_y * k, 16.5 * k, 700, Face::Ui, 0.0, C_WHITE, 1.0, Align::Left, &ms_val) / k;
+    let ms_suffix = if let Some(clk) = sn.gpu_clock_mhz {
+        format!(" ms · {clk} MHz")
+    } else if fg_on && sn.frame_ms > 0.0 {
+        format!(" ms · base {:.1}", sn.frame_ms)
     } else {
-        c.text(pad * k, (y + 12.0) * k, 24.0 * k, 700, O_MUTED, 1.0, Align::Left, "-- fps");
+        " ms".into()
+    };
+    s.text(sx * k, (sub_y + 0.5) * k, 15.5 * k, 600, Face::Ui, 0.0, C_LABEL, 0.98, Align::Left, &ms_suffix);
+
+    let title_y = if fg_on { y + 10.0 } else { y + 18.0 };
+    let w_title = s.text(rx * k, title_y * k, 25.0 * k, 700, Face::Display, 0.5 * k, fg_col, 1.0, Align::Right, &fg_label) / k;
+    let dot_cx = rx - w_title - 11.0;
+    let dot_cy = title_y + 13.0;
+    s.glow_circle(dot_cx * k, dot_cy * k, 8.0 * k, fg_col, 0.55);
+    s.fill_circle(dot_cx * k, dot_cy * k, 4.0 * k, fg_col, 1.0);
+    let w_sub = if fg_on {
+        let fg_sub = format!("+{add_fps:.0} fps");
+        s.text(rx * k, (title_y + 27.0) * k, 15.5 * k, 700, Face::Ui, 0.0, C_WHITE, 1.0, Align::Right, &fg_sub) / k
+    } else {
+        0.0
+    };
+    let fg_block_w = (w_title + 20.0).max(w_sub).max(96.0);
+    let bar_x = (rx - fg_block_w - 11.0).max(lx + 210.0);
+    let (bar_y, bar_h) = if fg_on { (y + 10.0, 44.0) } else { (y + 15.0, 32.0) };
+    s.fill_rrect(bar_x * k, bar_y * k, 3.0 * k, bar_h * k, 1.5 * k, fg_col, 0.98);
+    y += 74.0 + 4.0;
+
+    // 3. Frametime Wave (clean directly beneath hero row — no redundant header text).
+    let vram_over = sn.vram.is_some_and(|[used, budget]| budget > 0 && used > budget);
+    let peak_ms = if sn.counted && sn.max_ms > 0.0 {
+        sn.max_ms as f32
+    } else {
+        sn.recent_ms.iter().copied().fold(0.0f32, f32::max)
+    };
+    let stress = vram_over || peak_ms >= 85.0 || (sn.counted && sn.low1_ms >= 50.0);
+    let wave_col = if stress { C_WINE } else { C_FG };
+
+    s.draw_wave(lx * k, y * k, INSIDE * k, 40.0 * k, &sn.recent_ms, wave_col, k);
+    y += 40.0 + 11.0;
+
+    // 4. Adaptive Trio Power & Thermal
+    struct TrioCell {
+        icon: Icon,
+        label: &'static str,
+        badge: String,
+        value: String,
+        unit: &'static str,
+        frac: f32,
+        col: Rgb,
     }
 
-    // Header Right: 3-line compact hardware specs (CPU, GPU + VRAM, RAM)
-    let rx = (w_ref - pad) * k;
-    let spec_cols = [O_WHITE, O_LABEL, O_MUTED];
-    for (idx, line) in s.specs.iter().enumerate() {
-        if !line.is_empty() {
-            c.text(
-                rx,
-                (y + 7.0 + idx as f32 * 16.5) * k,
-                11.8 * k,
-                if idx == 0 { 600 } else { 400 },
-                spec_cols[idx],
-                0.95,
-                Align::Right,
-                line,
-            );
+    let gpu_util_pct = sn.gpu_busy.unwrap_or(0.0).clamp(0.0, 100.0);
+    let col1 = if let Some(w) = sn.gpu_watt {
+        let (frac, badge, col) = if let Some(tgp) = sn.gpu_tgp.filter(|&t| t > 1.0) {
+            let p = (w / tgp).clamp(0.0, 1.0);
+            let c = if p >= 0.94 { C_NATIVE } else if p >= 0.70 { C_WHITE } else { C_FG };
+            (p, format!("{:.0}%", p * 100.0), c)
+        } else {
+            ((w / 150.0).clamp(0.05, 1.0), String::new(), C_WHITE)
+        };
+        TrioCell { icon: Icon::Bolt, label: "GPU W", badge, value: format!("{w:.1}"), unit: "W", frac, col }
+    } else {
+        let c = if gpu_util_pct >= 95.0 { C_WINE } else { C_FG };
+        TrioCell {
+            icon: Icon::Gauge,
+            label: "GPU",
+            badge: String::new(),
+            value: sn.gpu_busy.map_or("--".into(), |u| format!("{u:.0}")),
+            unit: "%",
+            frac: gpu_util_pct / 100.0,
+            col: c,
+        }
+    };
+
+    let col2 = if let Some(deg) = sn.gpu_temp {
+        let c = temp_col(deg, 83.0, 72.0);
+        let badge = sn.gpu_busy.map_or(String::new(), |u| format!("{u:.0}%"));
+        TrioCell { icon: Icon::Therm, label: "GPU °C", badge, value: format!("{deg:.0}"), unit: "°C", frac: (deg / 100.0).clamp(0.0, 1.0), col: c }
+    } else if let Some([used, budget]) = sn.vram {
+        let part = (used as f32 / budget.max(1) as f32).clamp(0.0, 1.0);
+        let c = if used > budget { C_BAD } else if part >= 0.88 { C_NATIVE } else { C_FG };
+        TrioCell { icon: Icon::Vram, label: "VRAM", badge: format!("{:.0}%", part * 100.0), value: format!("{:.1}", gb(used)), unit: "GB", frac: part, col: c }
+    } else {
+        TrioCell { icon: Icon::Therm, label: "GPU", badge: String::new(), value: "--".into(), unit: "", frac: 0.0, col: C_LABEL }
+    };
+
+    let col3 = if let Some(deg) = sn.cpu_temp {
+        let c = temp_col(deg, 87.0, 76.0);
+        let badge = sn.cpu.map_or(String::new(), |[g, _]| format!("{g:.0}%"));
+        TrioCell { icon: Icon::Cpu, label: "CPU °C", badge, value: format!("{deg:.0}"), unit: "°C", frac: (deg / 100.0).clamp(0.0, 1.0), col: c }
+    } else if let Some([game, sys]) = sn.cpu {
+        let c = if game >= 90.0 { C_BAD } else if game >= 75.0 { C_NATIVE } else { C_FG };
+        TrioCell { icon: Icon::Cpu, label: "CPU", badge: format!("{sys:.0}%"), value: format!("{game:.0}"), unit: "%", frac: (sys / 100.0).clamp(0.0, 1.0), col: c }
+    } else {
+        TrioCell { icon: Icon::Cpu, label: "CPU", badge: String::new(), value: "--".into(), unit: "", frac: 0.0, col: C_LABEL }
+    };
+
+    let gap = 14.0;
+    let cw = (INSIDE - 2.0 * gap) / 3.0;
+    for (idx, cell) in [col1, col2, col3].iter().enumerate() {
+        let cx = lx + idx as f32 * (cw + gap);
+        s.draw_icon(cell.icon, cx * k, (y + 2.5) * k, 12.0 * k, cell.col);
+        s.text((cx + 15.0) * k, y * k, 14.5 * k, 700, Face::Ui, 0.0, C_LABEL, 1.0, Align::Left, cell.label);
+        if !cell.badge.is_empty() {
+            s.text((cx + cw) * k, (y + 0.5) * k, 14.0 * k, 600, Face::Ui, 0.0, C_MUTED, 0.98, Align::Right, &cell.badge);
+        }
+        let vx = cx + s.text(cx * k, (y + 18.0) * k, 27.0 * k, 700, Face::Ui, 0.0, cell.col, 1.0, Align::Left, &cell.value) / k;
+        if !cell.unit.is_empty() {
+            s.text((vx + 3.5) * k, (y + 28.0) * k, 15.0 * k, 700, Face::Ui, 0.0, C_LABEL, 0.98, Align::Left, cell.unit);
+        }
+        s.progress_bar(cx * k, (y + 50.0) * k, cw * k, 6.0 * k, cell.frac, cell.col, k, true);
+    }
+    y += 58.0;
+
+    // 5. Hardware Bars
+    if has_hw_section {
+        y += 8.0;
+        s.gradient_hairline(lx * k, y * k, INSIDE * k, (1.0 * k).max(1.0), false);
+        y += 9.0;
+
+        let bar_x = lx + 56.0;
+        let bar_w = 182.0;
+
+        if let Some(busy) = sn.gpu_busy {
+            s.text(lx * k, y * k, 15.0 * k, 700, Face::Ui, 0.0, C_LABEL, 1.0, Align::Left, "GPU");
+            s.progress_bar(bar_x * k, (y + 6.5) * k, bar_w * k, 6.0 * k, busy / 100.0, C_WINE, k, false);
+            if let Some(tgp) = sn.gpu_tgp {
+                let suf = format!(" /{tgp:.0}W");
+                let sw = s.text(rx * k, (y + 0.5) * k, 14.5 * k, 600, Face::Ui, 0.0, C_MUTED, 0.98, Align::Right, &suf) / k;
+                s.text((rx - sw) * k, y * k, 15.5 * k, 700, Face::Ui, 0.0, C_WHITE, 1.0, Align::Right, &format!("{busy:.0}%"));
+            } else {
+                s.text(rx * k, y * k, 15.5 * k, 700, Face::Ui, 0.0, C_WHITE, 1.0, Align::Right, &format!("{busy:.0}%"));
+            }
+            y += 24.0;
+        }
+        if let Some([used, budget]) = sn.vram {
+            let part = used as f32 / budget.max(1) as f32;
+            let bar_col = if used > budget { C_BAD } else { C_FG };
+            let txt_col = if used > budget { C_BAD } else { C_WHITE };
+            s.text(lx * k, y * k, 15.0 * k, 700, Face::Ui, 0.0, C_LABEL, 1.0, Align::Left, "VRAM");
+            s.progress_bar(bar_x * k, (y + 6.5) * k, bar_w * k, 6.0 * k, part, bar_col, k, false);
+            s.text(rx * k, y * k, 15.5 * k, 700, Face::Ui, 0.0, txt_col, 1.0, Align::Right, &format!("{:.1} / {:.1} GB", gb(used), gb(budget)));
+            y += 24.0;
+        }
+        if let Some([game, sys]) = sn.cpu {
+            s.text(lx * k, y * k, 15.0 * k, 700, Face::Ui, 0.0, C_LABEL, 1.0, Align::Left, "CPU");
+            s.progress_bar(bar_x * k, (y + 6.5) * k, bar_w * k, 6.0 * k, sys / 100.0, C_WHITE, k, false);
+            let suf = format!(" ({sys:.0}% sys)");
+            let sw = s.text(rx * k, (y + 0.5) * k, 14.5 * k, 600, Face::Ui, 0.0, C_MUTED, 0.98, Align::Right, &suf) / k;
+            s.text((rx - sw) * k, y * k, 15.5 * k, 700, Face::Ui, 0.0, C_WHITE, 1.0, Align::Right, &format!("{game:.0}%"));
+            y += 24.0;
+        }
+        if has_ram_bar {
+            let low_ram = sn.ram_free_bytes > 0 && sn.ram_free_bytes < (1 << 30);
+            s.text(lx * k, y * k, 15.0 * k, 700, Face::Ui, 0.0, C_LABEL, 1.0, Align::Left, "RAM");
+            if sn.ram_free_bytes > 0 {
+                let suf = format!(" · {:.1} GB free", gb(sn.ram_free_bytes));
+                let sw = s.text(rx * k, (y + 0.5) * k, 14.5 * k, 600, Face::Ui, 0.0, if low_ram { C_NATIVE } else { C_MUTED }, 0.98, Align::Right, &suf) / k;
+                s.text((rx - sw) * k, y * k, 15.5 * k, 700, Face::Ui, 0.0, if low_ram { C_NATIVE } else { C_WHITE }, 1.0, Align::Right, &format!("{:.1} GB", gb(sn.ram_bytes)));
+            } else {
+                s.text(rx * k, y * k, 15.5 * k, 700, Face::Ui, 0.0, C_WHITE, 1.0, Align::Right, &format!("{:.1} GB", gb(sn.ram_bytes)));
+            }
+            y += 22.0;
+        }
+        if has_shaders {
+            s.text(lx * k, y * k, 15.0 * k, 700, Face::Ui, 0.0, C_LABEL, 1.0, Align::Left, "SHADERS");
+            s.text(rx * k, y * k, 15.5 * k, 700, Face::Ui, 0.0, C_NATIVE, 1.0, Align::Right, &format!("{} building", sn.compiling));
+            y += 22.0;
         }
     }
-    y += 62.0;
-    c.fill_rect(0.0, y * k, w_ref * k, 1.0 * k, O_LINE, 1.0);
+
+    // 6. Percentiles Footer (1% LOW | 0.1% LOW | MAX)
+    y += 8.0;
+    s.gradient_hairline(lx * k, y * k, INSIDE * k, (1.0 * k).max(1.0), false);
     y += 9.0;
 
-    // 2. Crisp Frametime Bar Graph (60 FPS = 16.7 ms & 30 FPS = 33.3 ms reference lines)
-    let graph_h = 52.0f32;
-    c.fill_rect(pad * k, y * k, inside * k, graph_h * k, O_HEAD, 0.85);
-    let top_ms = 50.0f32;
-    let slots = 120usize;
-    let bar_w = inside / slots as f32;
-    let start_slot = slots.saturating_sub(s.recent_ms.len());
-    let slice = if s.recent_ms.len() > slots {
-        &s.recent_ms[s.recent_ms.len() - slots..]
+    let pct_col = if stress { C_WINE } else { C_FG };
+    let mid_x = lx + INSIDE * 0.5;
+    s.text(lx * k, y * k, 14.0 * k, 700, Face::Ui, 0.3 * k, C_MUTED, 1.0, Align::Left, "1% LOW");
+    s.text(mid_x * k, y * k, 14.0 * k, 700, Face::Ui, 0.3 * k, C_MUTED, 1.0, Align::Center, "0.1% LOW");
+    s.text(rx * k, y * k, 14.0 * k, 700, Face::Ui, 0.3 * k, C_MUTED, 1.0, Align::Right, "MAX");
+
+    let vy = y + 18.0;
+    if sn.counted && sn.low1_ms > 0.0 {
+        let max_col = if sn.max_ms >= 80.0 { C_WINE } else { C_WHITE };
+        let a = format!("{:.0}", sn.low1_fps);
+        let w_a = s.text(lx * k, vy * k, 18.0 * k, 700, Face::Ui, 0.0, pct_col, 1.0, Align::Left, &a) / k;
+        s.text((lx + w_a + 5.0) * k, (vy + 2.5) * k, 14.5 * k, 600, Face::Ui, 0.0, C_MUTED, 0.98, Align::Left, &format!("{:.0}ms", sn.low1_ms));
+
+        let b1 = format!("{:.0}", sn.low01_fps);
+        let b2 = format!(" {:.0}ms", sn.low01_ms);
+        let w1_px = Surface::measure_text(18.0 * k, 700, Face::Ui, 0.0, &b1) / k;
+        let w2_px = Surface::measure_text(14.5 * k, 600, Face::Ui, 0.0, &b2) / k;
+        let cx0 = mid_x - (w1_px + w2_px) * 0.5;
+        let w_b1 = s.text(cx0 * k, vy * k, 18.0 * k, 700, Face::Ui, 0.0, pct_col, 1.0, Align::Left, &b1) / k;
+        s.text((cx0 + w_b1) * k, (vy + 2.5) * k, 14.5 * k, 600, Face::Ui, 0.0, C_MUTED, 0.98, Align::Left, &b2);
+
+        s.text(rx * k, vy * k, 18.0 * k, 700, Face::Ui, 0.0, max_col, 1.0, Align::Right, &format!("{:.1} ms", sn.max_ms));
     } else {
-        &s.recent_ms[..]
-    };
-    for (i, &ms) in slice.iter().enumerate() {
-        let bh = (ms / top_ms).clamp(0.02, 1.0) * (graph_h - 2.0);
-        let bx = pad + (start_slot + i) as f32 * bar_w;
-        let by = y + graph_h - bh;
-        c.fill_rect(bx * k, by * k, (bar_w - 0.35).max(0.8) * k, bh * k, pace_ms_col(f64::from(ms)), 0.92);
-    }
-    for ref_ms in [1000.0f32 / 60.0, 1000.0f32 / 30.0] {
-        let ly = y + graph_h - (ref_ms / top_ms).clamp(0.0, 1.0) * (graph_h - 2.0);
-        c.fill_rect(pad * k, ly * k, inside * k, 1.0 * k, O_EDGE, 0.75);
-    }
-    y += graph_h + 9.0;
-
-    // Helper closures for clean metric rows and progress bars
-    let draw_row = |c: &mut Canvas, y_pos: f32, label: &str, val: &str, col: [u8; 3]| {
-        c.text(pad * k, y_pos * k, 12.5 * k, 600, O_MUTED, 1.0, Align::Left, label);
-        c.text(rx, y_pos * k, 13.0 * k, 600, col, 1.0, Align::Right, val);
-    };
-    let draw_bar = |c: &mut Canvas, y_pos: f32, part: f32, col: [u8; 3]| {
-        c.fill_rect(pad * k, y_pos * k, inside * k, 4.0 * k, O_LINE, 0.95);
-        c.fill_rect(pad * k, y_pos * k, (inside * part.clamp(0.0, 1.0)) * k, 4.0 * k, col, 0.98);
-    };
-
-    // 3. Frame Gen + Frame Pacing Metrics
-    if fg_on {
-        let tag = if s.fg_name.is_empty() { "FG" } else { s.fg_name };
-        let generated = (s.screen_fps - s.fps).max(0.0);
-        draw_row(&mut c, y, "FRAME GEN", &format!("{tag} {:.0} fps  (+{generated:.0})", s.screen_fps), O_FG);
-    } else {
-        draw_row(&mut c, y, "FRAME GEN", "Off", O_MUTED);
-    }
-    y += 22.0;
-
-    if s.counted && s.low1_ms > 0.0 {
-        draw_row(
-            &mut c,
-            y,
-            "1% LOW",
-            &format!("{:.0} fps  ·  {:.1} ms", s.low1_fps, s.low1_ms),
-            pace_ms_col(s.low1_ms),
-        );
-        y += 21.0;
-        draw_row(
-            &mut c,
-            y,
-            "0.1% LOW",
-            &format!("{:.0} fps  ·  {:.1} ms", s.low01_fps, s.low01_ms),
-            pace_ms_col(s.low01_ms),
-        );
-        y += 21.0;
-        draw_row(&mut c, y, "MAX FRAME", &format!("{:.1} ms", s.max_ms), pace_ms_col(s.max_ms));
-        y += 21.0;
-    } else {
-        for label in ["1% LOW", "0.1% LOW", "MAX FRAME"] {
-            draw_row(&mut c, y, label, "--", O_MUTED);
-            y += 21.0;
-        }
+        s.text(lx * k, vy * k, 16.0 * k, 600, Face::Ui, 0.0, C_MUTED, 0.90, Align::Left, "--");
+        s.text(mid_x * k, vy * k, 16.0 * k, 600, Face::Ui, 0.0, C_MUTED, 0.90, Align::Center, "--");
+        s.text(rx * k, vy * k, 16.0 * k, 600, Face::Ui, 0.0, C_MUTED, 0.90, Align::Right, "--");
     }
 
-    // 4. GPU & VRAM
-    if has_gpu || has_vram {
-        y += 4.0;
-        c.fill_rect(pad * k, y * k, inside * k, 1.0 * k, O_LINE, 0.9);
-        y += 7.0;
-        if let Some(busy) = s.gpu_busy {
-            draw_row(&mut c, y, "GPU", &format!("{busy:.0}%"), O_WHITE);
-            draw_bar(&mut c, y + 18.0, busy / 100.0, O_ACCENT);
-            y += 28.0;
-        }
-        if let Some([used, budget]) = s.vram {
-            let part = used as f32 / budget.max(1) as f32;
-            let col = vram_col(part);
-            draw_row(&mut c, y, "VRAM", &format!("{:.1} / {:.1} GB", gb(used), gb(budget)), col);
-            draw_bar(&mut c, y + 18.0, part, col);
-            y += 28.0;
-        }
-    }
+    s.into_canvas(k)
+}
 
-    // 5. RAM & Live Shader Compilation (only when active)
-    if has_ram || has_comp {
-        y += 4.0;
-        c.fill_rect(pad * k, y * k, inside * k, 1.0 * k, O_LINE, 0.9);
-        y += 7.0;
-        if has_ram {
-            draw_row(&mut c, y, "RAM", &format!("{:.1} GB", gb(s.ram_bytes)), O_WHITE);
-            y += 21.0;
-        }
-        if has_comp {
-            draw_row(&mut c, y, "SHADERS", &format!("{} building", s.compiling), O_WARN);
-        }
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    c
+    #[test]
+    fn classic_medium_hud_renders_translucent_card_with_clean_corners() {
+        let wave: Vec<f32> = (0..64).map(|i| 30.0 + (i as f32 * 0.4).sin() * 2.5).collect();
+        let sn = Snapshot {
+            full: true,
+            fps: 33.0,
+            frame_ms: 30.3,
+            low1_fps: 27.0,
+            low1_ms: 37.0,
+            low01_fps: 24.0,
+            low01_ms: 41.0,
+            max_ms: 48.6,
+            generation: (2, false),
+            fg_name: "XeSS",
+            screen_fps: 66.0,
+            counted: true,
+            recent_ms: wave,
+            gpu_busy: Some(98.0),
+            vram: Some([4_800 << 20, 5_000 << 20]),
+            cpu: Some([38.0, 46.0]),
+            ram_bytes: 11_400 << 20,
+            ram_free_bytes: 4_600 << 20,
+            compiling: 0,
+            specs: ["i7-13620H".into(), "RTX 4050 (6 GB)".into(), "16 GB RAM".into()],
+            gpu_watt: Some(72.4),
+            gpu_tgp: Some(100.0),
+            gpu_temp: Some(69.0),
+            gpu_clock_mhz: Some(2385),
+            cpu_temp: Some(74.0),
+            height: 1080,
+        };
+        let c = paint(&sn, 1080);
+        assert!(c.w >= 460 && c.h >= 430, "unexpected size {}x{}", c.w, c.h);
+        // Corners completely transparent (no hard box clip).
+        assert_eq!(c.px[3], 0);
+        assert_eq!(c.px[((c.w - 1) * 4 + 3) as usize], 0);
+        let mid_a = c.px[(((c.h / 2) * c.w + c.w / 2) * 4 + 3) as usize];
+        assert!((110..=230).contains(&mid_a), "unexpected center alpha {mid_a}");
+    }
 }

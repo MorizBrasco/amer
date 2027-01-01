@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 // The layer's use of D3D12 Memory Allocator (D3D12MemAlloc.h, D3D12MemAlloc.cpp: AMD's, v3.3.0, as
 // released but for one change, marked `larp:`, in `BlockMetadata_TLSF::CreateAllocationRequest`;
 // LICENSE.txt, NOTICES.txt), as C functions for `larp_gpu::texheap`.

@@ -31,8 +31,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Moriz Brasco / AMER")]
 [assembly: AssemblyProduct("AMER")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Moriz Brasco — GNU GPL-3.0-or-later")]
-[assembly: AssemblyVersion("7.0.3.0")]
-[assembly: AssemblyFileVersion("7.0.3.0")]
+[assembly: AssemblyVersion("7.0.4.0")]
+[assembly: AssemblyFileVersion("7.0.4.0")]
 
 namespace AmerLauncher
 {
@@ -42,12 +42,39 @@ namespace AmerLauncher
         private static extern bool SetProcessDPIAware();
 
         [STAThread]
-        static void Main()
+        static int Main(string[] args)
         {
+            if (args != null && args.Length == 4 && string.Equals(args[0], "--set-pagefile", StringComparison.OrdinalIgnoreCase))
+            {
+                return ApplyPagefileRegistry(args[1], args[2], args[3]) ? 0 : 1;
+            }
+            AppUpdater.CleanupStaleUpdateArtifacts(Application.ExecutablePath, args);
             try { SetProcessDPIAware(); } catch { }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new LauncherForm());
+            return 0;
+        }
+
+        private static bool ApplyPagefileRegistry(string pfPath, string initStr, string maxStr)
+        {
+            if (string.IsNullOrEmpty(pfPath) || !Regex.IsMatch(pfPath, @"^[A-Za-z]:\\pagefile\.sys$", RegexOptions.IgnoreCase))
+                return false;
+            int initMb, maxMb;
+            if (!int.TryParse(initStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out initMb)) return false;
+            if (!int.TryParse(maxStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out maxMb)) return false;
+            if (initMb < 4096 || maxMb < initMb || maxMb > 131072) return false;
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", true))
+                {
+                    if (k == null) return false;
+                    string entry = string.Format(CultureInfo.InvariantCulture, "{0} {1} {2}", pfPath, initMb, maxMb);
+                    k.SetValue("PagingFiles", new string[] { entry }, RegistryValueKind.MultiString);
+                }
+                return true;
+            }
+            catch { return false; }
         }
     }
 
@@ -645,15 +672,16 @@ namespace AmerLauncher
             new SettingDef("aim_vignette", "Aim Vignette", "Screen darkening while aiming or driving fast.", "Graphics", SWITCH, "native"),
             new SettingDef("dark_edges", "Dark Screen Edges", "Subtle border darkening around the frame.", "Graphics", SWITCH, "native"),
             new SettingDef("heat_haze", "Heat Haze", "Air shimmer over hot roads and ground.", "Graphics", SWITCH, "native"),
-            new SettingDef("film_grain", "Film Grain", "Subtle film grain texture.", "Graphics", SWITCH, "classic"),
-            new SettingDef("chromatic_aberration", "Chromatic Aberration", "Color fringing near screen edges.", "Graphics", SWITCH, "classic"),
-            new SettingDef("lens_flares", "Lens Flares", "Bright camera glare and lens flares.", "Graphics", SWITCH, "classic"),
-            new SettingDef("color_filter", "Color Filter", "Built-in cinematic color look.", "Graphics", new[] { "default", "Off", "Vice", "Noir", "Sunset", "Bleach", "Clean", "Neon", "Gold" }, "classic"),
-            new SettingDef("color_filter_strength", "Filter Strength", "Intensity of the active color filter.", "Graphics", new[] { "default", "25%", "50%", "75%", "100%" }, "classic"),
-            new SettingDef("filter_vibrance", "Vibrance", "Color richness without oversaturating skin tones.", "Graphics", new[] { "default", "-20%", "-10%", "0%", "+10%", "+20%", "+30%", "+40%" }, "classic"),
-            new SettingDef("filter_contrast", "Contrast", "Light and shadow contrast balance.", "Graphics", new[] { "default", "-15%", "-10%", "-5%", "0%", "+5%", "+10%", "+15%", "+20%", "+25%" }, "classic"),
-            new SettingDef("filter_sharpen", "Filter Sharpen", "Subtle edge sharpening on the game scene.", "Graphics", new[] { "default", "off", "0.1", "0.2", "0.3", "0.4", "0.5" }, "classic"),
-            new SettingDef("exposure", "Exposure", "Scene brightness adjustment.", "Graphics", new[] { "default", "-2.0", "-1.5", "-1.0", "-0.75", "-0.5", "-0.25", "0.0", "+0.25", "+0.5", "+0.75", "+1.0", "+1.5", "+2.0" }, "classic"),
+            new SettingDef("film_grain", "Film Grain", "Subtle film grain texture.", "Graphics", SWITCH),
+            new SettingDef("chromatic_aberration", "Chromatic Aberration", "Color fringing near screen edges.", "Graphics", SWITCH),
+            new SettingDef("lens_flares", "Lens Flares", "Bright camera glare and lens flares.", "Graphics", SWITCH),
+            new SettingDef("color_filter", "Color Filter", "Optical de-wash and color grading on the 3D scene (default: Next-Gen; HUD untouched).", "Graphics", new[] { "default", "Off", "Natural", "Next-Gen", "Vice", "Noir", "Sunset", "Bleach", "Neon", "Gold" }),
+            new SettingDef("color_filter_strength", "Filter Strength", "Intensity of the active color filter.", "Graphics", new[] { "default", "25%", "50%", "75%", "100%" }),
+            new SettingDef("filter_black_level", "Black Level", "Extra smooth black-floor de-wash to deepen shadows without crushing.", "Graphics", new[] { "default", "0%", "25%", "50%", "75%", "100%" }),
+            new SettingDef("filter_vibrance", "Vibrance", "Color richness without oversaturating skin tones.", "Graphics", new[] { "default", "-20%", "-10%", "0%", "+10%", "+20%", "+30%", "+40%" }),
+            new SettingDef("filter_contrast", "Contrast", "Light and shadow contrast balance.", "Graphics", new[] { "default", "-15%", "-10%", "-5%", "0%", "+5%", "+10%", "+15%", "+20%", "+25%" }),
+            new SettingDef("filter_sharpen", "Filter Sharpen", "Subtle edge sharpening on the game scene.", "Graphics", new[] { "default", "off", "0.1", "0.2", "0.3", "0.4", "0.5" }),
+            new SettingDef("exposure", "Exposure", "Scene brightness adjustment.", "Graphics", new[] { "default", "-2.0", "-1.5", "-1.0", "-0.75", "-0.5", "-0.25", "0.0", "+0.25", "+0.5", "+0.75", "+1.0", "+1.5", "+2.0" }),
             new SettingDef("gamma", "Gamma", "Display gamma curve.", "Graphics", new[] { "default", "0","1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16","17","18","19","20","21","22","23","24","25","26","27","28","29","30" }),
             new SettingDef("first_person", "First-Person View", "Enable first-person camera (F7 in-game).", "Graphics", SWITCH),
             new SettingDef("first_person_fov", "First-Person FOV", "Field of view in first-person mode.", "Graphics", new[] { "default", "60", "65", "70", "75", "80", "85", "90", "95", "100", "110" }, "native"),
@@ -1125,6 +1153,7 @@ namespace AmerLauncher
             new KeybindDef("Movement", "Move / Steer Left", "Strafe left or steer left.", "MoveLeft", "move_left", "A", "A"),
             new KeybindDef("Movement", "Move / Steer Right", "Strafe right or steer right.", "MoveRight", "move_right", "D", "D"),
             new KeybindDef("Movement", "Sprint", "Hold or tap to sprint on foot.", "A", "crouch", "Shift, Enter", "SHIFT"),
+            new KeybindDef("Movement", "Auto-Sprint Key", "Optional dedicated sprint key using Sprint Mode (tap/hold/toggle); 'none' uses Sprint directly.", "Sprint", null, "none", null),
             new KeybindDef("Movement", "Jump / Climb", "Jump, vault, and climb.", "X", "sprint", "Space, X", "SPACE"),
             new KeybindDef("Movement", "Crouch / Stealth", "Toggle crouch or stealth.", "LS", "reload", "Ctrl", "CTRL"),
             new KeybindDef("Movement", "Walk Slowly", "Hold to walk slowly on foot.", null, "walk", null, "ALT"),
@@ -1149,7 +1178,7 @@ namespace AmerLauncher
 
             // Vehicle & Driving
             new KeybindDef("Vehicle", "Handbrake", "Engage handbrake or drift.", "Handbrake", "handbrake", "Space", "SPACE"),
-            new KeybindDef("Vehicle", "Horn", "Sound the vehicle horn.", "Horn", "horn", "E", "E"),
+            new KeybindDef("Vehicle", "Horn", "Sound the vehicle horn (kept separate from E interact).", "Horn", "horn", "N", "E"),
             new KeybindDef("Vehicle", "Headlights", "Toggle vehicle headlights.", "Headlights", "headlights", "H", "H"),
             new KeybindDef("Vehicle", "Drive-By Aim", "Aim from inside a vehicle without braking.", "VehicleAim", null, "Mouse2", null),
             new KeybindDef("Vehicle", "Radio Wheel", "Open the radio station wheel.", null, "radio_wheel", null, "Q"),
@@ -1269,7 +1298,7 @@ namespace AmerLauncher
             if (isNativePc)
             {
                 string kbmEnabled = IsKeyboardMouseEnabled(prev, true) ? "1" : "0";
-                string sens = prev.ContainsKey("Sensitivity") ? prev["Sensitivity"] : "0.135";
+                string sens = prev.ContainsKey("Sensitivity") ? prev["Sensitivity"] : (prev.ContainsKey("StickSensitivity") ? prev["StickSensitivity"] : "0.135");
                 string aimSens = prev.ContainsKey("AimSensitivity") ? prev["AimSensitivity"] : "0.0015";
                 string invY = prev.ContainsKey("InvertY") ? prev["InvertY"] : "0";
                 string prompts = prev.ContainsKey("Prompts") ? prev["Prompts"] : "auto";
@@ -1293,7 +1322,6 @@ namespace AmerLauncher
                 sb.AppendLine("VehicleAutoCenter = " + autoCtr);
                 sb.AppendLine("NativeActions = 1");
                 sb.AppendLine("WheelWeaponSwitch = " + wheelSw);
-                sb.AppendLine("Sprint = none");
                 sb.AppendLine("SprintMode = " + sprintMode);
                 foreach (KeybindDef d in All)
                 {
@@ -1444,8 +1472,6 @@ namespace AmerLauncher
                     natVal = EnsureNativeMenuAltKey(natVal, "Enter");
                 else if (string.Equals(def.NativeKey, "B", StringComparison.OrdinalIgnoreCase))
                     natVal = EnsureNativeMenuAltKey(natVal, "Backspace");
-                else if (string.Equals(def.NativeKey, "X", StringComparison.OrdinalIgnoreCase))
-                    natVal = EnsureNativeMenuAltKey(natVal, "X");
                 else if (string.Equals(def.NativeKey, "DpadRight", StringComparison.OrdinalIgnoreCase))
                     natVal = EnsureNativeMenuAltKey(natVal, "Right");
                 savedNat = natVal;
@@ -1471,6 +1497,7 @@ namespace AmerLauncher
             if (k >= Keys.A && k <= Keys.Z) return k.ToString();
             if (k >= Keys.D0 && k <= Keys.D9) return ((char)('0' + (k - Keys.D0))).ToString();
             if (k >= Keys.NumPad0 && k <= Keys.NumPad9) return (isNativePc ? "Num" : "NUM") + (k - Keys.NumPad0);
+            if (isNativePc && IsReservedNativeKey(k)) return null;
             if (k >= Keys.F1 && k <= Keys.F12) return k.ToString();
             switch (k)
             {
@@ -1528,6 +1555,11 @@ namespace AmerLauncher
                 default: return null;
             }
         }
+        public static bool IsReservedNativeKey(Keys keyCode)
+        {
+            Keys k = keyCode & Keys.KeyCode;
+            return k >= Keys.F5 && k <= Keys.F10;
+        }
     }
 
     sealed class KeyCaptureDialog : Form
@@ -1535,6 +1567,7 @@ namespace AmerLauncher
         public string CapturedToken { get; private set; }
         public bool WantsManualText { get; private set; }
         private readonly bool _isNativePc;
+        private readonly Label _lblPrompt;
 
         public KeyCaptureDialog(string actionLabel, string currentValue, bool isNativePc, Palette pal)
         {
@@ -1585,6 +1618,7 @@ namespace AmerLauncher
                 ForeColor = pal.Accent,
                 BackColor = Color.Transparent
             };
+            _lblPrompt = lblPrompt;
             MouseEventHandler onMouse = (s, e) =>
             {
                 string tok = KeybindManager.MouseToToken(e.Button, _isNativePc);
@@ -1627,6 +1661,11 @@ namespace AmerLauncher
                 Close();
                 return true;
             }
+            if (_isNativePc && KeybindManager.IsReservedNativeKey(k))
+            {
+                _lblPrompt.Text = k.ToString() + " is reserved for AMER hotkeys (F5–F10).\nPress another key or click Mouse1–Mouse5.";
+                return true;
+            }
             string tok = KeybindManager.KeyToToken(k, _isNativePc);
             if (!string.IsNullOrEmpty(tok))
             {
@@ -1644,6 +1683,11 @@ namespace AmerLauncher
             Keys k = e.KeyCode;
             if (k == Keys.Escape) { DialogResult = DialogResult.Cancel; Close(); return; }
             if (k == Keys.Delete) { CapturedToken = "none"; DialogResult = DialogResult.OK; Close(); return; }
+            if (_isNativePc && KeybindManager.IsReservedNativeKey(k))
+            {
+                _lblPrompt.Text = k.ToString() + " is reserved for AMER hotkeys (F5–F10).\nPress another key or click Mouse1–Mouse5.";
+                return;
+            }
             string tok = KeybindManager.KeyToToken(k, _isNativePc);
             if (!string.IsNullOrEmpty(tok))
             {
@@ -1859,7 +1903,7 @@ namespace AmerLauncher
                 "motion_blur", "motion_blur_limit", "motion_blur_scale", "gamma", "sync_interval",
                 "draw_scale", "sun_shadow_sharpness", "crowd_density", "traffic_density",
                 "depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze",
-                "film_grain", "chromatic_aberration", "lens_flares", "color_filter", "color_filter_strength",
+                "film_grain", "chromatic_aberration", "lens_flares", "color_filter", "color_filter_strength", "filter_black_level",
                 "filter_vibrance", "filter_contrast", "filter_sharpen", "ray_reconstruction", "rr_preset"
             };
 
@@ -2346,6 +2390,8 @@ namespace AmerLauncher
         private static bool _keyArtLoaded;
         private static Image _cachedKofiCup;
         private static bool _kofiCupLoaded;
+        private static Image _cachedFluxerLogo;
+        private static bool _fluxerLogoLoaded;
 
         public static Image GetKofiCup()
         {
@@ -2366,6 +2412,27 @@ namespace AmerLauncher
                 catch { }
             }
             return _cachedKofiCup;
+        }
+
+        public static Image GetFluxerLogo()
+        {
+            if (!_fluxerLogoLoaded)
+            {
+                _fluxerLogoLoaded = true;
+                try
+                {
+                    using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("amer_fluxer.png"))
+                    {
+                        if (s != null)
+                        {
+                            using (Image img = Image.FromStream(s))
+                                _cachedFluxerLogo = new Bitmap(img);
+                        }
+                    }
+                }
+                catch { }
+            }
+            return _cachedFluxerLogo;
         }
 
         public static Image GetKeyArt()
@@ -3284,6 +3351,11 @@ namespace AmerLauncher
             }
         }
 
+        public void ClearSelection()
+        {
+            if (_selected != -1) { _selected = -1; Invalidate(); }
+        }
+
         public string SelectedValue
         {
             get { return (Items != null && _selected >= 0 && _selected < Items.Length) ? Items[_selected] : ""; }
@@ -4054,6 +4126,8 @@ namespace AmerLauncher
         public string HeroTitle { get; set; }
         public string HeroSubtitle { get; set; }
         public int DockHeight { get; set; }
+        public int[] DockDividerXs { get; set; }
+        public int DockPadX { get; set; }
 
         private Bitmap _stageCache;
         private int _stageCacheW, _stageCacheH;
@@ -4064,7 +4138,8 @@ namespace AmerLauncher
             Dpi = dpi;
             HeroTitle = "AMER";
             HeroSubtitle = "v7.0  \u00B7  Native";
-            DockHeight = (int)Math.Round(94 * dpi);
+            DockHeight = (int)Math.Round(132 * dpi);
+            DockPadX = (int)Math.Round(24 * dpi);
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         }
 
@@ -4120,7 +4195,7 @@ namespace AmerLauncher
             int padL = (int)Math.Round(38 * Dpi);
             int logoSz = (int)Math.Round(96 * Dpi);
             int dockTop = Math.Max((int)Math.Round(180 * Dpi), Height - DockHeight);
-            int logoY = Math.Max((int)Math.Round(34 * Dpi), dockTop - logoSz - (int)Math.Round(96 * Dpi));
+            int logoY = Math.Max((int)Math.Round(34 * Dpi), dockTop - logoSz - (int)Math.Round(54 * Dpi));
 
             // Subtle dark shadow + rounded logo tile
             Rectangle logoRect = new Rectangle(padL, logoY, logoSz, logoSz);
@@ -4152,12 +4227,30 @@ namespace AmerLauncher
             using (SolidBrush sb = new SolidBrush(Color.FromArgb(216, 222, 234)))
                 g.DrawString(HeroSubtitle, sf, sb, textX + 36f * Dpi, logoY + 52f * Dpi);
 
-            // 3. Bottom Translucent Launch Dock Bar
+            // 3. Bottom Translucent 2-Row Architectural 4-Column Symmetrical Dock
             Rectangle dockRect = new Rectangle(0, dockTop, Width, Height - dockTop);
-            using (SolidBrush dockBg = new SolidBrush(Color.FromArgb(234, 12, 13, 18)))
+            using (SolidBrush dockBg = new SolidBrush(Color.FromArgb(238, 12, 13, 18)))
                 g.FillRectangle(dockBg, dockRect);
-            using (Pen topLine = new Pen(Color.FromArgb(46, 255, 255, 255), 1f))
+            using (Pen topLine = new Pen(Color.FromArgb(48, 255, 255, 255), 1f))
                 g.DrawLine(topLine, 0, dockTop, Width, dockTop);
+            int padX = Math.Max(8, DockPadX);
+            int midSepY = dockTop + (DockHeight / 2);
+            using (Pen midLine = new Pen(Color.FromArgb(22, 255, 255, 255), 1f))
+                g.DrawLine(midLine, padX, midSepY, Width - padX, midSepY);
+            if (DockDividerXs != null && DockDividerXs.Length > 0)
+            {
+                int vTop = dockTop + (int)Math.Round(12 * Dpi);
+                int vBot = Math.Max(vTop + 4, Height - (int)Math.Round(12 * Dpi));
+                using (Pen vPen = new Pen(Color.FromArgb(28, 255, 255, 255), 1f))
+                {
+                    for (int i = 0; i < DockDividerXs.Length; i++)
+                    {
+                        int vx = DockDividerXs[i];
+                        if (vx > padX && vx < Width - padX)
+                            g.DrawLine(vPen, vx, vTop, vx, vBot);
+                    }
+                }
+            }
         }
     }
 
@@ -4180,18 +4273,24 @@ namespace AmerLauncher
         }
     }
 
-    // Seamless translucent Ko-fi "Buy me a coffee" button over Hero Key Art (zero flicker/box artifact)
+    // Seamless translucent pill button over Hero Key Art (Ko-fi Support / Fluxer Community, zero flicker/box artifact)
     class KofiSupportButton : Control
     {
         public Palette Pal { get; set; }
         public float Dpi { get; set; }
         public HeroStagePanel HostStage { get; set; }
+        public Image IconImage { get; set; }
+        public float IconAspectRatio { get; set; }
+        public Color HoverAccent { get; set; }
         private bool _hover, _down;
 
         public KofiSupportButton(float dpi)
         {
             Dpi = dpi;
             Text = "Buy me a coffee";
+            IconImage = Gfx.GetKofiCup();
+            IconAspectRatio = 321f / 258f;
+            HoverAccent = Color.FromArgb(255, 94, 91);
             Cursor = Cursors.Hand;
             TabStop = true;
             Size = new Size((int)Math.Round(152 * dpi), (int)Math.Round(30 * dpi));
@@ -4241,38 +4340,38 @@ namespace AmerLauncher
             Color fillCol = _down
                 ? Color.FromArgb(240, 18, 20, 28)
                 : (_hover ? Color.FromArgb(228, 24, 27, 36) : Color.FromArgb(182, 13, 15, 22));
+            Color accent = HoverAccent.IsEmpty ? Color.FromArgb(255, 94, 91) : HoverAccent;
             Color borderCol = _hover || Focused
-                ? Color.FromArgb(220, 255, 94, 91)
+                ? Color.FromArgb(220, accent.R, accent.G, accent.B)
                 : Color.FromArgb(68, 255, 255, 255);
 
             using (SolidBrush fb = new SolidBrush(fillCol)) Gfx.FillRound(g, fb, r, rad);
             if (_hover)
             {
-                using (SolidBrush glow = new SolidBrush(Color.FromArgb(24, 255, 94, 91)))
+                using (SolidBrush glow = new SolidBrush(Color.FromArgb(28, accent.R, accent.G, accent.B)))
                     Gfx.FillRound(g, glow, r, rad);
             }
             using (Pen bp = new Pen(borderCol, 1f)) Gfx.DrawRound(g, bp, r, rad);
 
-            // Official Ko-fi cup logo on left
-            float iconH = 16.5f * Dpi;
-            float iconW = iconH * (321f / 258f);
+            // Brand icon on left
+            float aspect = IconAspectRatio > 0.1f ? IconAspectRatio : 1f;
+            float iconH = (aspect > 1.05f ? 16.5f : 17.0f) * Dpi;
+            float iconW = iconH * aspect;
             float iconX = 11f * Dpi;
             float iconY = (Height - iconH) * 0.5f;
-            Image cup = Gfx.GetKofiCup();
-            if (cup != null)
+            Image icon = IconImage ?? Gfx.GetKofiCup();
+            if (icon != null)
             {
                 g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.CompositingQuality = CompositingQuality.HighQuality;
-                g.DrawImage(cup, new RectangleF(iconX, iconY, iconW, iconH));
+                g.DrawImage(icon, new RectangleF(iconX, iconY, iconW, iconH));
             }
             else
             {
-                // Minimal clean fallback cup + coral heart
-                RectangleF cupR = new RectangleF(iconX, iconY + 1f, iconH, iconH - 2f);
-                using (SolidBrush wb = new SolidBrush(Color.White)) Gfx.FillRound(g, wb, cupR, 3f);
-                using (SolidBrush hb = new SolidBrush(Color.FromArgb(255, 94, 91)))
-                    g.FillEllipse(hb, cupR.X + cupR.Width * 0.25f, cupR.Y + cupR.Height * 0.25f, cupR.Width * 0.5f, cupR.Height * 0.5f);
+                RectangleF badgeR = new RectangleF(iconX, iconY + 1f, iconH, iconH - 2f);
+                using (SolidBrush hb = new SolidBrush(accent))
+                    g.FillEllipse(hb, badgeR);
             }
 
             // Crisp "Buy me a coffee" text
@@ -4314,8 +4413,8 @@ namespace AmerLauncher
         }
 
         private int S(float px) { return (int)Math.Round(px * Dpi); }
-        private int HeaderHeight { get { return S(28f); } }
-        private int BodyTop { get { return HeaderHeight + S(4f); } }
+        private int HeaderHeight { get { return S(25f); } }
+        private int BodyTop { get { return HeaderHeight + S(3f); } }
         private int BodyHeight { get { return Math.Max(1, Height - BodyTop); } }
         private int MaxScroll { get { return Math.Max(0, _contentHeight - BodyHeight); } }
 
@@ -4333,10 +4432,10 @@ namespace AmerLauncher
             for (int i = 0; i < _items.Count; i++)
             {
                 PlaySettingHudItem it = _items[i];
-                if (it.IsSection) y += (i == 0 ? S(18f) : S(23f));
-                else y += S(19f);
+                if (it.IsSection) y += (i == 0 ? S(16f) : S(21f));
+                else y += S(17.5f);
             }
-            _contentHeight = y + S(6f);
+            _contentHeight = y + S(4f);
         }
 
         protected override void OnResize(EventArgs e)
@@ -4530,7 +4629,7 @@ namespace AmerLauncher
                     for (int i = 0; i < _items.Count; i++)
                     {
                         PlaySettingHudItem it = _items[i];
-                        int rowH = it.IsSection ? (i == 0 ? S(18f) : S(23f)) : S(19f);
+                        int rowH = it.IsSection ? (i == 0 ? S(16f) : S(21f)) : S(17.5f);
                         if (y + rowH >= BodyTop && y <= bodyBot)
                         {
                             Rectangle rowRect = new Rectangle(0, y, rightEdge, rowH);
@@ -4622,7 +4721,7 @@ namespace AmerLauncher
     // ========================================================================
     class LauncherForm : Form
     {
-        private const string AppVersion = "7.0.3";
+        private const string AppVersion = "7.0.4";
         private readonly string _larpRoot, _configPath;
         private readonly NativeApi.GpuInfo _gpu;
         private readonly Size _nativeRes;
@@ -4680,15 +4779,16 @@ namespace AmerLauncher
 
         // Play Page (AMER 7.0 Full-Bleed Key Art + Quick VRAM/RR Strip + Bottom Launch Dock + Transparent Right Active Settings HUD)
         private const string KofiSupportUrl = "https://ko-fi.com/morizbrasco";
+        private const string FluxerCommunityUrl = "https://fluxer.gg/kvPo2lIi";
         private HeroStagePanel _heroStage;
-        private KofiSupportButton _btnKofi;
+        private KofiSupportButton _btnKofi, _btnFluxer;
         private ActiveSettingsHudPanel _playSettingsHud;
-        private SegmentedControl _dockEngineSeg, _dockProfileSeg, _dockVramSeg;
+        private SegmentedControl _dockEngineSeg, _dockProfileSeg, _dockVramSeg, _dockVisualSeg;
         private ToggleSwitch _dockRrToggle;
         private ModernDropdown _dockRrPreset, _dockTexDetail;
         private ProfileStopSlider _dockTuningSlider;
-        private Panel _dockDivider, _dockDivider2, _dockQuickDiv, _dockQuickDiv2;
-        private Label _lblDockEngine, _lblDockProfile, _lblDockTuning, _lblDockVram, _lblDockRr, _lblDockTex;
+        private Panel _dockDivider, _dockDivider2, _dockQuickDiv, _dockQuickDiv2, _dockQuickDiv3;
+        private Label _lblDockEngine, _lblDockProfile, _lblDockTuning, _lblDockVram, _lblDockRr, _lblDockTex, _lblDockVisual;
         private Label _lblHeroStatus, _lblPreloadStat, _lblFactsBar, _lblReadinessPill;
         private AccentButton _btnPlay, _btnPlayMods, _btnStop, _btnPreload, _btnMissingFix;
         private ModernProgressBar _progPreload;
@@ -4705,10 +4805,12 @@ namespace AmerLauncher
         private static readonly string[] SharpenValues = new[] { "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1.0" };
         private static readonly string[] SharpenLabels = new[] { "Off", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%" };
         private static readonly string[] VramValues = new[] { "Off", "4 GB", "6 GB", "8 GB" };
+        private static readonly string[] VisualQuickValues = new[] { "Off", "Natural", "Next-Gen" };
+        private static readonly string[] VisualQuickLabels = new[] { "Original", "Natural", "Next-Gen" };
         private static readonly string[] TextureDetailValues = new[] { "default", "full", "1 level down", "2 levels down" };
         private static readonly string[] TextureDetailLabels = new[] { "Default", "Full", "1 Level Down", "2 Levels Down" };
-        private static readonly string[] AfValues = new[] { "0", "4", "8", "16" };
-        private static readonly string[] AfLabels = new[] { "Off", "4x", "8x", "16x" };
+        private static readonly string[] AfValues = new[] { "0", "4", "8", "16", "16_all" };
+        private static readonly string[] AfLabels = new[] { "Off", "4x", "8x", "16x", "16x All" };
         private static readonly string[] StreamBudgetValues = new[] { "Auto", "2048", "2560", "3072", "3584", "4096" };
         private static readonly string[] StreamBudgetLabels = new[] { "Auto", "2048 MB", "2560 MB", "3072 MB", "3584 MB", "4096 MB" };
         private static readonly string[] NativeSensValues = new[] { "0.0006", "0.0008", "0.0010", "0.0012", "0.0015", "0.0018", "0.0022", "0.0026", "0.0030", "0.0040" };
@@ -5497,16 +5599,16 @@ namespace AmerLauncher
             _dockTuningSlider.IndexChanged += (s, e) => { if (!_loadingUi) ApplyTuningStop(_dockTuningSlider.SelectedIndex); };
             _toolTip.SetToolTip(_dockTuningSlider, "Stock: pure unmodified engine | Tuned: 0% visual downgrade | Boost: +RT/RTGI tuners & Scene Guard (same on Native & Classic).");
 
-            // Quick VRAM (Off | 4 GB | 6 GB | 8 GB) & DLSS Ray Reconstruction strip above Launch Dock
+            // Row 2 Dock controls: VISUAL | VRAM | DLSS RR | TEXTURE (matching label-above-control grid)
             _lblDockVram = new Label
             {
                 Text = "VRAM",
                 AutoSize = true,
                 BackColor = Color.Transparent,
                 Tag = "dock_lbl",
-                Font = UiFont.Semi(7.8f)
+                Font = UiFont.Semi(7.3f)
             };
-            _dockVramSeg = new SegmentedControl(VramValues, _dpi) { Width = S(214), Height = S(30) };
+            _dockVramSeg = new SegmentedControl(VramValues, _dpi) { Width = S(194), Height = S(32) };
             _dockVramSeg.SelectedChanged += (s, e) =>
             {
                 if (_loadingUi) return;
@@ -5517,7 +5619,7 @@ namespace AmerLauncher
             };
             _toolTip.SetToolTip(_dockVramSeg, "Quick VRAM tier: Off, 4 GB, 6 GB, or 8 GB.");
 
-            _dockQuickDiv = new Panel { Size = new Size(1, S(20)), BackColor = Color.FromArgb(64, 255, 255, 255), Tag = "dock_div" };
+            _dockQuickDiv = new Panel { Size = new Size(1, S(34)), BackColor = Color.FromArgb(42, 48, 62), Tag = "dock_div" };
 
             _lblDockRr = new Label
             {
@@ -5525,15 +5627,16 @@ namespace AmerLauncher
                 AutoSize = true,
                 BackColor = Color.Transparent,
                 Tag = "dock_lbl",
-                Font = UiFont.Semi(7.8f)
+                Font = UiFont.Semi(7.3f)
             };
             _dockRrToggle = new ToggleSwitch(_dpi) { Pal = _pal };
             _dockRrToggle.CheckedChanged += (s, e) => { if (!_loadingUi) ApplyDlssRrToggle(_dockRrToggle.Checked); };
-            _dockRrPreset = new ModernDropdown(new[] { "F", "E", "D" }, _dpi, 54) { Height = S(28), Pal = _pal };
+            _dockRrPreset = new ModernDropdown(new[] { "F", "E", "D" }, _dpi, 52) { Height = S(30), Pal = _pal };
             _dockRrPreset.SelectedChanged += (s, e) => { if (!_loadingUi) ApplyDlssRrPreset(_dockRrPreset.SelectedValue); };
             _toolTip.SetToolTip(_dockRrPreset, "DLSS Ray Reconstruction preset (F default, E, or D).");
 
-            _dockQuickDiv2 = new Panel { Size = new Size(1, S(20)), BackColor = Color.FromArgb(64, 255, 255, 255), Tag = "dock_div" };
+            _dockQuickDiv2 = new Panel { Size = new Size(1, S(34)), BackColor = Color.FromArgb(42, 48, 62), Tag = "dock_div" };
+            _dockQuickDiv3 = new Panel { Size = new Size(1, S(34)), BackColor = Color.FromArgb(42, 48, 62), Tag = "dock_div" };
 
             _lblDockTex = new Label
             {
@@ -5541,14 +5644,27 @@ namespace AmerLauncher
                 AutoSize = true,
                 BackColor = Color.Transparent,
                 Tag = "dock_lbl",
-                Font = UiFont.Semi(7.8f)
+                Font = UiFont.Semi(7.3f)
             };
-            _dockTexDetail = new ModernDropdown(TextureDetailValues, TextureDetailLabels, _dpi, 118) { Height = S(28), Pal = _pal };
+            _dockTexDetail = new ModernDropdown(TextureDetailValues, TextureDetailLabels, _dpi, 132) { Height = S(30), Pal = _pal };
             _dockTexDetail.SelectedValue = "default";
             _dockTexDetail.SelectedChanged += (s, e) => { if (!_loadingUi) ApplyDockTextureDetail(_dockTexDetail.SelectedValue); };
             _toolTip.SetToolTip(_dockTexDetail, "Texture Detail (settings.ini: texture_detail). Lower settings save VRAM.");
 
-            _btnMissingFix = new AccentButton("Fix Setup") { Size = Z(144, 32), Visible = false };
+            _lblDockVisual = new Label
+            {
+                Text = "VISUAL",
+                AutoSize = true,
+                BackColor = Color.Transparent,
+                Tag = "dock_lbl",
+                Font = UiFont.Semi(7.3f)
+            };
+            _dockVisualSeg = new SegmentedControl(VisualQuickValues, _dpi, VisualQuickLabels) { Width = S(212), Height = S(32) };
+            _dockVisualSeg.SelectedValue = "Next-Gen";
+            _dockVisualSeg.SelectedChanged += (s, e) => { if (!_loadingUi) ApplyDockVisualFilter(_dockVisualSeg.SelectedValue); };
+            _toolTip.SetToolTip(_dockVisualSeg, "Visual look: Original (vanilla game), Natural (True PC 2.2 de-wash), or Next-Gen (default: deep blacks + vivid clarity, ~0 FPS cost). Full controls in Settings -> Graphics.");
+
+            _btnMissingFix = new AccentButton("Fix Setup") { Size = Z(128, 32), Visible = false };
             _btnMissingFix.Click += (s, e) => HandleMissingFixClick();
 
             _btnPreload = new AccentButton("Compile Shaders") { Size = Z(134, 32), GhostStyle = true };
@@ -5559,11 +5675,11 @@ namespace AmerLauncher
             _btnPlayMods.Click += (s, e) => OnPlayWithModsClicked();
             _toolTip.SetToolTip(_btnPlayMods, "Launch with active mods (installs Kerosene if empty).");
 
-            _btnPlay = new AccentButton("\u25B6   PLAY", true) { Size = Z(144, 46) };
+            _btnPlay = new AccentButton("\u25B6   PLAY", true) { Size = Z(144, 42) };
             _btnPlay.Click += (s, e) => LaunchGame(false, _cfg.ModsEnabled && CountActiveModsInFolder() > 0);
             _toolTip.SetToolTip(_btnPlay, "Launch the game.");
 
-            _btnStop = new AccentButton("\u25A0   STOP") { Size = Z(144, 46), DangerStyle = true, Visible = false };
+            _btnStop = new AccentButton("\u25A0   STOP") { Size = Z(144, 42), DangerStyle = true, Visible = false };
             _btnStop.Click += (s, e) => StopActiveProcess();
 
             _btnKofi = new KofiSupportButton(_dpi) { Pal = _pal, HostStage = _heroStage };
@@ -5574,18 +5690,35 @@ namespace AmerLauncher
             };
             _toolTip.SetToolTip(_btnKofi, "Support AMER on Ko-fi (" + KofiSupportUrl + ")");
 
+            _btnFluxer = new KofiSupportButton(_dpi)
+            {
+                Pal = _pal,
+                HostStage = _heroStage,
+                Text = "Join Community",
+                IconImage = Gfx.GetFluxerLogo(),
+                IconAspectRatio = 1.0f,
+                HoverAccent = Color.FromArgb(107, 102, 255)
+            };
+            _btnFluxer.Click += (s, e) =>
+            {
+                try { Process.Start(new ProcessStartInfo(FluxerCommunityUrl) { UseShellExecute = true }); }
+                catch { }
+            };
+            _toolTip.SetToolTip(_btnFluxer, "Join AMER Community on Fluxer (" + FluxerCommunityUrl + ")");
+
             _playSettingsHud = new ActiveSettingsHudPanel(_dpi) { Pal = _pal, HostStage = _heroStage };
             _playSettingsHud.NavigateCategory += (sub) => OpenSettingsCategory(sub);
 
             _heroStage.Controls.AddRange(new Control[]
             {
-                _btnKofi, _playSettingsHud,
+                _btnKofi, _btnFluxer, _playSettingsHud,
                 _lblHeroStatus, _lblPreloadStat, _progPreload,
                 _lblDockVram, _dockVramSeg, _dockQuickDiv, _lblDockRr, _dockRrToggle, _dockRrPreset,
-                _dockQuickDiv2, _lblDockTex, _dockTexDetail,
+                _dockQuickDiv2, _dockQuickDiv3, _lblDockTex, _dockTexDetail,
                 _lblDockEngine, _dockEngineSeg, _dockDivider,
                 _lblDockProfile, _dockProfileSeg, _dockDivider2,
                 _lblDockTuning, _dockTuningSlider,
+                _lblDockVisual, _dockVisualSeg,
                 _btnMissingFix, _btnPreload, _btnPlayMods, _btnPlay, _btnStop
             });
 
@@ -5593,79 +5726,156 @@ namespace AmerLauncher
             {
                 int w = _heroStage.ClientSize.Width;
                 int h = _heroStage.ClientSize.Height;
-                int dockTop = Math.Max(S(180), h - _heroStage.DockHeight);
-                int dockCenterY = dockTop + (_heroStage.DockHeight / 2);
+                int dockH = _heroStage.DockHeight;
+                int halfH = dockH / 2;
+                int dockTop = Math.Max(S(180), h - dockH);
 
-                int padL = S(24);
-                int padR = S(24);
-                int gap = w >= S(1060) ? S(16) : S(12);
-                int profW = w >= S(1060) ? S(288) : S(264);
-                int tuneW = w >= S(1060) ? S(174) : S(160);
-                if (_dockProfileSeg.Width != profW) _dockProfileSeg.Width = profW;
-                if (_dockTuningSlider.Width != tuneW) _dockTuningSlider.Width = tuneW;
+                // Hide legacy disjoint divider panels — continuous vertical grid lines are painted directly on HeroStagePanel
+                _dockDivider.Visible = false;
+                _dockDivider2.Visible = false;
+                _dockQuickDiv.Visible = false;
+                _dockQuickDiv2.Visible = false;
+                _dockQuickDiv3.Visible = false;
 
-                _lblDockEngine.Location = new Point(padL, dockTop + S(14));
-                _dockEngineSeg.Location = new Point(padL, dockTop + S(36));
+                // True 4-Column Symmetrical Architectural Grid:
+                //   Col 1: ENGINE   / VISUAL             (identical width, exact left/right alignment)
+                //   Col 2: PROFILE  / VRAM               (identical width, 4-segment aligned 1:1)
+                //   Col 3: TUNING   / DLSS RR + TEXTURE  (identical width, exact left/right alignment)
+                //   Col 4: [Play+Mods][PLAY] / [CleanDisk][Compile] (identical 2x2 action matrix)
+                bool compact = (w < S(1040));
+                int pad = compact ? S(18) : S(24);
+                int sepHalf = compact ? S(9) : S(12);
+                int sepW = sepHalf * 2 + 1;
+                int actGap = S(8);
+                int actLeftW = compact ? S(120) : S(130);
+                int actRightW = compact ? S(128) : S(138);
+                int col4W = actLeftW + actGap + actRightW;
 
-                _dockDivider.Location = new Point(_dockEngineSeg.Right + gap, dockTop + S(24));
-                _lblDockProfile.Location = new Point(_dockDivider.Right + gap, dockTop + S(14));
-                _dockProfileSeg.Location = new Point(_dockDivider.Right + gap, dockTop + S(36));
+                int rawLeftAvail = Math.Max(S(560), w - pad * 2 - col4W - sepW * 3);
+                // Keep controls well-proportioned even on ultra-wide / maximized windows
+                int maxLeftAvail = S(880);
+                int leftAvail = Math.Min(rawLeftAvail, maxLeftAvail);
+                int extraWide = Math.Max(0, rawLeftAvail - leftAvail);
+                int col1W = (int)Math.Round(leftAvail * 0.286);
+                int col2W = (int)Math.Round(leftAvail * 0.382);
+                int col3W = leftAvail - col1W - col2W;
 
-                _dockDivider2.Location = new Point(_dockProfileSeg.Right + gap, dockTop + S(24));
-                _lblDockTuning.Location = new Point(_dockDivider2.Right + gap, dockTop + S(14));
-                _dockTuningSlider.Location = new Point(_dockDivider2.Right + gap - S(4), dockTop + S(34));
+                int col1X = pad;
+                int div1X = col1X + col1W + sepHalf;
+                int col2X = div1X + 1 + sepHalf;
+                int div2X = col2X + col2W + sepHalf;
+                int col3X = div2X + 1 + sepHalf;
+                int col4X = w - pad - col4W;
+                int div3X = col4X - sepHalf - 1;
+                if (extraWide > 0)
+                {
+                    // Center divider 3 cleanly between Col 3 and right-docked Col 4
+                    div3X = (col3X + col3W + col4X) / 2;
+                }
 
-                _btnPlay.Location = new Point(w - padR - _btnPlay.Width, dockCenterY - _btnPlay.Height / 2);
+                _heroStage.DockPadX = pad;
+                _heroStage.DockDividerXs = new[] { div1X, div2X, div3X };
+
+                int ctlH = S(32);
+                // Mirror-symmetric vertical rhythm inside both 66px halves:
+                //   Left cols (1-3): 9px top -> 13px label -> 3px gap -> 32px control -> 9px bottom
+                //   Action col (4):  15px top -> 36px button -> 15px bottom
+                int r1LblY = dockTop + S(9);
+                int r1CtlY = dockTop + S(25);
+                int r2LblY = dockTop + halfH + S(9);
+                int r2CtlY = dockTop + halfH + S(25);
+                int btnH = S(36);
+                int r1BtnY = dockTop + (halfH - btnH) / 2;
+                int r2BtnY = dockTop + halfH + (halfH - btnH) / 2;
+
+                // --- COL 1: ENGINE (Row 1) & VISUAL (Row 2) ---
+                _dockEngineSeg.Size = new Size(col1W, ctlH);
+                _dockVisualSeg.Size = new Size(col1W, ctlH);
+                _lblDockEngine.Location = new Point(col1X, r1LblY);
+                _dockEngineSeg.Location = new Point(col1X, r1CtlY);
+                _lblDockVisual.Location = new Point(col1X, r2LblY);
+                _dockVisualSeg.Location = new Point(col1X, r2CtlY);
+
+                // --- COL 2: PROFILE (Row 1) & VRAM (Row 2) ---
+                _dockProfileSeg.Size = new Size(col2W, ctlH);
+                _dockVramSeg.Size = new Size(col2W, ctlH);
+                _lblDockProfile.Location = new Point(col2X, r1LblY);
+                _dockProfileSeg.Location = new Point(col2X, r1CtlY);
+                _lblDockVram.Location = new Point(col2X, r2LblY);
+                _dockVramSeg.Location = new Point(col2X, r2CtlY);
+
+                // --- COL 3: TUNING (Row 1) & DLSS RR + TEXTURE (Row 2) ---
+                _dockTuningSlider.Size = new Size(col3W, S(36));
+                _lblDockTuning.Location = new Point(col3X, r1LblY);
+                _dockTuningSlider.Location = new Point(col3X, r1CtlY - S(2));
+
+                int rrPreW = (col3W < S(210)) ? S(44) : S(48);
+                int rrTexGap = (col3W < S(210)) ? S(8) : S(10);
+                _dockRrPreset.Size = new Size(rrPreW, S(30));
+                int rrBlockW = _dockRrToggle.Width + S(5) + rrPreW;
+                int texW = Math.Max(S(96), col3W - rrBlockW - rrTexGap);
+                _dockTexDetail.Size = new Size(texW, S(30));
+
+                _lblDockRr.Location = new Point(col3X, r2LblY);
+                _dockRrToggle.Location = new Point(col3X, r2CtlY + (ctlH - _dockRrToggle.Height) / 2);
+                _dockRrPreset.Location = new Point(_dockRrToggle.Right + S(5), r2CtlY + (ctlH - _dockRrPreset.Height) / 2);
+
+                int texX = col3X + rrBlockW + rrTexGap;
+                _lblDockTex.Location = new Point(texX, r2LblY);
+                _dockTexDetail.Location = new Point(texX, r2CtlY + (ctlH - _dockTexDetail.Height) / 2);
+
+                // --- COL 4: 2x2 Symmetrical Action Matrix ---
+                _btnPlayMods.Size = new Size(actLeftW, btnH);
+                _btnPlay.Size = new Size(actRightW, btnH);
+                _btnStop.Size = new Size(actRightW, btnH);
+                _btnPlayMods.Location = new Point(col4X, r1BtnY);
+                _btnPlay.Location = new Point(col4X + actLeftW + actGap, r1BtnY);
                 _btnStop.Location = _btnPlay.Location;
-                _btnPlayMods.Location = new Point(_btnPlay.Left - _btnPlayMods.Width - S(10), dockCenterY - _btnPlayMods.Height / 2);
 
-                // Clean floating utility row above dock: Left = VRAM + DLSS RR + Texture Detail | Right = Fix Setup + Compile Shaders
-                int utilY = dockTop - _btnPreload.Height - S(12);
-                int utilMidY = utilY + (_btnPreload.Height / 2);
-                _btnPreload.Location = new Point(w - padR - _btnPreload.Width, utilY);
-                _btnMissingFix.Location = new Point(_btnPreload.Left - _btnMissingFix.Width - S(10), utilY);
+                if (_btnMissingFix.Visible)
+                {
+                    _btnMissingFix.Size = new Size(actLeftW, btnH);
+                    _btnPreload.Size = new Size(actRightW, btnH);
+                    _btnMissingFix.Location = new Point(col4X, r2BtnY);
+                    _btnPreload.Location = new Point(col4X + actLeftW + actGap, r2BtnY);
+                }
+                else
+                {
+                    _btnPreload.Size = new Size(col4W, btnH);
+                    _btnPreload.Location = new Point(col4X, r2BtnY);
+                }
 
-                bool compactQuick = (w < S(1040)) || (_btnMissingFix.Visible && w < S(1080));
-                int vramW = compactQuick ? S(196) : S(214);
-                int texW = compactQuick ? S(108) : S(118);
-                int qGap = compactQuick ? S(8) : S(12);
-                int qInner = compactQuick ? S(6) : S(8);
-                if (_dockVramSeg.Width != vramW) _dockVramSeg.Width = vramW;
-                if (_dockTexDetail.Width != texW) _dockTexDetail.Width = texW;
-
-                _lblDockVram.Location = new Point(padL, utilMidY - _lblDockVram.Height / 2);
-                _dockVramSeg.Location = new Point(_lblDockVram.Right + qInner, utilMidY - _dockVramSeg.Height / 2);
-                _dockQuickDiv.Location = new Point(_dockVramSeg.Right + qGap, utilMidY - _dockQuickDiv.Height / 2);
-                _lblDockRr.Location = new Point(_dockQuickDiv.Right + qGap, utilMidY - _lblDockRr.Height / 2);
-                _dockRrToggle.Location = new Point(_lblDockRr.Right + qInner, utilMidY - _dockRrToggle.Height / 2);
-                _dockRrPreset.Location = new Point(_dockRrToggle.Right + qInner, utilMidY - _dockRrPreset.Height / 2);
-                _dockQuickDiv2.Location = new Point(_dockRrPreset.Right + qGap, utilMidY - _dockQuickDiv2.Height / 2);
-                _lblDockTex.Location = new Point(_dockQuickDiv2.Right + qGap, utilMidY - _lblDockTex.Height / 2);
-                _dockTexDetail.Location = new Point(_lblDockTex.Right + qInner, utilMidY - _dockTexDetail.Height / 2);
+                _dockEngineSeg.Invalidate();
+                _dockProfileSeg.Invalidate();
+                _dockTuningSlider.Invalidate();
+                _dockVisualSeg.Invalidate();
                 _dockVramSeg.Invalidate();
                 _dockRrToggle.Invalidate();
                 _dockRrPreset.Invalidate();
                 _dockTexDetail.Invalidate();
 
-                // Top-left Ko-fi Support button on Hero Key Art (aligned with left margin & top HUD)
-                _btnKofi.Location = new Point(padL, S(14));
+                // Top-left Ko-fi Support & Fluxer Community buttons aligned with left dock margin
+                _btnKofi.Location = new Point(pad, S(14));
                 _btnKofi.Invalidate();
+                _btnFluxer.Location = new Point(pad, _btnKofi.Bottom + S(8));
+                _btnFluxer.Invalidate();
 
-                // Seamless opacity-0 Active Settings HUD on the right above utility buttons (leaves Monas clear)
-                int hudW = w >= S(1060) ? S(308) : S(284);
+                // Seamless opacity-0 Active Settings HUD aligned with right dock margin (0 clipped rows!)
+                int hudW = w >= S(1060) ? S(304) : S(280);
                 int hudTop = S(10);
-                int hudH = Math.Max(S(140), utilY - hudTop - S(10));
-                _playSettingsHud.Bounds = new Rectangle(w - S(20) - hudW, hudTop, hudW, hudH);
+                int hudH = Math.Max(S(140), dockTop - hudTop - S(8));
+                _playSettingsHud.Bounds = new Rectangle(w - pad - hudW, hudTop, hudW, hudH);
                 _playSettingsHud.Invalidate();
 
-                int rightUtilityLeft = _btnMissingFix.Visible ? _btnMissingFix.Left : _btnPreload.Left;
-                int rightSafeEdge = Math.Min(rightUtilityLeft, _playSettingsHud.Left);
-                int barW = Math.Max(S(220), Math.Min(S(480), rightSafeEdge - padL - S(18)));
-                _progPreload.Location = new Point(padL, utilY - S(16));
+                // Quiet status & shader-progress bar on lower-left key art aligned with left margin
+                int barW = Math.Max(S(220), Math.Min(S(520), _playSettingsHud.Left - pad - S(18)));
+                _progPreload.Location = new Point(pad, dockTop - S(14));
                 _progPreload.Width = barW;
-                _lblHeroStatus.Location = new Point(padL, utilY - S(38));
-                _lblPreloadStat.Location = new Point(padL + barW - S(190), utilY - S(38));
+                _lblHeroStatus.Location = new Point(pad, dockTop - S(34));
+                _lblPreloadStat.Location = new Point(pad + barW - S(190), dockTop - S(34));
                 _lblHeroStatus.Width = _lblPreloadStat.Visible ? Math.Max(S(140), barW - S(198)) : barW;
+
+                _heroStage.Invalidate(new Rectangle(0, dockTop, w, Math.Max(1, h - dockTop)));
             };
             _heroStage.Resize += (s, e) => layoutStage();
             _lblPreloadStat.VisibleChanged += (s, e) => layoutStage();
@@ -5768,6 +5978,51 @@ namespace AmerLauncher
             RefreshPlaySettingsSummary();
         }
 
+        private void SyncDockVisualFilter(string rawVal)
+        {
+            if (_dockVisualSeg == null) return;
+            string norm = NormalizeFilterName(rawVal);
+            bool prev = _loadingUi;
+            _loadingUi = true;
+            try
+            {
+                if (norm == "Off" || norm == "Natural" || norm == "Next-Gen")
+                {
+                    _dockVisualSeg.SelectedValue = norm;
+                    _toolTip.SetToolTip(_dockVisualSeg, "Visual look: Original (vanilla game), Natural (True PC 2.2 de-wash), or Next-Gen (default: deep blacks + vivid clarity, ~0 FPS cost). Full controls in Settings -> Graphics.");
+                }
+                else
+                {
+                    _dockVisualSeg.ClearSelection();
+                    _toolTip.SetToolTip(_dockVisualSeg, "Active color filter: " + norm + " (configured in Settings -> Graphics). Click Original, Natural, or Next-Gen to switch.");
+                }
+            }
+            finally { _loadingUi = prev; }
+        }
+
+        private void ApplyDockVisualFilter(string rawVal)
+        {
+            string norm = NormalizeFilterName(rawVal);
+            string iniVal = norm;
+            GameSettingsIni.SetSingleKey(GameSettingsIni.GetPath(_larpRoot), "color_filter", iniVal);
+            bool prev = _loadingUi;
+            _loadingUi = true;
+            try
+            {
+                if (_dockVisualSeg != null) _dockVisualSeg.SelectedValue = norm;
+                foreach (SettingRowPanel row in _iniRows)
+                {
+                    if (row.SettingKey.Equals("color_filter", StringComparison.OrdinalIgnoreCase))
+                    {
+                        row.SetValue(iniVal);
+                        break;
+                    }
+                }
+            }
+            finally { _loadingUi = prev; }
+            RefreshPlaySettingsSummary();
+        }
+
         private void RefreshPlaySettingsSummary(Dictionary<string, string> iniMapOpt = null)
         {
             if (_playSettingsHud == null || _cfg == null) return;
@@ -5843,7 +6098,15 @@ namespace AmerLauncher
             int texTone = texNorm == "default" ? 2 : (texNorm == "full" ? 0 : 1);
             items.Add(PlaySettingHudItem.Row("Texture Detail", FormatTextureDetailDisplay(texNorm), "gfx", texTone));
 
-            string afVal = (_cfg.ForceAf == "0" || string.IsNullOrEmpty(_cfg.ForceAf)) ? "Off" : (_cfg.ForceAf + "x");
+            string visIniRaw;
+            ini.TryGetValue("color_filter", out visIniRaw);
+            string visNorm = NormalizeFilterName(visIniRaw);
+            string visDisp = visNorm == "Off" ? "Original" : visNorm;
+            int visTone = visNorm == "Off" ? 2 : (visNorm == "Next-Gen" ? 1 : 3);
+            items.Add(PlaySettingHudItem.Row("Visual", visDisp, "gfx", visTone));
+
+            string afVal = (_cfg.ForceAf == "0" || string.IsNullOrEmpty(_cfg.ForceAf)) ? "Off"
+                : (string.Equals(_cfg.ForceAf, "16_all", StringComparison.OrdinalIgnoreCase) ? "16x All" : (_cfg.ForceAf + "x"));
             items.Add(PlaySettingHudItem.Row("Anisotropic", afVal, "gfx", afVal == "Off" ? 2 : 0));
             string sbVal = string.Equals(_cfg.StreamBudget, "Auto", StringComparison.OrdinalIgnoreCase) ? "Auto" : (_cfg.StreamBudget + " MB");
             items.Add(PlaySettingHudItem.Row("Stream Budget", sbVal, "adv", sbVal == "Auto" ? 2 : 1));
@@ -5858,7 +6121,7 @@ namespace AmerLauncher
                 "resolution", "output_size", "display_mode", "live_vsync", "hdr", "frame_rate",
                 "upscaler", "upscaler_mode", "upscaler_sharpening", "upscaler_sharpener",
                 "frame_generation", "frame_generator", "reflex", "ray_reconstruction", "rr_preset",
-                "texture_detail"
+                "texture_detail", "color_filter"
             };
             HashSet<string> shownIniKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int customGfxCount = 0;
@@ -6422,7 +6685,17 @@ namespace AmerLauncher
             {
                 _cfg.Console = norm == "Series X" ? "series-x" : "series-s";
                 foreach (SettingDef d in SettingsCatalog.MainGraphicsDefs)
+                {
+                    if (d.Key.Equals("color_filter", StringComparison.OrdinalIgnoreCase)
+                        || d.Key.Equals("color_filter_strength", StringComparison.OrdinalIgnoreCase)
+                        || d.Key.Equals("filter_black_level", StringComparison.OrdinalIgnoreCase)
+                        || d.Key.Equals("filter_vibrance", StringComparison.OrdinalIgnoreCase)
+                        || d.Key.Equals("filter_contrast", StringComparison.OrdinalIgnoreCase)
+                        || d.Key.Equals("filter_sharpen", StringComparison.OrdinalIgnoreCase)
+                        || d.Key.Equals("exposure", StringComparison.OrdinalIgnoreCase))
+                        continue;
                     updates[d.Key] = "default";
+                }
                 updates["bvh_quality"] = "default";
                 updates["rt_lod_light_shadows"] = "default";
                 updates["hair_gpu_memory_budget"] = "default";
@@ -6533,7 +6806,7 @@ namespace AmerLauncher
             _ddSharpening = new ModernDropdown(SharpenValues, SharpenLabels, _dpi, 140);
 
             _segVramMode = new SegmentedControl(VramValues, _dpi) { Width = S(260) };
-            _segForceAf = new SegmentedControl(AfValues, _dpi, AfLabels) { Width = S(228) };
+            _segForceAf = new SegmentedControl(AfValues, _dpi, AfLabels) { Width = S(284) };
 
             _tgNativeShaderSwap = new ToggleSwitch(_dpi);
             _ddStreamBudget = new ModernDropdown(StreamBudgetValues, StreamBudgetLabels, _dpi, 160);
@@ -6807,7 +7080,7 @@ namespace AmerLauncher
             _ddStickSens.SelectedChanged += (s, e) =>
             {
                 if (_loadingUi || !_ctrlTargetNative) return;
-                SaveSingleKeybind("StickSensitivity", _ddStickSens.SelectedValue, true);
+                SaveSingleKeybind("Sensitivity", _ddStickSens.SelectedValue, true);
             };
             _tgInvertY.CheckedChanged += (s, e) =>
             {
@@ -6981,7 +7254,7 @@ namespace AmerLauncher
                     _ddAimSens.SetOptions(NativeSensValues, NativeSensLabels);
                     _ddAimSens.SelectedIndex = FindNearestNumericIndex(NativeSensValues, sensVal, 4);
                     string stickVal;
-                    if (!ini.TryGetValue("StickSensitivity", out stickVal)) stickVal = "0.135";
+                    if (!ini.TryGetValue("Sensitivity", out stickVal) && !ini.TryGetValue("StickSensitivity", out stickVal)) stickVal = "0.135";
                     _ddStickSens.SelectedIndex = FindNearestNumericIndex(NativeStickSensValues, stickVal, 3);
                 }
                 else
@@ -7052,7 +7325,7 @@ namespace AmerLauncher
                 AddRow(_ctrlListHost, "Camera Auto-Center", "Recenter camera behind vehicles automatically.", _segAutoCenter);
                 if (isNative)
                 {
-                    AddRow(_ctrlListHost, "Sprint Mode", "How sprint responds to Shift.", _ddSprintMode);
+                    AddRow(_ctrlListHost, "Sprint Mode", "Behavior of the optional Auto-Sprint Key below (tap, hold, or toggle).", _ddSprintMode);
                     AddRow(_ctrlListHost, "Scroll Weapon Switch", "Use mouse wheel to cycle weapons.", _tgWheelSwitch);
                     AddRow(_ctrlListHost, "Native PC Actions", "Enable dedicated PC keys (Headlights, Quick Throw, Shoulder Swap, Dive, Drive-By Aim).", _tgNativeActions);
                     AddRow(_ctrlListHost, "Auto Pad Layout", "Automatically map keys to match the game's active controller layout.", _tgAutoPadLayout);
@@ -7543,6 +7816,8 @@ namespace AmerLauncher
                 RefreshPresetButtons();
                 if (def.Key.Equals("texture_detail", StringComparison.OrdinalIgnoreCase))
                     SyncDockTextureDetail(val);
+                if (def.Key.Equals("color_filter", StringComparison.OrdinalIgnoreCase))
+                    SyncDockVisualFilter(val);
                 if (def.Key.Equals("texture_detail", StringComparison.OrdinalIgnoreCase)
                     || def.Key.Equals("directional_shadow_quality", StringComparison.OrdinalIgnoreCase)
                     || def.Key.Equals("crowd_density", StringComparison.OrdinalIgnoreCase)
@@ -7783,6 +8058,7 @@ namespace AmerLauncher
             _brandLogoPanel.Invalidate();
             if (_heroStage != null) { _heroStage.Pal = _pal; _heroStage.ClassicMode = _pal.IsClassic; _heroStage.Invalidate(); }
             if (_btnKofi != null) { _btnKofi.Pal = _pal; _btnKofi.Invalidate(); }
+            if (_btnFluxer != null) { _btnFluxer.Pal = _pal; _btnFluxer.Invalidate(); }
             if (_playSettingsHud != null) { _playSettingsHud.Pal = _pal; _playSettingsHud.Invalidate(); }
             if (_vramMeter != null) { _vramMeter.Pal = _pal; _vramMeter.Invalidate(); }
             if (_settingsTopBar != null) _settingsTopBar.Invalidate();
@@ -8211,17 +8487,19 @@ namespace AmerLauncher
 
         private static string NormalizeFilterName(string raw)
         {
-            if (string.IsNullOrEmpty(raw)) return "Off";
+            if (string.IsNullOrEmpty(raw)) return "Next-Gen";
             string t = raw.Trim();
-            if (t.Equals("default", StringComparison.OrdinalIgnoreCase) || t.Equals("off", StringComparison.OrdinalIgnoreCase) || t == "0") return "Off";
+            if (t.Equals("default", StringComparison.OrdinalIgnoreCase)) return "Next-Gen";
+            if (t.Equals("off", StringComparison.OrdinalIgnoreCase) || t.Equals("original", StringComparison.OrdinalIgnoreCase) || t == "0") return "Off";
             if (t.Equals("vice_35mm", StringComparison.OrdinalIgnoreCase) || t.Equals("vice", StringComparison.OrdinalIgnoreCase) || t == "1") return "Vice";
             if (t.Equals("miami_noir", StringComparison.OrdinalIgnoreCase) || t.Equals("noir", StringComparison.OrdinalIgnoreCase) || t == "2") return "Noir";
             if (t.Equals("golden_coast", StringComparison.OrdinalIgnoreCase) || t.Equals("sunset", StringComparison.OrdinalIgnoreCase) || t == "3") return "Sunset";
             if (t.Equals("bleach_bypass", StringComparison.OrdinalIgnoreCase) || t.Equals("bleach", StringComparison.OrdinalIgnoreCase) || t == "4") return "Bleach";
-            if (t.Equals("clean_realistic", StringComparison.OrdinalIgnoreCase) || t.Equals("clean", StringComparison.OrdinalIgnoreCase) || t == "5") return "Clean";
+            if (t.Equals("clean_realistic", StringComparison.OrdinalIgnoreCase) || t.Equals("clean", StringComparison.OrdinalIgnoreCase) || t.Equals("natural", StringComparison.OrdinalIgnoreCase) || t == "5") return "Natural";
             if (t.Equals("tokyo_midnight", StringComparison.OrdinalIgnoreCase) || t.Equals("neon", StringComparison.OrdinalIgnoreCase) || t == "6") return "Neon";
             if (t.Equals("analog_gold", StringComparison.OrdinalIgnoreCase) || t.Equals("gold", StringComparison.OrdinalIgnoreCase) || t == "7") return "Gold";
-            return "Off";
+            if (t.Equals("next-gen", StringComparison.OrdinalIgnoreCase) || t.Equals("nextgen", StringComparison.OrdinalIgnoreCase) || t.Equals("next_gen", StringComparison.OrdinalIgnoreCase) || t == "8") return "Next-Gen";
+            return "Next-Gen";
         }
 
         private void LoadIniRows(bool syncBackToConfig = false)
@@ -8254,6 +8532,8 @@ namespace AmerLauncher
                 }
                 string texIniVal;
                 SyncDockTextureDetail(map.TryGetValue("texture_detail", out texIniVal) ? texIniVal : "default");
+                string visIniVal;
+                SyncDockVisualFilter(map.TryGetValue("color_filter", out visIniVal) ? visIniVal : "default");
 
                 if (syncBackToConfig)
                 {
@@ -9009,6 +9289,22 @@ namespace AmerLauncher
             RefreshReadiness();
         }
 
+        private string GetClassicSafeColorFilter()
+        {
+            if (string.IsNullOrEmpty(_larpRoot)) return null;
+            var cur = GameSettingsIni.Load(GameSettingsIni.GetPath(_larpRoot));
+            string raw;
+            if (!cur.TryGetValue("color_filter", out raw) || string.IsNullOrWhiteSpace(raw)) return null;
+            string t = raw.Trim();
+            if (t.Equals("Natural", StringComparison.OrdinalIgnoreCase)
+                || t.Equals("Next-Gen", StringComparison.OrdinalIgnoreCase)
+                || t.Equals("NextGen", StringComparison.OrdinalIgnoreCase)
+                || t.Equals("next_gen", StringComparison.OrdinalIgnoreCase)
+                || t.Equals("clean_realistic", StringComparison.OrdinalIgnoreCase))
+                return "Clean";
+            return null;
+        }
+
         private void SyncLauncherDisplaySettingsToIni(bool? forceNativeOpt = null)
         {
             if (_cfg == null || string.IsNullOrEmpty(_larpRoot)) return;
@@ -9103,6 +9399,8 @@ namespace AmerLauncher
                 clsIni["frame_generation"] = _cfg.FrameGen;
                 if (_cfg.FrameGen != "off") clsIni["frame_generator"] = fgBackClassic;
                 clsIni["reflex"] = effReflex;
+                string safeClassicFilter = GetClassicSafeColorFilter();
+                if (safeClassicFilter != null) clsIni["color_filter"] = safeClassicFilter;
                 GameSettingsIni.Save(GameSettingsIni.GetPath(_larpRoot), clsIni);
 
                 var clsMenu = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -9234,44 +9532,7 @@ namespace AmerLauncher
             }
 
             if (!CheckFreeRamBeforeLaunch(precompile)) return;
-
-            long freeGbPre = GetFreeDiskGb(_larpRoot);
-            if (!precompile && freeGbPre < 6)
-            {
-                double freeExactPre = GetFreeDiskGbExact(_larpRoot);
-                string rootDrive = Path.GetPathRoot(Path.GetFullPath(_larpRoot));
-                DialogResult drDisk = MessageBox.Show(
-                    string.Format(CultureInfo.InvariantCulture,
-                        "Drive {0} only has {1:F1} GB free.\n\n" +
-                        "Streaming cache is OFF, which can cause stuttering.\n" +
-                        "Free up at least 10 GB for smooth gameplay.\n\n" +
-                        "Yes = Play anyway\nNo = Clean Disk Space\nCancel = Back",
-                        rootDrive, freeExactPre),
-                    "AMER \u2014 Low Disk Space",
-                    MessageBoxButtons.YesNoCancel,
-                    MessageBoxIcon.Warning);
-                if (drDisk == DialogResult.No) { OpenDiskCleanupHelper(); return; }
-                if (drDisk != DialogResult.Yes) return;
-            }
-            else if (!precompile && freeGbPre < 10 && !_diskSuboptPrompted)
-            {
-                _diskSuboptPrompted = true;
-                double freeExactPre = GetFreeDiskGbExact(_larpRoot);
-                string rootDrive = Path.GetPathRoot(Path.GetFullPath(_larpRoot));
-                int capPre = ComputeDstorageCapGb(freeGbPre);
-                DialogResult drDisk = MessageBox.Show(
-                    string.Format(CultureInfo.InvariantCulture,
-                        "Drive {0} only has {1:F1} GB free.\n\n" +
-                        "Streaming cache is limited to {2} GB.\n" +
-                        "Free up at least 10 GB for smoother city loading.\n\n" +
-                        "Yes = Play anyway\nNo = Clean Disk Space\nCancel = Back",
-                        rootDrive, freeExactPre, capPre),
-                    "AMER \u2014 Low Disk Space",
-                    MessageBoxButtons.YesNoCancel,
-                    MessageBoxIcon.Warning);
-                if (drDisk == DialogResult.No) { OpenDiskCleanupHelper(); return; }
-                if (drDisk != DialogResult.Yes) return;
-            }
+            if (!ConfirmDiskSpaceBeforeLaunch(precompile)) return;
 
             foreach (string sub in new[] { cacheSubDir, cacheSubDir + @"\pipelines", "data", "logs", "mods" })
                 Directory.CreateDirectory(Path.Combine(_larpRoot, sub));
@@ -9333,8 +9594,13 @@ namespace AmerLauncher
             if (_cfg.NoTearing) env["LARP_NO_TEARING"] = "1";
             if (_cfg.Trainer) env["LARP_TRAINER"] = "1";
 
-            int af;
-            if (int.TryParse(_cfg.ForceAf, out af) && af > 0) env["LARP_FORCE_AF"] = af.ToString(CultureInfo.InvariantCulture);
+            if (string.Equals(_cfg.ForceAf, "16_all", StringComparison.OrdinalIgnoreCase))
+                env["LARP_FORCE_AF"] = "16";
+            else
+            {
+                int af;
+                if (int.TryParse(_cfg.ForceAf, out af) && af > 0) env["LARP_FORCE_AF"] = af.ToString(CultureInfo.InvariantCulture);
+            }
 
             ApplyDualSenseEnv(env, false, true);
 
@@ -9431,6 +9697,8 @@ namespace AmerLauncher
             classicIniSync["frame_generation"] = _cfg.FrameGen;
             if (_cfg.FrameGen != "off") classicIniSync["frame_generator"] = fgBackClassic;
             classicIniSync["reflex"] = effReflex;
+            string safeClassicFilterLaunch = GetClassicSafeColorFilter();
+            if (safeClassicFilterLaunch != null) classicIniSync["color_filter"] = safeClassicFilterLaunch;
             GameSettingsIni.Save(GameSettingsIni.GetPath(_larpRoot), classicIniSync);
 
             var classicMenuSync = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -9487,7 +9755,7 @@ namespace AmerLauncher
             bool useTemp60 = _cfg.Force60Hz && !precompile;
             if (_cfg.AfterLaunch == "close" && !precompile && !useTemp60)
             {
-                ProcessStartInfo dpsi = new ProcessStartInfo { FileName = "cmd.exe", Arguments = string.Format("/c \"\"{0}\" {1} > \"{2}\" 2>&1\"", larpExe, argLine, _activeLogPath), WorkingDirectory = _larpRoot, UseShellExecute = false, CreateNoWindow = true };
+                ProcessStartInfo dpsi = new ProcessStartInfo { FileName = larpExe, Arguments = argLine, WorkingDirectory = _larpRoot, UseShellExecute = false, CreateNoWindow = true };
                 ScrubAndSetEnv(dpsi, env);
                 Process.Start(dpsi);
                 Application.Exit();
@@ -9591,6 +9859,7 @@ namespace AmerLauncher
             }
 
             if (!CheckFreeRamBeforeLaunch(precompile)) return;
+            if (!ConfirmDiskSpaceBeforeLaunch(precompile)) return;
 
             foreach (string sub in new[] { cacheSubDir, cacheSubDir + @"\pipelines", "data", "logs", "mods" })
                 Directory.CreateDirectory(Path.Combine(_larpRoot, sub));
@@ -9623,8 +9892,16 @@ namespace AmerLauncher
             long freeGb = GetFreeDiskGb(_larpRoot);
             env["LARP_DSTORAGE_CACHE_GB"] = ComputeDstorageCapGb(freeGb).ToString(CultureInfo.InvariantCulture);
 
-            int af;
-            if (int.TryParse(_cfg.ForceAf, out af) && af > 0) env["LARP_ANISO"] = af.ToString(CultureInfo.InvariantCulture);
+            if (string.Equals(_cfg.ForceAf, "16_all", StringComparison.OrdinalIgnoreCase))
+            {
+                env["LARP_ANISO"] = "16";
+                env["LARP_ANISO_ALL"] = "1";
+            }
+            else
+            {
+                int af;
+                if (int.TryParse(_cfg.ForceAf, out af) && af > 0) env["LARP_ANISO"] = af.ToString(CultureInfo.InvariantCulture);
+            }
 
             int streamMb;
             if (_cfg.StreamBudget != "Auto" && int.TryParse(_cfg.StreamBudget, out streamMb) && streamMb > 0)
@@ -9762,7 +10039,7 @@ namespace AmerLauncher
             bool useTemp60 = _cfg.Force60Hz && !precompile;
             if (_cfg.AfterLaunch == "close" && !precompile && !useTemp60)
             {
-                ProcessStartInfo dpsi = new ProcessStartInfo { FileName = "cmd.exe", Arguments = string.Format("/c \"\"{0}\" {1} > \"{2}\" 2>&1\"", nativeExe, argLine, _activeLogPath), WorkingDirectory = nativeDir, UseShellExecute = false, CreateNoWindow = true };
+                ProcessStartInfo dpsi = new ProcessStartInfo { FileName = nativeExe, Arguments = argLine, WorkingDirectory = nativeDir, UseShellExecute = false, CreateNoWindow = true };
                 ScrubAndSetEnv(dpsi, env);
                 Process.Start(dpsi);
                 Application.Exit();
@@ -9947,8 +10224,13 @@ namespace AmerLauncher
             if (_cfg.NoTearing) env["LARP_NO_TEARING"] = "1";
             if (_cfg.Trainer) env["LARP_TRAINER"] = "1";
 
-            int af;
-            if (int.TryParse(_cfg.ForceAf, out af) && af > 0) env["LARP_FORCE_AF"] = af.ToString(CultureInfo.InvariantCulture);
+            if (string.Equals(_cfg.ForceAf, "16_all", StringComparison.OrdinalIgnoreCase))
+                env["LARP_FORCE_AF"] = "16";
+            else
+            {
+                int af;
+                if (int.TryParse(_cfg.ForceAf, out af) && af > 0) env["LARP_FORCE_AF"] = af.ToString(CultureInfo.InvariantCulture);
+            }
 
             ApplyDualSenseEnv(env, false, false);
 
@@ -10391,6 +10673,49 @@ namespace AmerLauncher
             return true;
         }
 
+        private bool ConfirmDiskSpaceBeforeLaunch(bool precompile)
+        {
+            if (precompile) return true;
+            long freeGbPre = GetFreeDiskGb(_larpRoot);
+            if (freeGbPre < 6)
+            {
+                double freeExactPre = GetFreeDiskGbExact(_larpRoot);
+                string rootDrive = Path.GetPathRoot(Path.GetFullPath(_larpRoot));
+                DialogResult drDisk = MessageBox.Show(
+                    string.Format(CultureInfo.InvariantCulture,
+                        "Drive {0} only has {1:F1} GB free.\n\n" +
+                        "Streaming cache is OFF, which can cause stuttering.\n" +
+                        "Free up at least 10 GB for smooth gameplay.\n\n" +
+                        "Yes = Play anyway\nNo = Clean Disk Space\nCancel = Back",
+                        rootDrive, freeExactPre),
+                    "AMER \u2014 Low Disk Space",
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Warning);
+                if (drDisk == DialogResult.No) { OpenDiskCleanupHelper(); return false; }
+                return drDisk == DialogResult.Yes;
+            }
+            else if (freeGbPre < 10 && !_diskSuboptPrompted)
+            {
+                _diskSuboptPrompted = true;
+                double freeExactPre = GetFreeDiskGbExact(_larpRoot);
+                string rootDrive = Path.GetPathRoot(Path.GetFullPath(_larpRoot));
+                int capPre = ComputeDstorageCapGb(freeGbPre);
+                DialogResult drDisk = MessageBox.Show(
+                    string.Format(CultureInfo.InvariantCulture,
+                        "Drive {0} only has {1:F1} GB free.\n\n" +
+                        "Streaming cache is limited to {2} GB.\n" +
+                        "Free up at least 10 GB for smoother city loading.\n\n" +
+                        "Yes = Play anyway\nNo = Clean Disk Space\nCancel = Back",
+                        rootDrive, freeExactPre, capPre),
+                    "AMER \u2014 Low Disk Space",
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Warning);
+                if (drDisk == DialogResult.No) { OpenDiskCleanupHelper(); return false; }
+                return drDisk == DialogResult.Yes;
+            }
+            return true;
+        }
+
         private void ShowNvDriverInfoDialog()
         {
             if (!_gpu.IsNvidia)
@@ -10545,7 +10870,7 @@ namespace AmerLauncher
                     WorkingDirectory = _larpRoot,
                     UseShellExecute = true,
                     Verb = "runas",
-                    WindowStyle = ProcessWindowStyle.Hidden
+                    WindowStyle = ProcessWindowStyle.Minimized
                 };
                 using (Process p = Process.Start(psi))
                 {
@@ -10840,24 +11165,15 @@ namespace AmerLauncher
                 MessageBoxIcon.Question);
             if (confirm != DialogResult.Yes) return;
 
-            string psScript = string.Format(CultureInfo.InvariantCulture,
-                "$ErrorActionPreference='Stop'; " +
-                "$cs=Get-CimInstance Win32_ComputerSystem; " +
-                "if($cs.AutomaticManagedPagefile){{ Set-CimInstance -InputObject $cs -Property @{{AutomaticManagedPagefile=$false}} }}; " +
-                "Get-CimInstance Win32_PageFileSetting -ErrorAction SilentlyContinue | Remove-CimInstance -ErrorAction SilentlyContinue; " +
-                "New-CimInstance -ClassName Win32_PageFileSetting -Property @{{Name='{0}';InitialSize={1};MaximumSize={2}}} | Out-Null",
-                pfPath.Replace("'", "''"), initMb, maxMb);
-            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
-
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo
                 {
-                    FileName = "powershell.exe",
-                    Arguments = "-NoProfile -ExecutionPolicy Bypass -EncodedCommand " + encoded,
+                    FileName = Application.ExecutablePath,
+                    Arguments = string.Format(CultureInfo.InvariantCulture, "--set-pagefile \"{0}\" {1} {2}", pfPath, initMb, maxMb),
                     UseShellExecute = true,
                     Verb = "runas",
-                    WindowStyle = ProcessWindowStyle.Hidden
+                    WindowStyle = ProcessWindowStyle.Minimized
                 };
                 using (Process p = Process.Start(psi))
                 {
@@ -12369,41 +12685,114 @@ namespace AmerLauncher
 
         public static void LaunchSwapperAndRestart(StagedUpdate staged)
         {
-            int pid = Process.GetCurrentProcess().Id;
-            string ps = string.Format(
-                "$ErrorActionPreference='SilentlyContinue'\r\n" +
-                "try {{ Wait-Process -Id {0} -Timeout 15 }} catch {{}}\r\n" +
-                "Start-Sleep -Milliseconds 300\r\n" +
-                "$exe = '{1}'\r\n" +
-                "$new = '{2}'\r\n" +
-                "$bak = $exe + '.bak'\r\n" +
-                "for ($i = 0; $i -lt 25; $i++) {{\r\n" +
-                "  try {{\r\n" +
-                "    if (Test-Path -LiteralPath $exe) {{ Copy-Item -LiteralPath $exe -Destination $bak -Force }}\r\n" +
-                "    Move-Item -LiteralPath $new -Destination $exe -Force\r\n" +
-                "    break\r\n" +
-                "  }} catch {{ Start-Sleep -Milliseconds 250 }}\r\n" +
-                "}}\r\n" +
-                "Remove-Item -LiteralPath '{3}' -Recurse -Force\r\n" +
-                "if (Test-Path -LiteralPath $exe) {{ Start-Process -FilePath $exe -WorkingDirectory '{4}' }}\r\n",
-                pid,
-                EscapePsSingle(staged.ExePath),
-                EscapePsSingle(staged.NewExePath),
-                EscapePsSingle(staged.TempRoot),
-                EscapePsSingle(staged.LarpRoot));
+            if (staged == null || string.IsNullOrEmpty(staged.ExePath) || string.IsNullOrEmpty(staged.NewExePath))
+                throw new InvalidOperationException("Invalid staged update metadata.");
+            if (!File.Exists(staged.NewExePath))
+                throw new FileNotFoundException("Staged launcher executable not found.", staged.NewExePath);
 
-            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(ps));
+            string exe = staged.ExePath;
+            string bak = exe + ".bak";
+            string old = exe + ".old";
+
+            try { if (File.Exists(exe)) File.Copy(exe, bak, true); } catch { }
+
+            if (File.Exists(old))
+            {
+                try { File.Delete(old); }
+                catch { old = exe + ".old." + Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture); }
+            }
+
+            // Windows allows renaming a running executable within the same directory.
+            // This avoids spawning PowerShell or cmd.exe helper scripts during self-update.
+            File.Move(exe, old);
+            try
+            {
+                File.Move(staged.NewExePath, exe);
+            }
+            catch
+            {
+                try { if (!File.Exists(exe) && File.Exists(old)) File.Move(old, exe); } catch { }
+                throw;
+            }
+
+            try
+            {
+                if (!string.IsNullOrEmpty(staged.TempRoot) && Directory.Exists(staged.TempRoot))
+                    Directory.Delete(staged.TempRoot, true);
+            }
+            catch { }
+
+            string restartArgs = string.Format(CultureInfo.InvariantCulture, "--cleanup-update \"{0}\" \"{1}\"",
+                old, staged.TempRoot ?? "");
             Process.Start(new ProcessStartInfo
             {
-                FileName = "powershell.exe",
-                Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + encoded,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden
+                FileName = exe,
+                Arguments = restartArgs,
+                WorkingDirectory = staged.LarpRoot,
+                UseShellExecute = false
             });
         }
 
-        private static string EscapePsSingle(string s) { return (s ?? "").Replace("'", "''"); }
+        public static void CleanupStaleUpdateArtifacts(string exePath, string[] args)
+        {
+            if (string.IsNullOrEmpty(exePath)) return;
+            string exeDir = "";
+            try { exeDir = Path.GetFullPath(Path.GetDirectoryName(exePath) ?? ""); } catch { return; }
+
+            string argOld = null;
+            string argTemp = null;
+            if (args != null && args.Length >= 2 && string.Equals(args[0], "--cleanup-update", StringComparison.OrdinalIgnoreCase))
+            {
+                argOld = args[1];
+                if (args.Length >= 3) argTemp = args[2];
+            }
+
+            string defaultOld = exePath + ".old";
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                for (int attempt = 0; attempt < 6; attempt++)
+                {
+                    bool allDone = true;
+                    string[] candidates = string.IsNullOrEmpty(argOld) ? new string[] { defaultOld } : new string[] { defaultOld, argOld };
+                    for (int i = 0; i < candidates.Length; i++)
+                    {
+                        string p = candidates[i];
+                        if (string.IsNullOrEmpty(p) || !File.Exists(p)) continue;
+                        try
+                        {
+                            string full = Path.GetFullPath(p);
+                            string dir = Path.GetFullPath(Path.GetDirectoryName(full) ?? "");
+                            string name = Path.GetFileName(full) ?? "";
+                            if (string.Equals(dir, exeDir, StringComparison.OrdinalIgnoreCase) &&
+                                name.IndexOf(".exe.old", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                File.Delete(full);
+                            }
+                        }
+                        catch { allDone = false; }
+                    }
+
+                    if (!string.IsNullOrEmpty(argTemp) && Directory.Exists(argTemp))
+                    {
+                        try
+                        {
+                            string tempBase = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\') + "\\";
+                            string fullTemp = Path.GetFullPath(argTemp);
+                            string folderName = Path.GetFileName(fullTemp.TrimEnd('\\')) ?? "";
+                            if (fullTemp.StartsWith(tempBase, StringComparison.OrdinalIgnoreCase) &&
+                                folderName.StartsWith("amer-update-", StringComparison.OrdinalIgnoreCase))
+                            {
+                                Directory.Delete(fullTemp, true);
+                            }
+                        }
+                        catch { allDone = false; }
+                    }
+
+                    if (allDone) break;
+                    Thread.Sleep(350);
+                }
+            });
+        }
 
         private static string ResolveBundleRoot(string extractDir)
         {

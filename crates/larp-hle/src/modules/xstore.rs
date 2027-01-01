@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer)
 //! XStore as an offline console answers it: the game's own licence is
 //! local and active (a full, owned game); the user owns no add-ons; what
 //! needs the store service (catalog, consumables, purchase and update

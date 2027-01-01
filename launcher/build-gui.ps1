@@ -318,11 +318,13 @@ if ($outDir -and (-not (Test-Path -LiteralPath $outDir))) {
 }
 
 # 3. Compile with csc.exe (.NET 4.8)
+$manifestFile = Join-Path $scriptDir "amer.manifest"
 $cscArgs = @(
     "/nologo",
     "/target:winexe",
     "/platform:x64",
     "/optimize+",
+    "/highentropyva+",
     "/warn:4",
     "/win32icon:$icoFile",
     "/out:$OutputPath",
@@ -333,6 +335,9 @@ $cscArgs = @(
     "/r:System.IO.Compression.FileSystem.dll",
     "/r:System.Windows.Forms.dll"
 )
+if (Test-Path -LiteralPath $manifestFile) {
+    $cscArgs += "/win32manifest:$manifestFile"
+}
 if (Test-Path -LiteralPath $logoPng) {
     $cscArgs += "/resource:$logoPng,amer_logo.png"
 }
@@ -343,6 +348,10 @@ if (Test-Path -LiteralPath $keyartJpg) {
 $kofiPng = Join-Path $scriptDir "kofi-cup.png"
 if (Test-Path -LiteralPath $kofiPng) {
     $cscArgs += "/resource:$kofiPng,amer_kofi.png"
+}
+$fluxerPng = Join-Path $scriptDir "fluxer-logo.png"
+if (Test-Path -LiteralPath $fluxerPng) {
+    $cscArgs += "/resource:$fluxerPng,amer_fluxer.png"
 }
 $drawnSeedGz = Join-Path $scriptDir "pipeline-seed-drawn.txt.gz"
 $quadSeedGz  = Join-Path $scriptDir "pipeline-seed-quad.txt.gz"

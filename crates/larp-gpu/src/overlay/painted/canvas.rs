@@ -43,6 +43,7 @@ impl Face {
 
 /// Horizontal placement of a text.
 #[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)]
 pub(crate) enum Align {
     Left,
     Right,
@@ -60,6 +61,7 @@ impl Canvas {
     }
 
     /// Filled solid/translucent rectangle in canvas pixel coordinates.
+    #[allow(dead_code)]
     pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 3], alpha: f32) {
         if w <= 0.0 || h <= 0.0 || alpha <= 0.0 {
             return;

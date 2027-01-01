@@ -337,6 +337,8 @@ pub(crate) fn init() {
         if !backend_streamline() {
             return;
         }
+        crate::mfg::install_load_hook();
+        crate::mfg::try_unlock_loaded_providers();
         match load_and_init() {
             Ok(()) => {}
             Err(why) => {
@@ -752,6 +754,8 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         return None;
     }
     let sl = SL.get()?;
+    crate::mfg::set_device_adapter(made);
+    crate::mfg::install_load_hook();
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
     if code != 0 {
@@ -783,6 +787,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     };
     log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
     log_version(sl, abi::FEATURE_REFLEX, "Reflex");
+    crate::mfg::try_unlock_loaded_providers();
     let reflex = functions.reflex_set_options.is_some() && functions.reflex_sleep.is_some() && functions.pcl_set_marker.is_some();
     let have = reflex && functions.dlssg_set_options.is_some() && functions.dlssg_get_state.is_some();
     let _ = FUNCTIONS.set(functions);
