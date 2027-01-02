@@ -1804,7 +1804,7 @@ mod tests {
 
         let to_u16 = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
         assert!(is_dlssg_provider_utf16(
-            &to_u16(r"D:\Larp\bin\dlss\NVNGX_DLSSG.DLL"),
+            &to_u16(r"C:\Games\AMER\bin\dlss\NVNGX_DLSSG.DLL"),
             &to_u16("NVNGX_DLSSG.DLL")
         ));
         assert!(is_dlssg_provider_utf16(
@@ -1816,7 +1816,7 @@ mod tests {
             &to_u16("160.bin")
         ));
         assert!(!is_dlssg_provider_utf16(
-            &to_u16(r"D:\Larp\bin\dlss\nvngx_dlss.dll"),
+            &to_u16(r"C:\Games\AMER\bin\dlss\nvngx_dlss.dll"),
             &to_u16("nvngx_dlss.dll")
         ));
     }

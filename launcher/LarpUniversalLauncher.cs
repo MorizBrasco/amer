@@ -32,8 +32,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Moriz Brasco / AMER")]
 [assembly: AssemblyProduct("AMER")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Moriz Brasco — GNU GPL-3.0-or-later")]
-[assembly: AssemblyVersion("7.0.5.0")]
-[assembly: AssemblyFileVersion("7.0.5.0")]
+[assembly: AssemblyVersion("7.0.6.0")]
+[assembly: AssemblyFileVersion("7.0.6.0")]
 
 namespace AmerLauncher
 {
@@ -864,13 +864,38 @@ namespace AmerLauncher
             return "Auto";
         }
 
+        public static string AlignResolution(int w, int h)
+        {
+            int aw = Math.Max(640, w & ~15);
+            int ah = Math.Max(360, h & ~1);
+            return string.Format(CultureInfo.InvariantCulture, "{0}x{1}", aw, ah);
+        }
+
+        public static string NormalizeResolutionString(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "Auto";
+            string trimmed = raw.Trim();
+            if (trimmed.Equals("Auto", StringComparison.OrdinalIgnoreCase)) return "Auto";
+            string s = trimmed.ToLowerInvariant().Replace(" ", "").Replace("*", "x").Replace("\u00D7", "x");
+            string[] parts = s.Split('x');
+            int w, h;
+            if (parts.Length == 2
+                && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out w)
+                && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out h)
+                && w >= 640 && w <= 7680 && h >= 480 && h <= 4320)
+            {
+                return AlignResolution(w, h);
+            }
+            return trimmed;
+        }
+
         public static LauncherConfig CreateAutoDefault(NativeApi.GpuInfo gpu, Size nativeRes)
         {
             LauncherConfig c = new LauncherConfig();
             if (gpu.Is4GbVram && (nativeRes.Width > 1280 || nativeRes.Height > 720))
                 c.Resolution = "1280x720";
             else
-                c.Resolution = string.Format("{0}x{1}", nativeRes.Width, nativeRes.Height);
+                c.Resolution = AlignResolution(nativeRes.Width, nativeRes.Height);
             if (gpu.IsNvidia && !gpu.IsGtx16 && !gpu.IsLegacyNoMesh)
             {
                 c.Upscaler = "dlss";
@@ -939,7 +964,7 @@ namespace AmerLauncher
                                 }
                             }
                             break;
-                        case "resolution": c.Resolution = v; break;
+                        case "resolution": c.Resolution = NormalizeResolutionString(v); break;
                         case "display_mode": c.DisplayMode = v; break;
                         case "upscaler": c.Upscaler = v; break;
                         case "upscaler_scale": c.UpscalerScale = v; break;
@@ -968,7 +993,7 @@ namespace AmerLauncher
                         case "pre6gb_console": c.Pre6GbConsole = v; break;
                         case "pre6gb_stream_budget": c.Pre6GbStreamBudget = v; break;
                         case "pre6gb_upscaler_scale": c.Pre6GbUpscalerScale = v; break;
-                        case "pre4gb_resolution": c.Pre4GbResolution = v; break;
+                        case "pre4gb_resolution": c.Pre4GbResolution = string.IsNullOrWhiteSpace(v) ? "" : NormalizeResolutionString(v); break;
                         case "pre4gb_frame_gen": c.Pre4GbFrameGen = v; break;
                         case "pre4gb_dlss_rr": c.Pre4GbDlssRr = v; break;
                         case "force_60hz": c.Force60Hz = b; break;
@@ -4726,7 +4751,7 @@ namespace AmerLauncher
     // ========================================================================
     class LauncherForm : Form
     {
-        private const string AppVersion = "7.0.5";
+        private const string AppVersion = "7.0.6";
         private readonly string _larpRoot, _configPath;
         private readonly NativeApi.GpuInfo _gpu;
         private readonly Size _nativeRes;
@@ -5440,14 +5465,21 @@ namespace AmerLauncher
             Controls.Add(_topBar);
         }
 
+        private string ResolveEffectiveResolution()
+        {
+            if (_cfg == null || string.IsNullOrEmpty(_cfg.Resolution) || _cfg.Resolution.Equals("Auto", StringComparison.OrdinalIgnoreCase))
+                return LauncherConfig.AlignResolution(_nativeRes.Width, _nativeRes.Height);
+            return LauncherConfig.NormalizeResolutionString(_cfg.Resolution);
+        }
+
         private List<string> BuildResolutionList()
         {
             List<string> items = new List<string>
             {
-                string.Format("{0}x{1}", _nativeRes.Width, _nativeRes.Height),
+                LauncherConfig.AlignResolution(_nativeRes.Width, _nativeRes.Height),
                 "1280x720",
                 "1280x800",
-                "1366x768",
+                "1360x768",
                 "1440x900",
                 "1600x900",
                 "1664x936",
@@ -5465,7 +5497,7 @@ namespace AmerLauncher
             };
             if (!string.IsNullOrEmpty(_cfg.Resolution) && !_cfg.Resolution.Equals("Auto", StringComparison.OrdinalIgnoreCase))
             {
-                items.Insert(0, _cfg.Resolution);
+                items.Insert(0, LauncherConfig.NormalizeResolutionString(_cfg.Resolution));
             }
             List<string> unique = items.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             unique.Add("Custom...");
@@ -5480,9 +5512,10 @@ namespace AmerLauncher
             string[] parts = s.Split('x');
             if (parts.Length != 2) return false;
             int w, h;
-            if (!int.TryParse(parts[0], out w) || !int.TryParse(parts[1], out h)) return false;
+            if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out w)
+                || !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out h)) return false;
             if (w < 640 || w > 7680 || h < 480 || h > 4320) return false;
-            normalized = string.Format("{0}x{1}", w, h);
+            normalized = LauncherConfig.AlignResolution(w, h);
             return true;
         }
 
@@ -5514,7 +5547,7 @@ namespace AmerLauncher
         {
             if (string.Equals(val, "Custom...", StringComparison.OrdinalIgnoreCase))
             {
-                string cur = string.IsNullOrEmpty(_cfg.Resolution) ? string.Format("{0}x{1}", _nativeRes.Width, _nativeRes.Height) : _cfg.Resolution;
+                string cur = ResolveEffectiveResolution();
                 string input = PromptCustomText("Custom Resolution", "Enter resolution as WidthxHeight (e.g. 1728x972, 1600x900):", cur);
                 string norm;
                 if (input != null && TryParseResolution(input, out norm))
@@ -5528,13 +5561,13 @@ namespace AmerLauncher
             }
             else if (!string.IsNullOrWhiteSpace(val))
             {
-                _cfg.Resolution = val.Trim();
+                _cfg.Resolution = LauncherConfig.NormalizeResolutionString(val);
             }
 
             _loadingUi = true;
             try
             {
-                string active = string.IsNullOrEmpty(_cfg.Resolution) ? string.Format("{0}x{1}", _nativeRes.Width, _nativeRes.Height) : _cfg.Resolution;
+                string active = ResolveEffectiveResolution();
                 if (_ddRes != null) _ddRes.SelectedValue = active;
             }
             finally { _loadingUi = false; }
@@ -8602,8 +8635,7 @@ namespace AmerLauncher
             try
             {
                 NormalizeFgBackend();
-                string res = (_cfg.Resolution == "Auto" || string.IsNullOrEmpty(_cfg.Resolution))
-                    ? string.Format("{0}x{1}", _nativeRes.Width, _nativeRes.Height) : _cfg.Resolution;
+                string res = ResolveEffectiveResolution();
                 if (_ddRes != null) _ddRes.SelectedValue = res;
                 SyncFpsCapControl();
 
@@ -9427,8 +9459,7 @@ namespace AmerLauncher
                 if (_ddStreamBudget != null) _ddStreamBudget.SelectedValue = _cfg.StreamBudget;
                 if (_ddRes != null)
                 {
-                    string resUi = (_cfg.Resolution == "Auto" || string.IsNullOrEmpty(_cfg.Resolution))
-                        ? string.Format("{0}x{1}", _nativeRes.Width, _nativeRes.Height) : _cfg.Resolution;
+                    string resUi = ResolveEffectiveResolution();
                     _ddRes.SelectedValue = resUi;
                 }
                 if (_ddScale != null) _ddScale.SelectedIndex = FindNearestNumericIndex(ScaleValues, _cfg.UpscalerScale, 4);
@@ -9485,8 +9516,7 @@ namespace AmerLauncher
         {
             if (_cfg == null || string.IsNullOrEmpty(_larpRoot)) return;
             bool isNative = forceNativeOpt.HasValue ? forceNativeOpt.Value : IsEffectiveNativePc();
-            string res = (_cfg.Resolution == "Auto" || string.IsNullOrEmpty(_cfg.Resolution))
-                ? string.Format("{0}x{1}", _nativeRes.Width, _nativeRes.Height) : _cfg.Resolution;
+            string res = ResolveEffectiveResolution();
             int capParsed;
             string capStr = int.TryParse(_cfg.FpsCap, NumberStyles.Integer, CultureInfo.InvariantCulture, out capParsed)
                 ? Math.Max(15, Math.Min(120, capParsed)).ToString(CultureInfo.InvariantCulture)
@@ -9720,8 +9750,7 @@ namespace AmerLauncher
 
             Dictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             List<string> args = new List<string>();
-            string res = (_cfg.Resolution == "Auto" || string.IsNullOrEmpty(_cfg.Resolution))
-                ? string.Format("{0}x{1}", _nativeRes.Width, _nativeRes.Height) : _cfg.Resolution;
+            string res = ResolveEffectiveResolution();
 
             env["LARP_GAME_DIR"] = _gameDir;
             env["LARP_CACHE_DIR"] = Path.Combine(_larpRoot, cacheSubDir);
@@ -10057,8 +10086,7 @@ namespace AmerLauncher
             if (!string.IsNullOrWhiteSpace(_cfg.Prompts)) SaveSingleKeybind("Prompts", _cfg.Prompts, true);
 
             Dictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            string res = (_cfg.Resolution == "Auto" || string.IsNullOrEmpty(_cfg.Resolution))
-                ? string.Format("{0}x{1}", _nativeRes.Width, _nativeRes.Height) : _cfg.Resolution;
+            string res = ResolveEffectiveResolution();
 
             env["LARP_GAME_DIR"] = _gameDir;
             env["LARP_DATA_DIR"] = Path.Combine(_larpRoot, "data");
