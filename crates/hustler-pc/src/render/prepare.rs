@@ -100,6 +100,11 @@ impl Ready {
         });
         let of = compiled::name(of, &fading_in(folder).to_le_bytes());
         let of = if super::meshtrim::enabled() { compiled::name(of, super::meshtrim::version()) } else { of };
+        let of = if super::promoted_rows_opt::enabled() {
+            compiled::name(of, super::promoted_rows_opt::version())
+        } else {
+            of
+        };
         Ready { folder: folder.to_owned(), file: folder.join(format!("ready-{:016x}.bin", program as u64)), of }
     }
 

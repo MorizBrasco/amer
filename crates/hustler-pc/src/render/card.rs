@@ -165,7 +165,7 @@ pub(super) fn look() {
     IS_SHORT.store(short, Relaxed);
     if let Some([used, room]) = eff {
         crate::engine::pressure::tick(used, room);
-        crate::system::streamed::tick_with(used, room);
+        crate::system::streamed::tick_with(used, room, super::governor::demoted_bytes());
     }
 }
 
@@ -433,7 +433,7 @@ pub(super) fn make() -> Result<(), String> {
             blackwell,
             _samplers: samplers,
         });
-        if is_tight() {
+        if should_reserve_vram(said.DedicatedVideoMemory as u64, is_uma(), std::env::var("LARP_PC_VRAM_RESERVE").ok().as_deref()) {
             reserve_local_vram(&card);
         }
         return Ok(());
@@ -441,7 +441,17 @@ pub(super) fn make() -> Result<(), String> {
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
 }
 
-/// Hints WDDM to protect the game's working set on tight (`<= 6,800 MiB`) GPUs via `SetVideoMemoryReservation`.
+/// Maximum dedicated VRAM (`<= 12.5 GiB` covers 4/6/8/10/12 GB discrete GPUs) that hints WDDM to protect working set.
+const RESERVE_VRAM_MAX: u64 = 12_800 << 20;
+
+fn should_reserve_vram(dedicated: u64, uma: bool, raw_env: Option<&str>) -> bool {
+    if raw_env.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")) {
+        return false;
+    }
+    !uma && dedicated > 0 && dedicated <= RESERVE_VRAM_MAX
+}
+
+/// Hints WDDM to protect the game's working set on `<= 12 GB` discrete GPUs via `SetVideoMemoryReservation` (`LARP_PC_VRAM_RESERVE=0` disables).
 fn reserve_local_vram(card: &IDXGIAdapter1) {
     let Ok(adapter3) = card.cast::<IDXGIAdapter3>() else { return };
     let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -491,6 +501,18 @@ mod tests {
         assert!(shares_memory(true, Some([[1 << 30, 2 << 30], [0, 14 << 30]])));
         // A 2 GiB BIOS UMA carveout where DXGI places all unified memory in LOCAL (`non_local_room == 0`).
         assert!(shares_memory(false, Some([[5 << 30, 8 << 30], [0, 0]])));
+    }
+
+    #[test]
+    fn vram_reservation_covers_4_to_12gb_discrete_cards_and_honors_kill_switch() {
+        for mib in [4_096u64, 6_144, 8_192, 10_240, 12_288] {
+            assert!(should_reserve_vram(mib << 20, false, None), "{mib} MiB discrete should reserve");
+        }
+        assert!(!should_reserve_vram(16_384 << 20, false, None), "16 GB discrete leaves reservation untouched");
+        assert!(!should_reserve_vram(8_192 << 20, true, None), "UMA/iGPU must not reserve system RAM");
+        assert!(!should_reserve_vram(0, false, None));
+        assert!(!should_reserve_vram(6_144 << 20, false, Some("0")));
+        assert!(!should_reserve_vram(8_192 << 20, false, Some("off")));
     }
 
     #[test]

@@ -1221,8 +1221,15 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let h = hash(&c);
     let mut f = Feed(blake3::Hasher::new());
     // Hash the stored code once for both the replacements and their LDS allocation.
-    let mut any = super::translated_program(&c)
+    let program = super::translated_program(&c);
+    let mut any = program
+        .as_ref()
         .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
+    // Cache tag when `LARP_PROMOTED_ROW_ZERO=0` disables VODKA #3894 promoted-CBV row hiding.
+    if !super::lower::promoted_row_zero() && program.is_ok_and(|p| super::lower::user_zero_wanted(p.stage)) {
+        f.u64(0x6e61_6d65_645f_726f);
+        any = true;
+    }
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {

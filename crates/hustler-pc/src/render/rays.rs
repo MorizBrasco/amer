@@ -276,6 +276,8 @@ struct Taken {
     len: u64,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
+    /// It lies among all others in place of a piece of the stretch beginning here ([`bvh_mem_eh`]), and goes with it at the latest.
+    instead: Option<u64>,
     built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
@@ -846,7 +848,7 @@ impl Rays {
         let mut stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = stretches.iter().position(|s| s.0 == at) {
             let (at, bytes) = stretches.swap_remove(i);
-            let left: Vec<_> = self.taken().extract_if(|a, _| (at..at + bytes).contains(a)).collect();
+            let left: Vec<_> = self.taken().extract_if(|a, t| (at..at + bytes).contains(a) || t.instead == Some(at)).collect();
             left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
             self.structures.leave_bare(at, bytes, now);
             return true;
@@ -1106,19 +1108,21 @@ impl Rays {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
-        let (mut alive, mut pieces, mut built) = (0u64, 0u64, 0u64);
+        let (mut alive, mut pieces, mut instead, mut built) = (0u64, 0u64, 0u64, 0u64);
         for t in self.taken().values() {
             alive += 1;
             pieces += if t.dealt { t.len } else { 0 };
+            instead += if t.instead.is_some() { t.len } else { 0 };
             built += u64::from(t.built.is_some());
         }
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
+        let instead_note = if instead != 0 { format!("; {} MiB among all others in place of pieces", instead >> 20) } else { String::new() };
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory, {} fast-trace BLAS; \
-             {} file builds with matching metadata, packed indices reused {} on builds and {} on refits; {} benches ({} MiB); {} file waits (most {}/frame, peak {} of {} MiB)",
+             {} file builds with matching metadata, packed indices reused {} on builds and {} on refits; {} benches ({} MiB); {} file waits (most {}/frame, peak {} of {} MiB){instead_note}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -1189,6 +1193,8 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
     Ok(at)
 }
 
+#[path = "rays_bvh_mem.rs"]
+pub(super) mod bvh_mem_eh;
 #[path = "rays_turns.rs"]
 mod turns;
 use turns::Turns;

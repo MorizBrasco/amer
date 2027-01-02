@@ -49,7 +49,7 @@ use super::finished::Finished;
 use super::formats::{Formats, plain};
 use super::pack::{Code, Pack};
 use super::plan::{Plan, Source};
-use super::{joined, meshtrim, rectangles, rootsig, sampler_places, slow, values};
+use super::{joined, meshtrim, promoted_rows_opt, rectangles, rootsig, sampler_places, slow, values};
 
 /// shaders/quad_mask.hlsl, as its header says how.
 pub const QUAD_MASK_SHADER: &[u8] = include_bytes!("../../shaders/quad_mask.dxil");
@@ -1299,6 +1299,11 @@ impl Recipe {
         let name = compiled::name(self.name, mark(first));
         let name = pixel.map_or(name, |p| compiled::name(name, mark(p)));
         let name = if self.trims(first, pixel) { compiled::name(name, meshtrim::version()) } else { name };
+        let name = if self.hides_promoted_rows(first, pixel) {
+            compiled::name(name, promoted_rows_opt::version())
+        } else {
+            name
+        };
         // (The stage between them is ours, and may change from one version of this program to the next.)
         let between = if self.rectangles == Rectangles::GeometryStage { rectangles::stage(first).ok() } else { None };
         between.map_or(name, |stage| compiled::name(name, mark(stage)))
@@ -1307,6 +1312,15 @@ impl Recipe {
     /// Whether the mesh program hands on so much that is not read that the card would hold more of its groups without ([`meshtrim`]).
     fn trims(&self, first: &[u8], pixel: Option<&[u8]>) -> bool {
         self.programs.first.stage == Stage::Mesh && pixel.is_some_and(|pixel| meshtrim::may(first, pixel))
+    }
+
+    /// Whether either stage has promoted root CBVs rewritten at runtime for NVIDIA (`promoted_rows_opt`).
+    fn hides_promoted_rows(&self, first: &[u8], pixel: Option<&[u8]>) -> bool {
+        promoted_rows_opt::may(self.programs.first.stage, first, &self.programs.first.bindings)
+            || match (&self.programs.pixel, pixel) {
+                (Pixel::Of(p), Some(code)) => promoted_rows_opt::may(p.stage, code, &p.bindings),
+                _ => false,
+            }
     }
 
     /// The pipeline state with these two codes for the programs, and what the driver made of it before, if that is known.
@@ -1338,6 +1352,13 @@ impl Recipe {
     {
         let trimmed = pixel.filter(|_| self.trims(first, pixel)).and_then(|pixel| meshtrim::trim(first, pixel));
         let (first, pixel) = trimmed.as_deref().map_or((first, pixel), |[first, pixel]| (first.as_slice(), Some(pixel.as_slice())));
+        let first_hidden = promoted_rows_opt::hide(self.programs.first.stage, first, &self.programs.first.bindings);
+        let first = first_hidden.as_deref().map(Vec::as_slice).unwrap_or(first);
+        let pixel_hidden = match (&self.programs.pixel, pixel) {
+            (Pixel::Of(p), Some(code)) => promoted_rows_opt::hide(p.stage, code, &p.bindings),
+            _ => None,
+        };
+        let pixel = pixel_hidden.as_deref().map(Vec::as_slice).or(pixel);
         let mut stream = Stream::default();
         stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, self.signature.as_raw());
         if let Some(b) = before {

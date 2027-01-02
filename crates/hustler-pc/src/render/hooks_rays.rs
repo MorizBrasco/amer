@@ -73,6 +73,9 @@ extern "system" fn memory(bytes: u64, of_heap: u8) -> u64 {
             0
         });
     }
+    if let Some(at) = rays.instead_of_piece(bytes) {
+        return at;
+    }
     let at = original!(O_MEMORY, fn(u64, u8) -> u64, bytes, of_heap);
     if at == 0 || rays.piece(at, bytes) {
         return at;
@@ -401,6 +404,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
                 Err(why) => tracing::warn!("PC renderer: new structures of files do not wait for room: {why}"),
             }
         }
+        super::super::rays::bvh_mem_eh::install(base, instance_flags);
         let was: [u8; 8] = get(base + place::SIZES);
         larp_loader::patch(base + place::SIZES, &was, &(sizes as *const () as usize).to_le_bytes()).map_err(|e| format!("the import of a structure's sizes: {e}"))?;
         larp_loader::call_site(base + place::BYTES_COPIED, &place::BYTES_COPIED_CALL, bytes_copied as *const () as usize)

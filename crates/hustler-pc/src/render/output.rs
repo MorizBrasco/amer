@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! How large the window's buffers are, and where in them the engine's picture lies (`docs/PC_RENDER.md`, "Present").
 //!
 //! The engine makes pictures of a few sizes, all of one shape. With buffers in the picture's size it is Windows that makes them as large as the
@@ -129,6 +132,7 @@ mod tests {
         assert_eq!(place(large, [5120, 1440]).parts([5120, 1440]), [0.25, 0.0, 0.5, 1.0]);
         // Not quite 16:9.
         assert_eq!(of([1280, 720], [1366, 768]), ([0, 0], [1366, 768]));
+        assert_eq!(of([1360, 768], [1366, 768]), ([0, 0], [1366, 768]));
         // Whatever comes, it lies inside and there is some of it.
         for size in [[1, 1], [1, 900], [900, 1], [16384, 2], [3, 16384]] {
             let p = place(large, size);

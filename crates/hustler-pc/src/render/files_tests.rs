@@ -711,4 +711,8 @@ fn kept_floor_holds_while_close_headroom_remains() {
     assert_eq!(floor_from(Some(" 512 "), FLOOR_TIGHT), 512 * MIB);
     assert_eq!(floor_from(Some("99999"), FLOOR_TIGHT), 4096 * MIB);
     assert_eq!(floor_from(Some("bad"), FLOOR_TIGHT), FLOOR_TIGHT);
+    // 4 GB card uses tighter 80 MiB idle kept-texture floor without changing 6 GB (160 MiB) or 8 GB+ (384 MiB).
+    assert_eq!(default_floor_for(true, true), 80 * MIB);
+    assert_eq!(default_floor_for(false, true), 160 * MIB);
+    assert_eq!(default_floor_for(false, false), 384 * MIB);
 }

@@ -4,12 +4,11 @@
 //!
 //! Kept in `tests/` (not `src/`) so `larp_shader::sources()` stays untouched.
 use std::collections::HashMap;
-use std::path::Path;
-
-const CORPUS_PATH: &str = r"D:\Larp\cache\pipelines\created-shaders.bin";
+use std::path::PathBuf;
 
 fn load_selected(want: &[u64]) -> Option<HashMap<u64, Vec<u8>>> {
-    let raw = std::fs::read(Path::new(CORPUS_PATH)).ok()?;
+    let corpus_path = PathBuf::from(std::env::var_os("LARP_TEST_CORPUS")?);
+    let raw = std::fs::read(&corpus_path).ok()?;
     let mut found = HashMap::new();
     let mut off = 8usize;
     while off + 4 <= raw.len() {
@@ -63,6 +62,10 @@ fn stage4a_one_level_and_one_texel_translate_cleanly_and_export_if_requested() {
     };
     larp_shader::emit::set_host_nvidia(true);
     larp_shader::emit::set_host_max_wave(32);
+    // Match `render.pack`'s portable view heap limits (`views::SLOTS - 1 = 999_999`, `views::NULL = 606_782`)
+    // so `createHandleFromHeap` clamps out-of-bounds/empty title indices to `NULL_SLOT` instead of reading garbage.
+    larp_shader::emit::set_view_heap_limit(999_999);
+    larp_shader::emit::set_view_title_limit(606_782);
 
     let out_dir = std::env::var_os("STAGE4A_EXPORT_DIR").map(std::path::PathBuf::from);
     if let Some(dir) = &out_dir {

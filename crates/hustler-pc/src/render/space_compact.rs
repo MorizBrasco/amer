@@ -78,9 +78,9 @@ enum SpillMode {
 
 fn parse_spill_mode(raw: Option<&str>) -> SpillMode {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("0" | "off" | "false" | "no") => SpillMode::Off,
         Some("1" | "on" | "true" | "yes") => SpillMode::ForceOn,
-        _ => SpillMode::Auto,
+        Some("auto") => SpillMode::Auto,
+        _ => SpillMode::Off,
     }
 }
 
@@ -89,9 +89,9 @@ fn spill_mode() -> SpillMode {
     *MODE.get_or_init(|| {
         let mode = parse_spill_mode(std::env::var("LARP_SPACE_SPILL_L0").ok().as_deref());
         match mode {
-            SpillMode::Off => tracing::info!("PC renderer: space L0 cold buffer spill disabled (LARP_SPACE_SPILL_L0=0)"),
+            SpillMode::Off => {}
+            SpillMode::Auto => tracing::info!("PC renderer: space L0 cold buffer spill opted-in (LARP_SPACE_SPILL_L0=auto)"),
             SpillMode::ForceOn => tracing::info!("PC renderer: space L0 cold buffer spill forced ON (LARP_SPACE_SPILL_L0=1)"),
-            SpillMode::Auto => {}
         }
         mode
     })
@@ -1304,9 +1304,10 @@ mod tests {
         assert!(!should_spill_l0_with(SpillMode::Auto, true, 512 * MIB, Some([3360 * MIB, 3367 * MIB]), false));
         assert!(!should_spill_l0_with(SpillMode::ForceOn, false, 0, None, false));
         assert!(should_spill_l0_with(SpillMode::ForceOn, false, 0, None, true));
-        assert_eq!(parse_spill_mode(None), SpillMode::Auto);
+        assert_eq!(parse_spill_mode(None), SpillMode::Off);
         assert_eq!(parse_spill_mode(Some("0")), SpillMode::Off);
         assert_eq!(parse_spill_mode(Some("off")), SpillMode::Off);
+        assert_eq!(parse_spill_mode(Some("auto")), SpillMode::Auto);
         assert_eq!(parse_spill_mode(Some("1")), SpillMode::ForceOn);
     }
 

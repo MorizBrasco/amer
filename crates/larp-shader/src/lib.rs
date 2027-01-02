@@ -86,6 +86,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/columns.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
+        include_str!("emit/bitcode/opt/promoted_rows.rs"),
         include_str!("emit/bitcode/verify.rs"),
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.

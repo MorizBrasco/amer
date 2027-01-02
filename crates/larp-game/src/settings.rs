@@ -274,6 +274,18 @@ pub fn title_lists(width: u32, height: u32) -> bool {
     TITLE_SIZES.contains(&(width, height))
 }
 
+/// Aligns a custom (non-[`TITLE_SIZES`]) output size so its width is a multiple of 16
+/// and its height is even. RAGE9 builds half/quarter/sixteenth mip pyramids and 16-pixel
+/// tile grids for Bloom, Auto-Exposure, and Lens Flare; odd half/quarter widths (such as
+/// `1366x768` -> `683` / `341`) corrupt interior exposure and flare passes.
+/// Sizes already in [`TITLE_SIZES`] are returned unchanged.
+pub fn align_output(width: u32, height: u32) -> (u32, u32) {
+    if title_lists(width, height) {
+        return (width, height);
+    }
+    ((width & !15).max(640), (height & !1).max(360))
+}
+
 /// The largest the title's UI plane (its second set of back buffers) gets
 /// for a `width` x `height` output, for the back-buffer budget: 3840x2160
 /// for the sizes it lists; for any other, the size `larp-ultrawide` lays
@@ -301,12 +313,14 @@ pub fn ui_plane(width: u32, height: u32) -> (u32, u32) {
 /// The size a `LARP_RESOLUTION`-style text names, if it is one of the
 /// Resolution option's choices (case ignored, e.g. `2560x1600`).
 pub fn output_choice(text: &str) -> Option<(u32, u32)> {
+    let text = text.trim();
+    let text = if text.eq_ignore_ascii_case("1366x768") { "1360x768" } else { text };
     let def = SETTINGS
         .iter()
         .find(|s| matches!(s.target, Target::OutputSize { .. }))?;
     def.choices
         .iter()
-        .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
+        .find(|c| c.text.eq_ignore_ascii_case(text))
         .map(|c| size_of(c.value))
 }
 
@@ -530,7 +544,7 @@ pub const SETTINGS: &[Setting] = &[
             c("1664x936", size(1664, 936)),
             c("1600x900", size(1600, 900)),
             c("1440x900", size(1440, 900)),
-            c("1366x768", size(1366, 768)),
+            c("1360x768", size(1360, 768)),
             c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
         ],
@@ -1233,6 +1247,7 @@ mod tests {
             let (w, h) = size_of(c.value);
             assert_eq!(c.text, format!("{w}x{h}"));
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
+            assert_eq!(align_output(w, h), (w, h), "unaligned choice {w}x{h}");
             // Only offer unlisted sizes covered by the hosted patches (16:9, 16:10, or wider).
             if !title_lists(w, h) {
                 assert!(w * 10 >= h * 16, "{w}x{h}");
@@ -1241,7 +1256,12 @@ mod tests {
         }
         assert_eq!(output_choice("1600x900"), Some((1600, 900)));
         assert_eq!(output_choice("1440x900"), Some((1440, 900)));
-        assert_eq!(output_choice("1366x768"), Some((1366, 768)));
+        assert_eq!(output_choice("1360x768"), Some((1360, 768)));
+        assert_eq!(output_choice("1366x768"), Some((1360, 768)));
+        assert_eq!(align_output(1366, 768), (1360, 768));
+        assert_eq!(align_output(1600, 900), (1600, 900));
+        assert_eq!(align_output(1680, 1050), (1680, 1050));
+        assert_eq!(align_output(1920, 1080), (1920, 1080));
         assert_eq!(output_choice("3840x1080"), Some((3840, 1080)));
         assert_eq!(ui_plane(2560, 1600), (3840, 2400));
         assert_eq!(ui_plane(1920, 1200), (3840, 2400));

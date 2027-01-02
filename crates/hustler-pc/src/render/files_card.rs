@@ -66,8 +66,21 @@ fn compact_policy(tight: bool, short: bool, full: bool, heap_size: u64, all: u64
     }
 }
 
+/// Smaller idle spare-texture pool on 4 GB (`< 5 GiB`) cards (`+24 MiB` local VRAM headroom; 0% effect on 6 GB+).
+const SPARE_4GB: u64 = 24 << 20;
+
+fn spare_bytes_for(is_4gb: bool, is_tight: bool) -> u64 {
+    if is_4gb {
+        SPARE_4GB
+    } else if is_tight {
+        48 << 20
+    } else {
+        SPARE
+    }
+}
+
 fn spare_bytes() -> u64 {
-    if super::card::is_tight() { 48 << 20 } else { SPARE }
+    spare_bytes_for(super::card::is_4gb(), super::card::is_tight())
 }
 /// A heap with nothing in it stays so long.
 const KEPT: Duration = Duration::from_secs(5);
@@ -2965,5 +2978,12 @@ mod tests {
         drop(hot_made);
         drop(beside_made);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn four_gb_spare_cap_stays_isolated_from_six_gb_and_wide_cards() {
+        assert_eq!(spare_bytes_for(true, true), 24 << 20);
+        assert_eq!(spare_bytes_for(false, true), 48 << 20);
+        assert_eq!(spare_bytes_for(false, false), SPARE);
     }
 }

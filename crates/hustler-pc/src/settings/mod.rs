@@ -96,6 +96,7 @@ fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
         return Some(None);
     }
     let text = match of.target {
+        Target::OutputSize { .. } if text.eq_ignore_ascii_case("1366x768") => "1360x768",
         Target::ColorFilter if text.eq_ignore_ascii_case("original") => "Off",
         Target::ColorFilter if text.eq_ignore_ascii_case("clean") => "Natural",
         Target::ColorFilter if text.eq_ignore_ascii_case("nextgen") || text.eq_ignore_ascii_case("next_gen") => "Next-Gen",
@@ -126,7 +127,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::DrawScale => part(text, 0.2, 1.5),
         Target::OutputSize { .. } if word == "auto" => crate::system::window::screen_size().map(|(w, h)| listed(w, h)).map(|(w, h)| size(w, h)),
         // (Any size of the table: the largest the engine has in it is taken.)
-        Target::OutputSize { .. } => of.choices.iter().find(|c| c.text == word).map(|c| c.value),
+        Target::OutputSize { .. } => choice(of, &word).flatten().map(|i| of.choices[i].value),
         Target::CrowdDensity | Target::TrafficDensity => part(text, 0.0, 1.5),
         Target::YellowFilter => part(text, 0.0, 1.0),
         // (In hundredths, with or without the sign.)
@@ -1012,6 +1013,8 @@ mod tests {
             ("output_size", "x", None),
             ("resolution", "2560x1440", Some(size(2560, 1440))),
             ("resolution", "2560x1441", None),
+            ("resolution", "1366x768", Some(size(1360, 768))),
+            ("resolution", "1360x768", Some(size(1360, 768))),
             ("resolution", "3440x1440", Some(size(3440, 1440))),
             ("hdr", "true", Some(1.0)),
             ("sun_shadow_sharpness", "100", Some(1.0)),

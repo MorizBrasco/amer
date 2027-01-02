@@ -170,6 +170,13 @@ impl Tiles {
 /// A granule of a window: its step, how many granules the window begins earlier, and the number in it.
 type Place = (u32, u8, u32);
 
+/// A reserved range of low (`< SHORT`) virtual addresses waiting for lazy physical heap backing ([`Space::reserve_near`] / [`Space::back_near`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Near {
+    short: u64,
+    count: u32,
+}
+
 /// The block the engine writes its frames' data into, in one piece for the processor: the arena, and the frame heaps behind it.
 struct Arena {
     /// Where the processor sees it.
@@ -1390,6 +1397,30 @@ impl Space {
         Ok(shown && !needed)
     }
 
+    /// As [`Self::hold`], for GPU-written buffers backed on demand (e.g. hair strands): guarantees local VRAM
+    /// backing and marks every granule `card_writes` so cold compaction / L0 spill never relocates them.
+    pub(crate) fn hold_on_card(&self, address: u64, len: u64) -> Result<bool, String> {
+        let moved = self.hold(address, len)?;
+        self.card_writes(address, len);
+        Ok(moved)
+    }
+
+    /// How many bytes in `[address, address + len)` currently reside in non-local (`L0`) heaps.
+    pub(crate) fn beside_card(&self, address: u64, len: u64) -> u64 {
+        let b = self.lock();
+        Self::touched(address, len)
+            .filter(|(g, _)| b.places.get(g).is_some_and(|tile| b.heaps.get(tile.0 as usize).is_some_and(|t| t.l0)))
+            .count() as u64
+            * GRANULE
+    }
+
+    /// Whether the window these bytes begin in shows no mapped tile (not even a retired tile of a released buffer):
+    /// reads return zeroes and writes are discarded.
+    pub(crate) fn shows_nothing(&self, address: u64, len: u64) -> bool {
+        let b = self.lock();
+        Self::holds(address, len) && !Self::touched(address, len).any(|(g, _)| b.shown.contains_key(&((g / PER) as u32, 0, (g % PER) as u32)))
+    }
+
     /// Whether any granule in `[address, address + len)` is showing the title's own memory in place.
     pub(crate) fn any_shown(&self, address: u64, len: u64) -> bool {
         Self::holds(address, len) && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0)
@@ -1927,24 +1958,41 @@ impl Space {
         Ok(cpu)
     }
 
-    /// Memory of ours the processor writes in place, with an address below [`SHORT`] too: what is written there the programs can name.
-    pub(crate) fn near(&self, bytes: u64) -> Result<Mapped, String> {
+    /// Reserves a contiguous stretch of low (`< SHORT`) addresses before transient aliases can consume them, without allocating VRAM yet.
+    pub(super) fn reserve_near(&self, bytes: u64) -> Result<Near, String> {
         let count = bytes.div_ceil(GRANULE);
-        let h = self.heap(count * GRANULE)?;
-        let (resource, cpu) = (h._whole.clone(), h.cpu);
         let mut b = self.lock();
-        let n = b.heaps.len() as u32;
         let second = b.second.as_mut().ok_or("no low addresses are to be had")?;
         if u64::from(second.used) + count > u64::from(second.granules) {
             return Err(format!("{} MiB of low addresses are too few", u64::from(second.granules) * GRANULE >> 20));
         }
         let short = second.from + u64::from(second.used) * GRANULE;
-        second.used += count as u32;
-        b.heaps.push(Tiles::whole(h));
         self.window(short / STEP)?;
-        self.map(&mut b, vec![Run { window: short / STEP, earlier: 0, to: (short % STEP / GRANULE) as u32, heap: n, from: 0, tiles: count as u32 }])?;
+        second.used += count as u32;
+        Ok(Near { short, count: count as u32 })
+    }
+
+    /// Backs a previously reserved [`Near`] range with a `GPU_UPLOAD` heap on demand.
+    pub(super) fn back_near(&self, range: &Near) -> Result<Mapped, String> {
+        self.map_near(range, self.heap(u64::from(range.count) * GRANULE)?)
+    }
+
+    fn map_near(&self, range: &Near, h: Heap) -> Result<Mapped, String> {
+        let Near { short, count } = *range;
+        let (resource, cpu) = (h._whole.clone(), h.cpu);
+        let mut b = self.lock();
+        let n = b.heaps.len() as u32;
+        b.heaps.push(Tiles::whole(h));
+        self.map(&mut b, vec![Run { window: short / STEP, earlier: 0, to: (short % STEP / GRANULE) as u32, heap: n, from: 0, tiles: count }])?;
         // SAFETY: a plain question.
-        Ok(Mapped { va: unsafe { resource.GetGPUVirtualAddress() }, cpu, resource, bytes: count * GRANULE, short, _heap: None })
+        Ok(Mapped { va: unsafe { resource.GetGPUVirtualAddress() }, cpu, resource, bytes: u64::from(count) * GRANULE, short, _heap: None })
+    }
+
+    /// Memory of ours the processor writes in place, with an address below [`SHORT`] too: what is written there the programs can name.
+    pub(crate) fn near(&self, bytes: u64) -> Result<Mapped, String> {
+        let h = self.heap(bytes.div_ceil(GRANULE) * GRANULE)?;
+        let range = self.reserve_near(bytes)?;
+        self.map_near(&range, h)
     }
 
     /// An address below [`SHORT`] that means the same bytes: the address itself where it is one. `None`: they have none (the title's own

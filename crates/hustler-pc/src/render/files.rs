@@ -44,6 +44,8 @@ const FRAMES: u64 = 6;
 /// (Ported from Visix Hustler `3062cda`; scaled down cleanly on 4/6 GB cards so active VRAM stays below the WDDM budget.)
 const FLOOR: u64 = 384 << 20;
 const FLOOR_TIGHT: u64 = 160 << 20;
+/// Smaller idle kept-texture floor on 4 GB (`< 5 GiB`) cards (`+80 MiB` local VRAM headroom; 0% effect on 6 GB+).
+const FLOOR_4GB: u64 = 80 << 20;
 /// How much of the card's memory stays free for everything else while [`FLOOR`] applies.
 const CLOSE: u64 = 256 << 20;
 const CLOSE_TIGHT: u64 = 224 << 20;
@@ -68,9 +70,19 @@ fn floor_from(value: Option<&str>, default: u64) -> u64 {
     value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(default, |mib| mib.min(4096) << 20)
 }
 
+fn default_floor_for(is_4gb: bool, is_tight: bool) -> u64 {
+    if is_4gb {
+        FLOOR_4GB
+    } else if is_tight {
+        FLOOR_TIGHT
+    } else {
+        FLOOR
+    }
+}
+
 fn floor() -> u64 {
     static MOST: OnceLock<u64> = OnceLock::new();
-    let default = if super::card::is_tight() { FLOOR_TIGHT } else { FLOOR };
+    let default = default_floor_for(super::card::is_4gb(), super::card::is_tight());
     *MOST.get_or_init(|| floor_from(std::env::var("LARP_KEPT_FLOOR_MB").ok().as_deref(), default))
 }
 /// Bytes of loaded textures that wait for a thread to lay them out. (Past it whoever brings one does it himself.)

@@ -411,21 +411,24 @@ fn gate4_elastic_soft_shares_throttles_over_target_and_recovers_with_zero_hard_c
 }
 
 #[test]
-fn gate4_4gb_budget_policy_enables_2560_elastic_hard_cap_and_honors_explicit_override() {
+fn gate4_4gb_budget_policy_uses_closed_loop_range_and_honors_explicit_1_to_1() {
     let title = 3_977 * MB as u64;
     let asked = Some(2_176 * MB as u64);
     let rtx3050_4gb = 3_962 * MB as u64;
     let rtx4050_6gb = 5_920 * MB as u64;
     let rtx4060_8gb = 8_192 * MB as u64;
 
-    // Guard against regression: 4 GB floor MUST always be strictly lower than 6 GB floor.
-    assert!(AUTO_FLOOR_4GB < AUTO_FLOOR_6GB, "4 GB hard floor must never be inverted above 6 GB");
+    // Guard against regression: 4 GB ceiling MUST stay strictly lower than 6 GB opt-in floor.
+    assert!(AUTO_MIN_4GB >= MIN_HARD_BUDGET, "4 GB shrink floor must stay safely above starvation cliff");
+    assert!(AUTO_MIN_4GB < AUTO_START_4GB && AUTO_START_4GB < AUTO_MAX_4GB);
+    assert!(AUTO_MAX_4GB < AUTO_FLOOR_6GB, "4 GB hard ceiling must never invert above 6 GB floor");
 
-    // 4 GB default: soft SHARES = 1,536 MiB (floor 1,152), hard BUDGET = 2,560 MiB (elastic cap 2,816 MiB).
+    // 4 GB default: soft SHARES = 1,536 MiB (floor 1,152), closed-loop hard BUDGET = 1,920..2,304..2,560 MiB.
     let p4 = resolve_budget_policy(title, asked, None, rtx3050_4gb, None);
     assert_eq!(p4.soft_target, Some(SOFT_SHARES_BASE_4GB));
-    assert_eq!(p4.hard_budget, 2_560 * MB as u64);
-    assert_eq!(p4.max_budget, 2_816 * MB as u64);
+    assert_eq!(p4.min_budget, 1_920 * MB as u64);
+    assert_eq!(p4.hard_budget, 2_304 * MB as u64);
+    assert_eq!(p4.max_budget, 2_560 * MB as u64);
     assert!(p4.elastic_on);
     assert_eq!(soft_shares_floor(rtx3050_4gb), SOFT_SHARES_FLOOR_4GB);
 
@@ -435,23 +438,26 @@ fn gate4_4gb_budget_policy_enables_2560_elastic_hard_cap_and_honors_explicit_ove
     assert_eq!(p4_off.hard_budget, title);
     assert!(!p4_off.elastic_on);
 
-    // Explicit `LARP_STREAM_BUDGET_MB=2048` on 4 GB is honored (clamped safely >= MIN_HARD_BUDGET).
+    // Explicit `LARP_STREAM_BUDGET_MB=2048` on 4 GB is honored 1:1 with ZERO hidden `+256 MiB` drift.
     let p4_exp = resolve_budget_policy(title, Some(2_048 * MB as u64), Some(2_048 * MB as u64), rtx3050_4gb, None);
     assert_eq!(p4_exp.soft_target, Some(SOFT_SHARES_BASE_4GB));
+    assert_eq!(p4_exp.min_budget, 2_048 * MB as u64);
     assert_eq!(p4_exp.hard_budget, 2_048 * MB as u64);
-    assert_eq!(p4_exp.max_budget, 2_304 * MB as u64);
-    assert!(p4_exp.elastic_on);
+    assert_eq!(p4_exp.max_budget, 2_048 * MB as u64);
+    assert!(!p4_exp.elastic_on);
 
     // Dangerously low typo `LARP_STREAM_BUDGET_MB=1024` is safely clamped to MIN_HARD_BUDGET (1,792 MiB) & soft floor (1,152 MiB).
     let p4_low = resolve_budget_policy(title, Some(1_024 * MB as u64), Some(1_024 * MB as u64), rtx3050_4gb, None);
     assert_eq!(p4_low.hard_budget, MIN_HARD_BUDGET);
+    assert_eq!(p4_low.max_budget, MIN_HARD_BUDGET);
     assert_eq!(p4_low.soft_target, Some(SOFT_SHARES_FLOOR_4GB));
 
     // Legacy `LARP_STREAM_BUDGET_MB=4096` (>= title_budget) on 4 GB must NOT silently disable 4 GB protection:
-    // it falls through to AUTO_FLOOR_4GB (2,560..2,816 MiB), while explicit `LARP_AUTO_STREAM_BUDGET=0` still opts out.
+    // it falls through to closed-loop 4 GB protection (1,920..2,304..2,560 MiB), while explicit `LARP_AUTO_STREAM_BUDGET=0` still opts out.
     let p4_high = resolve_budget_policy(title, Some(4_096 * MB as u64), Some(4_096 * MB as u64), rtx3050_4gb, None);
-    assert_eq!(p4_high.hard_budget, 2_560 * MB as u64);
-    assert_eq!(p4_high.max_budget, 2_816 * MB as u64);
+    assert_eq!(p4_high.min_budget, 1_920 * MB as u64);
+    assert_eq!(p4_high.hard_budget, 2_304 * MB as u64);
+    assert_eq!(p4_high.max_budget, 2_560 * MB as u64);
     assert_eq!(p4_high.soft_target, Some(SOFT_SHARES_BASE_4GB));
     assert!(p4_high.elastic_on);
 
@@ -477,40 +483,74 @@ fn gate4_4gb_budget_policy_enables_2560_elastic_hard_cap_and_honors_explicit_ove
 }
 
 #[test]
-fn gate4_4gb_starvation_relief_valve_holds_on_mild_refusals_and_caps_at_2816() {
-    let base = AUTO_FLOOR_4GB; // 2,560 MiB
-    let max_cap = base + RELIEF_HEADROOM_4GB; // 2,816 MiB
+fn gate4_4gb_closed_loop_grows_only_with_headroom_and_breaks_ratchet_under_pressure() {
+    let min_b = AUTO_MIN_4GB; // 1,920 MiB
+    let start_b = AUTO_START_4GB; // 2,304 MiB
+    let max_b = AUTO_MAX_4GB; // 2,560 MiB
     let vram_target = 3_207 * MB as u64; // 3,367 - 160 MiB
+    let vram_roomy = 2_950 * MB as u64;
     let vram_over = 3_300 * MB as u64;
 
-    // Ordinary backpressure (< 64 refusals/frame) while VRAM > target MUST hold strictly at 2,560 MiB.
-    let (mut budget, mut storm) = (base, 0u32);
-    for _ in 0..100 {
-        (budget, storm) = elastic_next_with_relief(budget, base, max_cap, 2_550 * MB as u64, 30, 0, vram_over, vram_target, storm);
-    }
-    assert_eq!(budget, base, "mild refusals over VRAM target must not creep hard budget");
-    assert_eq!(storm, 0);
-
-    // Sustained refusal storm (>= 64/frame for 15 frames) opens +32 MiB relief step.
-    for _ in 0..(RELIEF_SUSTAINED_FRAMES - 1) {
-        (budget, storm) = elastic_next_with_relief(budget, base, max_cap, 2_550 * MB as u64, 80, 0, vram_over, vram_target, storm);
-    }
-    assert_eq!(budget, base);
-    (budget, storm) = elastic_next_with_relief(budget, base, max_cap, 2_550 * MB as u64, 80, 0, vram_over, vram_target, storm);
-    assert_eq!(budget, base + ELASTIC_STEP);
-    assert_eq!(storm, 0);
-
-    // Even under infinite refusal storm, 4 GB hard budget NEVER exceeds max_cap (2,816 MiB).
-    for _ in 0..500 {
-        (budget, storm) = elastic_next_with_relief(budget, base, max_cap, 2_800 * MB as u64, 500, 0, vram_over, vram_target, storm);
-    }
-    assert_eq!(budget, max_cap, "4 GB hard budget must stay capped well below 3+ GiB cliff");
-
-    // Once refusals stop and used drops, shrinks cleanly back to 2,560 MiB.
+    // 1. With healthy VRAM headroom (`demoted == 0`), refusals grow budget smoothly up to 2,560 MiB (never 2,816 MiB).
+    let (mut budget, mut over) = (start_b, 0u32);
     for _ in 0..20 {
-        (budget, storm) = elastic_next_with_relief(budget, base, max_cap, 2_400 * MB as u64, 0, 0, vram_over, vram_target, storm);
+        let imm;
+        (budget, over, imm) =
+            elastic_next_closed_loop(budget, min_b, start_b, max_b, 2_500 * MB as u64, 10, 0, vram_roomy, vram_target, 0, over);
+        assert!(!imm);
     }
-    assert_eq!(budget, base);
+    assert_eq!(budget, max_b, "healthy 4 GB with headroom may climb to 2,560 MiB ceiling");
+
+    // 2. Once VRAM crosses target (even while `used` is pinned at 2,550 MiB AND refusals are firing!),
+    //    budget MUST NOT climb and MUST break the one-way ratchet by stepping down `-32 MiB` every OVER_SHRINK_FRAMES.
+    for _ in 0..(OVER_SHRINK_FRAMES - 1) {
+        let imm;
+        (budget, over, imm) =
+            elastic_next_closed_loop(budget, min_b, start_b, max_b, 2_550 * MB as u64, 500, 0, vram_over, vram_target, 0, over);
+        assert_eq!(budget, max_b, "transient over-target below OVER_SHRINK_FRAMES must not jitter");
+        assert!(!imm);
+    }
+    let imm;
+    (budget, over, imm) =
+        elastic_next_closed_loop(budget, min_b, start_b, max_b, 2_550 * MB as u64, 500, 0, vram_over, vram_target, 0, over);
+    assert_eq!(budget, max_b - ELASTIC_STEP, "sustained over-target must break ratchet even when used == budget");
+    assert!(imm);
+
+    // 3. Sustained WDDM demotion (`>= 32 MiB`), even if DXGI looks below target, shrinks all the way down to 1,920 MiB and stops there.
+    for _ in 0..(OVER_SHRINK_FRAMES * 30) {
+        (budget, over, _) = elastic_next_closed_loop(
+            budget,
+            min_b,
+            start_b,
+            max_b,
+            2_500 * MB as u64,
+            100,
+            0,
+            vram_roomy,
+            vram_target,
+            64 * MB as u64,
+            over,
+        );
+    }
+    assert_eq!(budget, min_b, "closed-loop shrink must clamp safely at AUTO_MIN_4GB (1,920 MiB)");
+
+    // 4. Once demotion clears and VRAM stays roomy (>= 192 MiB below target), budget recovers gently back to 2,304 MiB (not past start).
+    for _ in 0..20 {
+        (budget, over, _) = elastic_next_closed_loop(
+            budget,
+            min_b,
+            start_b,
+            max_b,
+            1_900 * MB as u64,
+            0,
+            ROOMY_RECOVER_FRAMES,
+            vram_roomy,
+            vram_target,
+            0,
+            over,
+        );
+    }
+    assert_eq!(budget, start_b, "roomy 4 GB should recover cleanly back to AUTO_START_4GB (2,304 MiB)");
 
     // Env parser tri-state check.
     assert_eq!(parse_auto_budget_override(None), None);

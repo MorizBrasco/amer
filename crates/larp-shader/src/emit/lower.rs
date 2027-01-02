@@ -3578,12 +3578,19 @@ thread_local! {
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`, LarpCity #2811); compute programs
 /// and other GPUs read their rows as before.
-fn user_zero_wanted(stage: HwStage) -> bool {
+pub(super) fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
     if let Some(wanted) = TEST_USER_ZERO.get() {
         return wanted;
     }
     user_zero_for(host_nvidia(), stage)
+}
+
+/// `LARP_PROMOTED_ROW_ZERO` (default on; `0`, `off` or `false`: the code names their rows): the
+/// reads of promoted constant buffers add the host's zero too (`super::shader::USER_ZERO`).
+pub(super) fn promoted_row_zero() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_PROMOTED_ROW_ZERO"))
 }
 
 /// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not.
@@ -5612,6 +5619,15 @@ impl<'a> Lower<'a> {
                 .filter(|inst| matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32"))
                 .count()
                 >= 2;
+        // The title's own root constant buffers go without: no stale read of one is known.
+        if self.s.root_cbvs.iter().any(|r| r.0 >= super::shader::PROMOTED_CBV_BASE)
+            && user_zero_wanted(self.x.native.stage)
+            && promoted_row_zero()
+        {
+            let index = self.host_word_index(RootType::Other(super::shader::USER_ZERO), 0, 0);
+            self.s.user_data = self.s.user_data.max(index + 1);
+            self.s.row_zero = Some(index);
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs: Vec<u8> = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -6125,18 +6141,16 @@ impl<'a> Lower<'a> {
     /// A user-data dword no register of the console's holds: one the host
     /// computes when it binds (`root` says what, an `Other` code of
     /// `shader.rs`), placed after the layout's own dwords.
-    fn host_word(&mut self, root: RootType, slot: u8, dword: u32) -> V {
-        // 12-20 N5 begin
+    fn host_word_index(&mut self, root: RootType, slot: u8, dword: u32) -> u32 {
         if super::NATIVE_BIND.get() {
-            return self.native_word(root, slot, dword);
+            return self.native_word_index(root, slot, dword);
         }
-        // 12-20 N5 end
         let known = self
             .user_reads
             .values()
             .find(|u| u.root == root && u.slot == slot && u.dword == dword)
             .map(|u| u.index);
-        let index = match known {
+        match known {
             Some(index) => index,
             None => {
                 let first = self.user_first();
@@ -6161,7 +6175,11 @@ impl<'a> Lower<'a> {
                 );
                 index
             }
-        };
+        }
+    }
+
+    fn host_word(&mut self, root: RootType, slot: u8, dword: u32) -> V {
+        let index = self.host_word_index(root, slot, dword);
         self.user_at(index)
     }
 
@@ -14401,7 +14419,7 @@ impl<'a> Lower<'a> {
     // 12-20 N5 begin
     /// 12-20. Give each title dword one place in the constant buffer.
     /// A table needs one place for its base, even across several reads.
-    fn native_word(&mut self, root: RootType, slot: u8, dword: u32) -> V {
+    fn native_word_index(&mut self, root: RootType, slot: u8, dword: u32) -> u32 {
         let table = matches!(
             root,
             RootType::Other(
@@ -14412,7 +14430,7 @@ impl<'a> Lower<'a> {
             )
         );
         let next = self.user_reads.len() as u32;
-        let index = match self.user_reads.values_mut().find(|u| {
+        match self.user_reads.values_mut().find(|u| {
             u.root == root && u.slot == slot && (table || u.dword == dword)
         }) {
             Some(u) => {
@@ -14423,7 +14441,11 @@ impl<'a> Lower<'a> {
                 self.user_reads.insert(next, UserData { index: next, slot, root, dword });
                 next
             }
-        };
+        }
+    }
+
+    fn native_word(&mut self, root: RootType, slot: u8, dword: u32) -> V {
+        let index = self.native_word_index(root, slot, dword);
         self.user_at(index)
     }
 

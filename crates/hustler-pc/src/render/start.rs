@@ -38,6 +38,23 @@ use crate::system::window;
 
 /// The buffer of the tables' words: one for every persistent view, twice, and what draws of [`super::space`]'s frames in flight need besides.
 const TABLES: u64 = 64 << 20;
+/// Compact tables buffer for `<= 8 GB` GPUs (`LARP_PC_FIXED_ROOM_SMALL`, Xiaohu v4.2.3 / Tequila v2.0.0, GPL-3.0-or-later).
+/// Persistent views use `4.69 MiB` (`WORDS`); the remaining `35.3 MiB` holds `565` 64 KiB pieces (`113 pieces/frame` across 5 frames in flight).
+const SMALL_TABLES: u64 = 40 << 20;
+/// Covers 4 GB, 6 GB, and 8 GB GPUs while leaving 10 GB+ GPUs at the full `64 MiB` `TABLES`.
+const SMALL_TABLES_MAX_VRAM: u64 = 8_500 << 20;
+
+fn tables_bytes(dedicated_vram: u64, env: Option<&str>) -> u64 {
+    if let Some(v) = env.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        if matches!(v.as_str(), "0" | "off" | "false" | "no") {
+            return TABLES;
+        }
+        if matches!(v.as_str(), "1" | "on" | "true" | "yes") {
+            return SMALL_TABLES;
+        }
+    }
+    if dedicated_vram > 0 && dedicated_vram <= SMALL_TABLES_MAX_VRAM { SMALL_TABLES } else { TABLES }
+}
 /// Threads that make pipelines.
 const PIPELINE_THREADS: usize = 8;
 /// Threads that lay out textures which came whole with their resource.
@@ -184,7 +201,15 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     if textures.shared.on() && !turns_on {
         tracing::info!("PC renderer: the engine's pool of buffers has memory of its own (LARP_SPACE_TURNS=0)");
     }
-    let tables = Arc::new(space.near(TABLES)?);
+    let tables_size = tables_bytes(card::dedicated_memory(), std::env::var("LARP_PC_FIXED_ROOM_SMALL").ok().as_deref());
+    if tables_size == SMALL_TABLES {
+        tracing::info!(
+            mib = tables_size >> 20,
+            saved_mib = (TABLES - SMALL_TABLES) >> 20,
+            "PC renderer: compact draw tables buffer active for <=8 GB GPU (LARP_PC_FIXED_ROOM_SMALL=0 for 64 MiB)"
+        );
+    }
+    let tables = Arc::new(space.near(tables_size)?);
     let files = Files::new(&device)?;
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
     // A draw waits for its pipeline. What is left out may never come again: the engine fills tables its lighting divides by once, while it
@@ -379,5 +404,19 @@ mod tests {
     fn space_turns_env_parses_opt_out() {
         assert!([None, Some(""), Some("1"), Some("on"), Some("true")].into_iter().all(space_turns_allowed));
         assert!([Some("0"), Some("off"), Some("FALSE"), Some(" no ")].into_iter().all(|v| !space_turns_allowed(v)));
+    }
+
+    #[test]
+    fn small_tables_applies_to_8gb_or_less_with_env_override() {
+        assert_eq!(tables_bytes(4_096 << 20, None), SMALL_TABLES);
+        assert_eq!(tables_bytes(5_920 << 20, None), SMALL_TABLES);
+        assert_eq!(tables_bytes(8_192 << 20, None), SMALL_TABLES);
+        assert_eq!(tables_bytes(10_240 << 20, None), TABLES);
+        assert_eq!(tables_bytes(0, None), TABLES);
+        assert_eq!(tables_bytes(5_920 << 20, Some("0")), TABLES);
+        assert_eq!(tables_bytes(5_920 << 20, Some("off")), TABLES);
+        assert_eq!(tables_bytes(12_288 << 20, Some("1")), SMALL_TABLES);
+        assert_eq!(tables_bytes(12_288 << 20, Some("on")), SMALL_TABLES);
+        assert_eq!((SMALL_TABLES - super::super::views::WORDS) / (64 << 10), 565);
     }
 }

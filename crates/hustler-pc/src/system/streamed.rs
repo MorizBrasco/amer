@@ -27,22 +27,26 @@ const KEPT: usize = 256 << 20;
 const KEPT_16GB: usize = 128 << 20;
 /// `#3895` floor: never scale tiny essential streaming categories (`<= 16 MiB`, e.g. map/phone/UI) below their native budget.
 const KEEP_CATEGORY_AT_OR_UNDER: u64 = 16 << 20;
-/// Auto streamed pool hard-budget floors (`<= 6,800 MiB` GPUs).
-/// - 4 GB (`< 5 GiB`, typical WDDM budget `~3,367 MiB`): auto-enabled by default at `2,560 MiB`
-///   (elastic up to `2,816 MiB` under sustained starvation) so RAGE9 cannot ignore soft `SHARES`
-///   and push `space` past the WDDM cliff into a permanent `~4-5 FPS` PCIe demotion lock-up.
+/// Auto streamed pool hard-budget policy (`<= 6,800 MiB` GPUs).
+/// - 4 GB (`< 5 GiB`, typical WDDM budget `~3,367 MiB`): closed-loop VRAM-aware hard budget
+///   starting at `2,304 MiB`, growing up to `2,560 MiB` ONLY while VRAM has headroom (`demoted == 0`),
+///   and actively shrinking down to `1,920 MiB` whenever VRAM crosses `vram_target` or Windows demotes
+///   `>= 32 MiB` — preventing both the `2,816 MiB` WDDM overflow ratchet and the `<= 1,600 MiB` starvation cliff.
 /// - 6 GB (`5..=6.8 GiB`, e.g. RTX 4050 `5,152 MiB` WDDM): opt-in ONLY (`LARP_AUTO_STREAM_BUDGET=1`)
 ///   at `2,880 MiB`; default stays native `3,977 MiB` with `0` refusals.
 const AUTO_FLOOR_6GB: u64 = 2_880 << 20;
-const AUTO_FLOOR_4GB: u64 = 2_560 << 20;
+const AUTO_MIN_4GB: u64 = 1_920 << 20;
+const AUTO_START_4GB: u64 = 2_304 << 20;
+const AUTO_MAX_4GB: u64 = 2_560 << 20;
 const CARD_4GB_UNDER: u64 = 5 << 30;
 /// Minimum safe hard budget when the user supplies `LARP_STREAM_BUDGET_MB` (prevents `+0x2279daa` starvation).
 const MIN_HARD_BUDGET: u64 = 1_792 << 20;
-/// Bounded emergency headroom above `base_budget` on 4 GB cards (`2,560 + 256 = 2,816 MiB`):
-/// lets the pool step up only under sustained refusal storms while still capping well below the 3.0+ GiB cliff.
-const RELIEF_HEADROOM_4GB: u64 = 256 << 20;
-const RELIEF_REFUSAL_THRESHOLD: u64 = 64;
-const RELIEF_SUSTAINED_FRAMES: u32 = 15;
+/// Consecutive over-target / WDDM-demoted frames (~1 s at 30 FPS) before shrinking hard budget by `-32 MiB`.
+const OVER_SHRINK_FRAMES: u32 = 30;
+/// Consecutive roomy frames (~6 s at 30 FPS) before gently recovering a shrank hard budget back toward `start_budget`.
+const ROOMY_RECOVER_FRAMES: u64 = 180;
+/// Minimum WDDM/PDH demotion threshold (`32 MiB`, matching `render::governor`) that immediately blocks growth and triggers shrink.
+const DEMOTE_SHRINK_BYTES: u64 = 32 << 20;
 const ELASTIC_STEP: u64 = 32 << 20;
 const ELASTIC_CALM: u64 = 1_800;
 const ELASTIC_SHRINK_EVERY: u64 = 15;
@@ -63,6 +67,7 @@ static PRESSURE_REFS: OnceLock<(&'static AtomicU64, &'static AtomicU64)> = OnceL
 
 struct Elastic {
     title_budget: u64,
+    min_budget: u64,
     max_budget: u64,
     title_shares: [u64; 10],
     share_ptrs: [&'static AtomicU64; 10],
@@ -74,7 +79,7 @@ struct Elastic {
     last_refusals: u64,
     calm_frames: u64,
     shrink_cool: u64,
-    storm_frames: u32,
+    over_frames: u32,
     shares_managed_separately: bool,
 }
 
@@ -157,6 +162,7 @@ fn soft_shares_floor(dedicated: u64) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BudgetPolicy {
     soft_target: Option<u64>,
+    min_budget: u64,
     hard_budget: u64,
     max_budget: u64,
     elastic_on: bool,
@@ -164,11 +170,13 @@ struct BudgetPolicy {
 
 /// Resolves soft category `SHARES` and hard `place::BUDGET` cleanly:
 /// - Soft `SHARES` are NEVER inflated above `asked_target` (or `1,536 MiB` on `< 5 GiB`).
-/// - Explicit `LARP_STREAM_BUDGET_MB` (`explicit_budget`) is honored as the hard budget floor
-///   (page-aligned, clamped to `[MIN_HARD_BUDGET, title_budget]`) unless `LARP_AUTO_STREAM_BUDGET=0`.
-/// - On 4 GB (`< 5 GiB`) cards with default `auto_override = None`, enables elastic hard clamping at
-///   `2,560 MiB` (max `2,816 MiB` under sustained refusal storms) to prevent RAGE9 from ignoring soft
-///   `SHARES` and blowing past the `~3,367 MiB` WDDM cliff into a permanent `~4-5 FPS` lock-up.
+/// - Explicit `LARP_STREAM_BUDGET_MB` (`explicit_budget`) is honored verbatim (page-aligned,
+///   clamped to `[MIN_HARD_BUDGET, title_budget]`) unless `LARP_AUTO_STREAM_BUDGET=0`:
+///   on 4 GB (`< 5 GiB`), an explicit budget stays strictly fixed at the user's chosen cap with
+///   zero hidden `+256 MiB` headroom.
+/// - On 4 GB (`< 5 GiB`) cards with default `auto_override = None`, enables the closed-loop
+///   VRAM-aware budget (`1,920 .. 2,304 .. 2,560 MiB`) that grows up to `2,560 MiB` only with
+///   headroom and shrinks down to `1,920 MiB` under VRAM pressure/demotion.
 /// - On 6 GB (`5..=6.8 GiB`) and 8 GB+ cards, default keeps hard `BUDGET` at native `3,977 MiB` (`0` refusals).
 fn resolve_budget_policy(
     title_budget: u64,
@@ -194,26 +202,33 @@ fn resolve_budget_policy(
             let aligned = raw_explicit & !(PAGE as u64 - 1);
             let hard = aligned.clamp(MIN_HARD_BUDGET.min(title_budget), title_budget);
             let effective_soft = soft_target.map_or(hard, |t| t.min(hard));
-            let max_budget = if is_4gb { hard.saturating_add(RELIEF_HEADROOM_4GB).min(title_budget) } else { title_budget };
-            return BudgetPolicy { soft_target: Some(effective_soft), hard_budget: hard, max_budget, elastic_on: true };
+            if is_4gb {
+                // Honor the player's explicit 4 GB cap 1:1 with zero hidden `+256 MiB` drift.
+                return BudgetPolicy { soft_target: Some(effective_soft), min_budget: hard, hard_budget: hard, max_budget: hard, elastic_on: false };
+            }
+            return BudgetPolicy { soft_target: Some(effective_soft), min_budget: hard, hard_budget: hard, max_budget: title_budget, elastic_on: true };
         }
         if !is_4gb {
-            return BudgetPolicy { soft_target, hard_budget: title_budget, max_budget: title_budget, elastic_on: false };
+            return BudgetPolicy { soft_target, min_budget: title_budget, hard_budget: title_budget, max_budget: title_budget, elastic_on: false };
         }
     }
 
-    // 2. Automatic hard floor: default ON for 4 GB (`< 5 GiB`), opt-in ONLY for 6 GB (`5..=6.8 GiB`).
+    // 2. Automatic hard budget: closed-loop ON by default for 4 GB (`< 5 GiB`), opt-in ONLY for 6 GB (`5..=6.8 GiB`).
     let enable_auto = match auto_override {
         Some(flag) => is_tight && flag,
         None => is_4gb,
     };
-    let auto_floor = if is_4gb { AUTO_FLOOR_4GB } else { AUTO_FLOOR_6GB };
-    if enable_auto && title_budget > auto_floor {
-        let effective_soft = soft_target.map_or(if is_4gb { SOFT_SHARES_BASE_4GB.min(auto_floor) } else { auto_floor }, |t| t.min(auto_floor));
-        let max_budget = if is_4gb { auto_floor.saturating_add(RELIEF_HEADROOM_4GB).min(title_budget) } else { title_budget };
-        BudgetPolicy { soft_target: Some(effective_soft), hard_budget: auto_floor, max_budget, elastic_on: true }
+    if is_4gb && enable_auto && title_budget > AUTO_MIN_4GB {
+        let min_b = AUTO_MIN_4GB.min(title_budget);
+        let start_b = AUTO_START_4GB.min(title_budget).max(min_b);
+        let max_b = AUTO_MAX_4GB.min(title_budget).max(start_b);
+        let effective_soft = soft_target.map_or(SOFT_SHARES_BASE_4GB.min(start_b), |t| t.min(start_b));
+        BudgetPolicy { soft_target: Some(effective_soft), min_budget: min_b, hard_budget: start_b, max_budget: max_b, elastic_on: true }
+    } else if !is_4gb && enable_auto && title_budget > AUTO_FLOOR_6GB {
+        let effective_soft = soft_target.map_or(AUTO_FLOOR_6GB, |t| t.min(AUTO_FLOOR_6GB));
+        BudgetPolicy { soft_target: Some(effective_soft), min_budget: AUTO_FLOOR_6GB, hard_budget: AUTO_FLOOR_6GB, max_budget: title_budget, elastic_on: true }
     } else {
-        BudgetPolicy { soft_target, hard_budget: title_budget, max_budget: title_budget, elastic_on: false }
+        BudgetPolicy { soft_target, min_budget: title_budget, hard_budget: title_budget, max_budget: title_budget, elastic_on: false }
     }
 }
 
@@ -224,39 +239,68 @@ pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
     Some((TOTAL_OVER_BUDGET.load(Relaxed), used_ptr.load(Relaxed), budget_ptr.load(Relaxed)))
 }
 
-/// Exact `AMER v6.1.4` `pager::elastic_next_guarded` step plus bounded starvation relief:
-/// - Grows by `+32 MiB` when refused AND VRAM stays safely below `target` (up to `most`).
-/// - When VRAM is over `target`, ordinary refusals (`< 64/frame`) hold firm so `streamed` stays
-///   below the WDDM cliff; only a sustained refusal storm (`>= 64/frame` for `15` consecutive frames)
-///   opens a bounded `+32 MiB` relief step (still capped at `most`, e.g. `2,816 MiB` on 4 GB).
-/// - Shrinks by `-32 MiB` when calm (`>= 1800` frames) or VRAM exceeds `target` with `0` refusals,
-///   and NEVER lowers below `base.max(used.div_ceil(32 MiB) * 32 MiB)` (prevents refusal storms).
-fn elastic_next_with_relief(
+/// Closed-loop VRAM-aware hard budget controller:
+/// - **Safe grow (`+32 MiB`, up to `max_budget`):** ONLY while VRAM is below `vram_target` with
+///   zero active WDDM/PDH demotion (`demoted < 32 MiB`) and there are refusals. Never pushes the
+///   budget upward while VRAM is already over target or demoted.
+/// - **Closed-loop shrink (`-32 MiB`, down to `min_budget`):** When VRAM exceeds `vram_target` or
+///   Windows is demoting `>= 32 MiB` for `OVER_SHRINK_FRAMES` (~1 s), steps `budget` downward
+///   WITHOUT clamping to current `used` — breaking the one-way ratchet so RAGE9 actively evicts
+///   distant streamed chunks until VRAM drops back under budget.
+/// - **Gentle recovery (`+32 MiB`, back up to `start_budget`):** Once VRAM recovers with `>= 192 MiB`
+///   headroom below `vram_target` and zero demotion for `ROOMY_RECOVER_FRAMES`, climbs back to `start_budget`.
+/// - **Calm shrink (`-32 MiB`, back down to `start_budget`):** When above `start_budget` with
+///   `refused == 0` and `calm >= ELASTIC_CALM`, reclaims slack above `used` gently without triggering refusals.
+/// Returns `(next_budget, next_over_frames, immediate_shrink)`.
+#[allow(clippy::too_many_arguments)]
+fn elastic_next_closed_loop(
     budget: u64,
-    base: u64,
-    most: u64,
+    min_budget: u64,
+    start_budget: u64,
+    max_budget: u64,
     used: u64,
     refused: u64,
     calm: u64,
     vram_used: u64,
     vram_target: u64,
-    storm_frames: u32,
-) -> (u64, u32) {
-    if refused > 0 && vram_used.saturating_add(ELASTIC_STEP) <= vram_target && budget < most {
-        return ((budget + ELASTIC_STEP).min(most), 0);
-    }
-    if refused >= RELIEF_REFUSAL_THRESHOLD && budget < most {
-        let storm = storm_frames.saturating_add(1);
-        if storm >= RELIEF_SUSTAINED_FRAMES {
-            return ((budget + ELASTIC_STEP).min(most), 0);
+    demoted: u64,
+    over_frames: u32,
+) -> (u64, u32, bool) {
+    let vram_over = demoted >= DEMOTE_SHRINK_BYTES || (vram_target > 0 && vram_used > vram_target);
+    if vram_over {
+        // Reclaim unused headroom immediately when `refused == 0` above `start_budget` (preserves 6 GB opt-in behavior).
+        if budget > start_budget && refused == 0 {
+            let floor = start_budget.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
+            let gentle = budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
+            if gentle < budget {
+                return (gentle, 0, false);
+            }
         }
-        return (budget, storm);
+        // Closed-loop 4 GB mode (`min_budget < start_budget`): break the one-way `used` ratchet after
+        // `OVER_SHRINK_FRAMES` (~1 s) of sustained over-target or WDDM demotion so RAGE9 evicts stale chunks.
+        if min_budget < start_budget && budget > min_budget {
+            let over = over_frames.saturating_add(1);
+            if over >= OVER_SHRINK_FRAMES {
+                return (budget.saturating_sub(ELASTIC_STEP).max(min_budget), 0, true);
+            }
+            return (budget, over, false);
+        }
+        return (budget, 0, false);
     }
-    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || vram_used > vram_target) {
-        let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
-        return (budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget), 0);
+    if refused > 0 && vram_used.saturating_add(ELASTIC_STEP) <= vram_target && budget < max_budget {
+        return ((budget + ELASTIC_STEP).min(max_budget), 0, false);
     }
-    (budget, 0)
+    if budget < start_budget
+        && calm >= ROOMY_RECOVER_FRAMES
+        && vram_used.saturating_add(SOFT_SHARES_HYSTERESIS) <= vram_target
+    {
+        return ((budget + ELASTIC_STEP).min(start_budget), 0, false);
+    }
+    if budget > start_budget && refused == 0 && calm >= ELASTIC_CALM {
+        let floor = start_budget.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
+        return (budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget), 0, false);
+    }
+    (budget, 0, false)
 }
 
 #[cfg(test)]
@@ -270,11 +314,11 @@ fn elastic_next(
     vram_used: u64,
     vram_target: u64,
 ) -> u64 {
-    elastic_next_with_relief(budget, base, most, used, refused, calm, vram_used, vram_target, 0).0
+    elastic_next_closed_loop(budget, base, base, most, used, refused, calm, vram_used, vram_target, 0, 0).0
 }
 
 /// Per-frame elastic streamed budget / soft-shares step (called from `render::card::look()` right after `engine::pressure::tick`).
-pub(crate) fn tick_with(vram_used: u64, vram_budget: u64) {
+pub(crate) fn tick_with(vram_used: u64, vram_budget: u64, demoted: u64) {
     let target = crate::engine::pressure::vram_target(vram_budget);
     if let Some(cell) = SOFT_SHARES.get()
         && let Ok(mut s) = cell.try_lock()
@@ -311,8 +355,9 @@ pub(crate) fn tick_with(vram_used: u64, vram_budget: u64) {
         e.calm_frames = e.calm_frames.saturating_add(1);
     }
     let used = e.used_ptr.load(Relaxed);
-    let (next, next_storm) = elastic_next_with_relief(
+    let (next, next_over, immediate_shrink) = elastic_next_closed_loop(
         e.cur_budget,
+        e.min_budget,
         e.base_budget,
         e.max_budget,
         used,
@@ -320,13 +365,14 @@ pub(crate) fn tick_with(vram_used: u64, vram_budget: u64) {
         e.calm_frames,
         vram_used,
         target,
-        e.storm_frames,
+        demoted,
+        e.over_frames,
     );
-    e.storm_frames = next_storm;
+    e.over_frames = next_over;
     if next == e.cur_budget {
         return;
     }
-    if next < e.cur_budget {
+    if next < e.cur_budget && !immediate_shrink {
         e.shrink_cool = e.shrink_cool.saturating_add(1);
         if e.shrink_cool < ELASTIC_SHRINK_EVERY {
             return;
@@ -334,6 +380,9 @@ pub(crate) fn tick_with(vram_used: u64, vram_budget: u64) {
         e.shrink_cool = 0;
     } else {
         e.shrink_cool = 0;
+    }
+    if next > e.cur_budget && next <= e.base_budget {
+        e.calm_frames = 0;
     }
     e.cur_budget = next;
     e.budget_ptr.store(next, Relaxed);
@@ -344,8 +393,9 @@ pub(crate) fn tick_with(vram_used: u64, vram_budget: u64) {
         }
     }
     tracing::info!(
-        "streamed memory (elastic): budget {} MiB (base {}..{} MiB, pool_used {} MiB, ref_delta={}, vram {}/{} MiB, target {} MiB, pressure={})",
+        "streamed memory (elastic): budget {} MiB (range {}..{}..{} MiB, pool_used {} MiB, ref_delta={}, vram {}/{} MiB, target {} MiB, demoted {} MiB, pressure={})",
         next >> 20,
+        e.min_budget >> 20,
         e.base_budget >> 20,
         e.max_budget >> 20,
         used >> 20,
@@ -353,6 +403,7 @@ pub(crate) fn tick_with(vram_used: u64, vram_budget: u64) {
         vram_used >> 20,
         vram_budget >> 20,
         target >> 20,
+        demoted >> 20,
         crate::engine::pressure::level(),
     );
 }
@@ -962,11 +1013,12 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
             && raw_explicit.is_some_and(|b| b >= budget)
         {
             tracing::warn!(
-                "streamed memory: explicit budget {} MiB >= engine pool {} MiB on 4 GB GPU; applying 4 GB auto protection ({}..{} MiB, set LARP_AUTO_STREAM_BUDGET=0 to force native)",
+                "streamed memory: explicit budget {} MiB >= engine pool {} MiB on 4 GB GPU; applying 4 GB auto protection ({}..{}..{} MiB, set LARP_AUTO_STREAM_BUDGET=0 to force native)",
                 raw_explicit.unwrap() >> 20,
                 budget >> 20,
-                AUTO_FLOOR_4GB >> 20,
-                (AUTO_FLOOR_4GB + RELIEF_HEADROOM_4GB).min(budget) >> 20,
+                AUTO_MIN_4GB >> 20,
+                AUTO_START_4GB >> 20,
+                AUTO_MAX_4GB.min(budget) >> 20,
             );
         }
         let policy = resolve_budget_policy(
@@ -976,6 +1028,9 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
             dedicated,
             auto_override,
         );
+        if policy.hard_budget != budget {
+            figures.budget.store(policy.hard_budget, Relaxed);
+        }
         if let Some(target) = policy.soft_target {
             let mut title_shares = [0u64; 10];
             let share_ptrs: [&'static AtomicU64; 10] = std::array::from_fn(|i| figure(place::SHARES + 8 * i));
@@ -1000,9 +1055,9 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
                 }));
             }
             if policy.elastic_on {
-                figures.budget.store(policy.hard_budget, Relaxed);
                 let _ = ELASTIC.set(Mutex::new(Elastic {
                     title_budget: budget,
+                    min_budget: policy.min_budget,
                     max_budget: policy.max_budget,
                     title_shares,
                     share_ptrs,
@@ -1014,27 +1069,29 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
                     last_refusals: 0,
                     calm_frames: 0,
                     shrink_cool: 0,
-                    storm_frames: 0,
+                    over_frames: 0,
                     shares_managed_separately: soft_shares_on,
                 }));
                 if soft_shares_on {
                     tracing::info!(
-                        "streamed memory: the engine aims for {} MiB (elastic soft shares {}..{} MiB), in a pool of {} MiB (hard budget {} MiB, elastic {}..{} MiB, kept cache {} MiB)",
+                        "streamed memory: the engine aims for {} MiB (elastic soft shares {}..{} MiB), in a pool of {} MiB (hard budget {} MiB, closed-loop {}..{}..{} MiB, kept cache {} MiB)",
                         target >> 20,
                         floor >> 20,
                         target >> 20,
                         budget >> 20,
                         policy.hard_budget >> 20,
+                        policy.min_budget >> 20,
                         policy.hard_budget >> 20,
                         policy.max_budget >> 20,
                         kept_limit() >> 20,
                     );
                 } else {
                     tracing::info!(
-                        "streamed memory: the engine aims for {} MiB, in a pool of {} MiB (hard budget {} MiB, elastic {}..{} MiB, kept cache {} MiB)",
+                        "streamed memory: the engine aims for {} MiB, in a pool of {} MiB (hard budget {} MiB, closed-loop {}..{}..{} MiB, kept cache {} MiB)",
                         target >> 20,
                         budget >> 20,
                         policy.hard_budget >> 20,
+                        policy.min_budget >> 20,
                         policy.hard_budget >> 20,
                         policy.max_budget >> 20,
                         kept_limit() >> 20,

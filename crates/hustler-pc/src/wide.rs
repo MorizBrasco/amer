@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! Pictures of a size the engine does not list: 21:9, 32:9, 16:10.
 //!
 //! The engine has a list of five sizes, all 16:9, and makes everything for that shape: the camera, the interface, the map in the pause menu, the
@@ -13,7 +16,7 @@
 //! DriveLab's (MIT), as weedude12 brought it to VODKA.
 use std::sync::OnceLock;
 
-use larp_game::settings::title_lists;
+use larp_game::settings::{align_output, title_lists};
 
 use crate::{settings, system};
 
@@ -72,7 +75,11 @@ pub unsafe fn install(base: usize) {
 /// As for [`install`].
 unsafe fn settle(base: usize) {
     let ultrawide = std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1");
-    let Some((w, h)) = wanted(settings::given_size(), ultrawide, system::window::screen_size) else { return };
+    let Some((raw_w, raw_h)) = wanted(settings::given_size(), ultrawide, system::window::screen_size) else { return };
+    let (w, h) = align_output(raw_w, raw_h);
+    if (w, h) != (raw_w, raw_h) {
+        tracing::info!("wide pictures: aligned {raw_w}x{raw_h} -> {w}x{h} (16px-aligned width for RAGE9 post-process pyramids)");
+    }
     if title_lists(w, h) {
         let _ = MADE.set((w, h));
         return;

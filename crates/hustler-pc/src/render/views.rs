@@ -264,7 +264,20 @@ const COPIES: u64 = 32 << 20;
 /// Copies of a frame that are looked at again.
 const LOOKS: usize = 64;
 
+/// `LARP_PC_LAZY_COPIES=0` allocates the 32 MiB constants copy buffer upfront instead of on first copy.
+/// Normal sessions copy 0 KiB, saving 32 MiB of local `GPU_UPLOAD` VRAM with zero visual or runtime trade-off.
+fn lazy_copies_enabled(env: Option<&str>) -> bool {
+    !env.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn lazy_copies() -> bool {
+    lazy_copies_enabled(std::env::var("LARP_PC_LAZY_COPIES").ok().as_deref())
+}
+
 impl Copies {
+    fn new(memory: Mapped) -> Self {
+        Self { memory, free: Default::default(), next: 0, of: HashMap::new(), old: VecDeque::new(), look: Vec::new() }
+    }
     /// A place for `size` bytes that `slot` shows from now on.
     fn place(&mut self, slot: u32, size: u32, frame: u64) -> Option<u64> {
         let class = (size.next_power_of_two().max(256) / 256).trailing_zeros() as usize;
@@ -445,9 +458,9 @@ pub(crate) struct Views {
     /// [`Views::let_go_of`].
     went: AtomicU64,
     pub(crate) blocks: Blocks,
-    copies: Mutex<Copies>,
-    /// The card's address of their memory, and the short one.
-    copies_at: (u64, u64),
+    copies: Mutex<Option<Copies>>,
+    /// Reserved low-address range backed lazily on first constants copy (or upfront when `LARP_PC_LAZY_COPIES=0`).
+    copies_at: super::space::Near,
     pub(crate) space: Arc<Space>,
     pub(crate) textures: Arc<Textures>,
     /// Who has the textures of the game's files.
@@ -472,7 +485,14 @@ impl Views {
         tables: Arc<Mapped>,
         files: Arc<Files>,
     ) -> Result<Arc<Views>, String> {
-        let copies = space.near(COPIES)?;
+        let copies_at = space.reserve_near(COPIES)?;
+        let lazy = lazy_copies();
+        let copies = if lazy {
+            tracing::info!(mib = COPIES >> 20, "PC renderer: constants copy buffer deferred until first use (LARP_PC_LAZY_COPIES=0 to allocate upfront)");
+            None
+        } else {
+            Some(Copies::new(space.back_near(&copies_at)?))
+        };
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let v = Arc::new(Views {
             device: device.clone(),
@@ -501,15 +521,8 @@ impl Views {
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
             blocks: Blocks::new(u64::from((SLOTS - 1 - RING) / BLOCK)),
-            copies_at: (copies.va, copies.short),
-            copies: Mutex::new(Copies {
-                memory: copies,
-                free: Default::default(),
-                next: 0,
-                of: HashMap::new(),
-                old: VecDeque::new(),
-                look: Vec::new(),
-            }),
+            copies_at,
+            copies: Mutex::new(copies),
             space,
             textures,
             files,
@@ -809,7 +822,7 @@ impl Views {
             short = self.space.short(address, u64::from(size)).map_or(0, short_word);
             if short == 0 && self.space.backed(address, u64::from(size)) {
                 match self.copy_constants(slot, address, size) {
-                    Some(at) => (va, short) = (self.copies_at.0 + at, short_word(self.copies_at.1 + at)),
+                    Some((c_va, c_short)) => (va, short) = (c_va, c_short),
                     None => {
                         self.counts.long.fetch_add(1, Relaxed);
                         self.why("constants the programs cannot name");
@@ -833,10 +846,21 @@ impl Views {
         self.says(slot, va, short, 0, 0);
     }
 
-    /// Copies constants out of the title's own memory, for as long as `slot` shows them: where the copy lies.
-    fn copy_constants(&self, slot: u32, address: u64, size: u32) -> Option<u64> {
+    /// Copies constants out of the title's own memory, for as long as `slot` shows them: returns `(gpu_va, short_word)`.
+    fn copy_constants(&self, slot: u32, address: u64, size: u32) -> Option<(u64, u32)> {
         let size = size.min(65536);
-        let mut c = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+        let mut copies = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+        let c = match &mut *copies {
+            Some(c) => c,
+            None => {
+                let memory = self
+                    .space
+                    .back_near(&self.copies_at)
+                    .inspect_err(|why| tracing::warn!(why, "PC renderer: could not allocate the constants copy buffer"))
+                    .ok()?;
+                copies.insert(Copies::new(memory))
+            }
+        };
         let at = c.place(slot, size, self.frame.load(Relaxed))?;
         // SAFETY: a place of its own for this many bytes; the title's bytes are there, as their record says.
         unsafe {
@@ -849,7 +873,7 @@ impl Views {
         }
         self.counts.copied.fetch_add(1, Relaxed);
         self.counts.copied_bytes.fetch_add(u64::from(size), Relaxed);
-        Some(at)
+        Some((c.memory.va + at, short_word(c.memory.short + at)))
     }
 
     /// Shows constants of ours in a slot of the ring.
@@ -1717,8 +1741,7 @@ impl Views {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.places.frame();
         self.blocks.frame();
-        {
-            let mut c = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = self.copies.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             c.frame(now);
             // SAFETY: bytes that were there when they were copied in this frame; the title keeps its frames' heaps for good.
             let changed = c.look.drain(..).filter(|&(address, size, was)| unsafe { sum(address, size) } != was).count();
@@ -2539,6 +2562,49 @@ mod tests {
         }
         let c = &v.counts;
         assert_eq!((c.entries.load(Relaxed), c.same.load(Relaxed), c.no_room.load(Relaxed)), (11, 4, 0));
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn lazy_copies_env_parses_opt_out() {
+        assert!([None, Some(""), Some("1"), Some("on"), Some("true")].into_iter().all(lazy_copies_enabled));
+        assert!([Some("0"), Some("off"), Some("FALSE"), Some(" no ")].into_iter().all(|v| !lazy_copies_enabled(v)));
+    }
+
+    #[test]
+    fn lazy_copies_defers_32mib_heap_until_first_copy() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let heaps_before = space.counts.heaps.load(Relaxed);
+        let v = Views::new(&gpu.device, space.clone(), textures, tables, Files::new(&gpu.device).expect("files")).expect("views");
+        let lazy = lazy_copies();
+        assert_eq!(v.copies.lock().unwrap().is_none(), lazy);
+        assert_eq!(space.counts.heaps.load(Relaxed) - heaps_before, if lazy { 0 } else { COPIES });
+        // Frame tick before any copy must be a safe no-op.
+        v.frame();
+        assert_eq!(v.copies.lock().unwrap().is_none(), lazy);
+        // Triggering the first copy lazily backs the reserved 32 MiB low-address range and copies exact bytes.
+        let address = 9u64 << 30;
+        space.hold(address, 65536).expect("held");
+        let payload = [0xA5u8; 256];
+        // SAFETY: `payload` is valid for `payload.len()` bytes.
+        unsafe { space.write(address, payload.as_ptr(), payload.len() as u64).expect("write") };
+        let before_copy = space.counts.heaps.load(Relaxed);
+        let (va, short) = v.copy_constants(10, address, 256).expect("lazy copy");
+        assert!(va != 0 && (short & BYTES) != 0);
+        assert!(v.copies.lock().unwrap().is_some());
+        assert_eq!(space.counts.heaps.load(Relaxed) - before_copy, if lazy { COPIES } else { 0 });
+        assert_eq!(v.counts.copied.load(Relaxed), 1);
+        assert_eq!(v.counts.copied_bytes.load(Relaxed), 256);
+        let got = {
+            let guard = v.copies.lock().unwrap();
+            let c = guard.as_ref().unwrap();
+            gpu.read_buffer(&c.memory.resource, 0, 256)
+        };
+        assert_eq!(got, payload);
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }

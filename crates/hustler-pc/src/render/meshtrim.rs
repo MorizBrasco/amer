@@ -374,15 +374,15 @@ fn trimmed(mesh: &[u8], pixel: &[u8], below: u32) -> Option<[Vec<u8>; 2]> {
     Some([m.without(&keep)?, p.without(&keep_inputs)?])
 }
 
-fn word(data: &[u8], at: usize) -> Option<u32> {
+pub(super) fn word(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
 
-fn put(data: &mut [u8], at: usize, value: u32) {
+pub(super) fn put(data: &mut [u8], at: usize, value: u32) {
     data[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-fn part<'a>(container: &Container<'a>, name: Name) -> Option<&'a [u8]> {
+pub(super) fn part<'a>(container: &Container<'a>, name: Name) -> Option<&'a [u8]> {
     Some(container.part(name)?.data)
 }
 
@@ -623,15 +623,15 @@ impl Out {
 
 // The blocks of a module.
 const INFO: u32 = 0;
-const MODULE: u32 = 8;
-const CONSTANTS: u32 = 11;
-const FUNCTION: u32 = 12;
-const SYMBOLS: u32 = 14;
-const METADATA: u32 = 15;
-const ATTACHMENTS: u32 = 16;
-const TYPES: u32 = 17;
+pub(super) const MODULE: u32 = 8;
+pub(super) const CONSTANTS: u32 = 11;
+pub(super) const FUNCTION: u32 = 12;
+pub(super) const SYMBOLS: u32 = 14;
+pub(super) const METADATA: u32 = 15;
+pub(super) const ATTACHMENTS: u32 = 16;
+pub(super) const TYPES: u32 = 17;
 
-enum What {
+pub(super) enum What {
     Enter,
     Leave,
     /// Its place in [`Module::records`].
@@ -640,27 +640,27 @@ enum What {
     Other,
 }
 
-struct Item {
-    what: What,
+pub(super) struct Item {
+    pub(super) what: What,
     /// The block it stands in, or the one entered.
-    block: u32,
+    pub(super) block: u32,
     /// Of the abbreviation numbers around it.
     width: u32,
     bits: Range<usize>,
 }
 
 /// The bitcode as a list, in its order.
-struct Module<'a> {
+pub(super) struct Module<'a> {
     data: &'a [u8],
-    items: Vec<Item>,
+    pub(super) items: Vec<Item>,
     records: Vec<u64>,
 }
 
 /// What stands in the place of an item: records, each its code and operands.
-type Edits = Map<usize, Vec<Vec<u64>>>;
+pub(super) type Edits = Map<usize, Vec<Vec<u64>>>;
 
 impl<'a> Module<'a> {
-    fn parse(data: &'a [u8]) -> Option<Self> {
+    pub(super) fn parse(data: &'a [u8]) -> Option<Self> {
         struct Open {
             block: u32,
             width: u32,
@@ -735,14 +735,14 @@ impl<'a> Module<'a> {
     }
 
     /// The code and the operands of the record `item`.
-    fn record(&self, item: usize) -> &[u64] {
+    pub(super) fn record(&self, item: usize) -> &[u64] {
         match &self.items[item].what {
             What::Record(place) => &self.records[place.clone()],
             _ => &[],
         }
     }
 
-    fn with(&self, edits: &Edits) -> Option<Vec<u8>> {
+    pub(super) fn with(&self, edits: &Edits) -> Option<Vec<u8>> {
         let mut out = Out { bytes: Vec::with_capacity(self.data.len()), ..Out::default() };
         let mut lengths = Vec::new();
         out.fixed(0xdec0_4342, 32);
@@ -1279,7 +1279,7 @@ impl<'a> Program<'a> {
 }
 
 /// A container of `parts`.
-fn whole(parts: &[(Name, Cow<'_, [u8]>)]) -> Vec<u8> {
+pub(super) fn whole(parts: &[(Name, Cow<'_, [u8]>)]) -> Vec<u8> {
     let mut out = b"DXBC".to_vec();
     out.extend([0; 16]);
     // The version, the size, the number of parts.
@@ -1303,7 +1303,7 @@ fn whole(parts: &[(Name, Cow<'_, [u8]>)]) -> Vec<u8> {
 }
 
 /// The value of an integer constant's record.
-fn integer(record: &[u64]) -> Option<i64> {
+pub(super) fn integer(record: &[u64]) -> Option<i64> {
     match *record {
         [2] => Some(0),
         [4, value] => Some((value >> 1) as i64 * if value & 1 == 0 { 1 } else { -1 }),
@@ -1315,29 +1315,29 @@ fn text(text: &str) -> Vec<u64> {
     text.bytes().map(u64::from).collect()
 }
 
-type Name = [u8; 4];
-const DXIL: Name = *b"DXIL";
-const PSV0: Name = *b"PSV0";
+pub(super) type Name = [u8; 4];
+pub(super) const DXIL: Name = *b"DXIL";
+pub(super) const PSV0: Name = *b"PSV0";
 const ISG1: Name = *b"ISG1";
 const OSG1: Name = *b"OSG1";
 const PSG1: Name = *b"PSG1";
-const HASH: Name = *b"HASH";
+pub(super) const HASH: Name = *b"HASH";
 
-struct Part<'a> {
-    fourcc: Name,
-    data: &'a [u8],
+pub(super) struct Part<'a> {
+    pub(super) fourcc: Name,
+    pub(super) data: &'a [u8],
     #[cfg(test)]
     offset: usize,
 }
 
 /// A container: its parts, in their order.
-struct Container<'a> {
+pub(super) struct Container<'a> {
     raw: &'a [u8],
-    parts: Vec<Part<'a>>,
+    pub(super) parts: Vec<Part<'a>>,
 }
 
 impl<'a> Container<'a> {
-    fn parse(raw: &'a [u8]) -> Option<Self> {
+    pub(super) fn parse(raw: &'a [u8]) -> Option<Self> {
         if raw.get(..4)? != b"DXBC" || word(raw, 24)? as usize != raw.len() {
             return None;
         }

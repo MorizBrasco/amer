@@ -88,6 +88,8 @@ pub(crate) struct Program {
     pub(crate) behind: Option<Behind>,
     /// Whether this pipeline's pixel stage is the Pause Map composite pass needing `ui_half` `cb128` scaling.
     pub(crate) map_composite_cbuf: bool,
+    /// Whether draws with this pipeline may be skipped when the per-frame gameplay PSO wait cap is spent (`no_drop_once`).
+    may_skip: bool,
     /// In how many parts its dispatches run whose numbers of groups the card reads ([`super::parts`]).
     pub(super) parts: u32,
 }
@@ -276,10 +278,11 @@ impl Programs {
                 self.counts.objects.fetch_add(1, Relaxed);
                 let behind = Behind::of(of.compute, of.pixel);
                 let map_composite_cbuf = super::ui_half::is_map_composite_ps(of.pixel);
+                let may_skip = !super::no_drop_once::on() || super::no_drop_once::comes_again(&of);
                 // (Without Ray Reconstruction it is as it always was.)
                 let output = crate::settings::output().map(|(w, h)| [w, h]);
                 let parts = if super::rr::on() { parts::of(of.compute, output) } else { 1 };
-                Some(Arc::new(Program { of, words: words.clone(), whole, quad: OnceLock::new(), samples, sample_mask, behind, map_composite_cbuf, parts }))
+                Some(Arc::new(Program { of, words: words.clone(), whole, quad: OnceLock::new(), samples, sample_mask, behind, map_composite_cbuf, may_skip, parts }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);
@@ -309,15 +312,15 @@ impl Programs {
         }
         // (It may only have been asked for ahead of its time, or its state went because nobody wanted it for long: now it is wanted.)
         let _ = self.pipelines.get(&p.of, quad);
-        let is_graphics = p.of.graphics.is_some() && p.of.compute.is_none();
-        let spent_us = if is_graphics { self.frame_wait_us.load(Relaxed) } else { 0 };
-        let limit = self.wait_limit(is_graphics, world_settled(), play_wait_cap(), spent_us);
+        let is_skippable = p.of.graphics.is_some() && p.of.compute.is_none() && p.may_skip;
+        let spent_us = if is_skippable { self.frame_wait_us.load(Relaxed) } else { 0 };
+        let limit = self.wait_limit(is_skippable, world_settled(), play_wait_cap(), spent_us);
         let began = Instant::now();
         let there = self.comes(made, limit);
         let elapsed = began.elapsed();
         let elapsed_us = elapsed.as_micros() as u64;
         self.counts.waited_us.fetch_add(elapsed_us, Relaxed);
-        if is_graphics && elapsed_us != 0 {
+        if is_skippable && elapsed_us != 0 {
             self.frame_wait_us.fetch_add(elapsed_us, Relaxed);
         }
         slow::spent(On::Programs, elapsed);
@@ -375,7 +378,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again and {} of those wanted once more ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs; {}",
+             {} draws left out until theirs is there, {} for good; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs; {}; {}",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -394,7 +397,8 @@ impl Programs {
             s.signatures,
             self.pipelines.kept(),
             self.drawn.as_ref().map_or(0, Drawn::len),
-            super::meshtrim::line()
+            super::meshtrim::line(),
+            super::promoted_rows_opt::line()
         )
     }
 }
@@ -459,6 +463,25 @@ mod tests {
         // Respects strict cap when compute count exceeds preload limit.
         let tiny = Programs::select_preload(&before, 1);
         assert_eq!(tiny[0].0.compute, Some(10));
+    }
+
+    #[test]
+    fn one_shot_graphics_passes_bypass_gameplay_skip_cap() {
+        use super::super::no_drop_once::tests::{MATERIAL, words};
+
+        let cap = Some(Duration::from_millis(8));
+        let full = Duration::from_secs(60);
+        // One-shot clothes bake (`comes_again == false`) must NEVER be capped even after the 8 ms frame budget is spent.
+        let clothes = created::pipeline(&words([1, 0xc0a7_fe77_b186_2e10], &[29, 28, 28, 28, 28], 0, false, false)).unwrap();
+        let may_skip_clothes = super::super::no_drop_once::comes_again(&clothes);
+        assert!(!may_skip_clothes);
+        assert_eq!(resolve_wait_limit(full, may_skip_clothes, true, cap, 15_000), full);
+        // Regular scene G-buffer geometry (`comes_again == true`) still shares the 8 ms/frame wait cap.
+        let scene = created::pipeline(&words([1, 0xf87d_da0c_8e09_d11c], MATERIAL, 20, true, true)).unwrap();
+        let may_skip_scene = super::super::no_drop_once::comes_again(&scene);
+        assert!(may_skip_scene);
+        assert_eq!(resolve_wait_limit(full, may_skip_scene, true, cap, 0), Duration::from_millis(8));
+        assert_eq!(resolve_wait_limit(full, may_skip_scene, true, cap, 8_000), Duration::ZERO);
     }
 
     #[test]
