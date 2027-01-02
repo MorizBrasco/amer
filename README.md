@@ -5,7 +5,7 @@
 # AMER
 
 Windows launcher and game runtime (**Native PC**, **Classic**, and **No-RT / Legacy**) by Moriz Brasco.<br/>
-Latest: [**v7.0.5**](https://github.com/MorizBrasco/amer/releases/tag/v7.0.5) · Community: [**Fluxer**](https://fluxer.gg/kvPo2lIi)
+Latest: [**v7.0.6**](https://github.com/MorizBrasco/amer/releases/tag/v7.0.6) · Community: [**Fluxer**](https://fluxer.gg/kvPo2lIi)
 
 [![Buy Me a Coffee](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20coffee-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/morizbrasco)
 
@@ -17,12 +17,14 @@ Latest: [**v7.0.5**](https://github.com/MorizBrasco/amer/releases/tag/v7.0.5) ·
 
 ## English
 
-### What's New in v7.0.5
-- **Visuals & Controls:** Live **Yellow Filter** slider (`0%–100%`) synced across the launcher and `F10`, plus cleaner overall image & lighting quality.
-- **Performance, Stability & Launcher:** Smoother gameplay across 4 GB / 6 GB / 8 GB+ GPUs (Windows 10 & 11), general stability polish, and built-in **Discord Rich Presence** (no preload required).
+### What's New in v7.0.6
+- **VRAM & Stability:** **~220 MB lower GPU VRAM usage** (plus extra headroom on 4 GB GPUs) for smoother, more consistent performance across 4 GB and 6 GB GPUs (no full shader rebuild required).
+- **Visual Fixes:** Fixed character clothing & building facade flickering on NVIDIA GPUs, plus indoor glare issues on `1360x768` (`1366x768`) displays.
 
 <details>
-<summary>Previous releases (v6.0.0 – v7.0.4)</summary>
+<summary>Previous releases (v6.0.0 – v7.0.5)</summary>
+
+- **v7.0.5:** Live **Yellow Filter** slider (`0%–100%`), cleaner lighting/visuals, Windows 10/11 stability improvements, and built-in **Discord Rich Presence**.
 
 - **v7.0.4:** 1-click **Original / Natural / Next-Gen** presets (Native PC), built-in RTX 40 Multi Frame Gen (`3x–6x`), stronger 4 GB / 6 GB VRAM stability, cleaner F9 HUD, and a refreshed launcher layout.
 
@@ -43,7 +45,7 @@ Latest: [**v7.0.5**](https://github.com/MorizBrasco/amer/releases/tag/v7.0.5) ·
 - **NVIDIA driver:** `616.92` or `617.42` recommended (`621.x` has known crashes)
 
 ### Quick Setup
-1. **Download / Update:** Get `AMER-v7.0.5-Win64.zip` from [Releases](https://github.com/MorizBrasco/amer/releases) and extract to an SSD, or accept the update inside `AmerLauncher.exe`.
+1. **Download / Update:** Get `AMER-v7.0.6-Win64.zip` from [Releases](https://github.com/MorizBrasco/amer/releases) and extract to an SSD, or accept the update inside `AmerLauncher.exe`.
 2. **First Run:** Open `AmerLauncher.exe`, pick your game folder, and follow the **Setup** tab (including 1-click **Fix Pagefile** on 16 GB RAM PCs).
 3. **Setup Native PC (1×):** Click **Native** (or **Setup → Setup Native PC**) once to set up the new engine from your own game folder.
 4. **Play:** Click **Compile Shaders** once, then **PLAY** (or **PLAY + MODS**). Press **F9** for FPS overlay and **F10** for in-game settings.
@@ -57,12 +59,14 @@ Latest: [**v7.0.5**](https://github.com/MorizBrasco/amer/releases/tag/v7.0.5) ·
 
 ## Bahasa Indonesia
 
-### Yang Baru di v7.0.5
-- **Visual & Kontrol:** Slider **Yellow Filter** (`0%–100%`) yang tersinkron di launcher & `F10`, serta kualitas gambar dan pencahayaan lebih bersih.
-- **Performa, Stabilitas & Launcher:** Gameplay lebih stabil di GPU 4 GB / 6 GB / 8 GB+ (Windows 10 & 11), penyempurnaan stabilitas umum, serta **Discord Rich Presence** bawaan (tanpa compile shader ulang).
+### Yang Baru di v7.0.6
+- **VRAM & Stabilitas:** **Hemat ~220 MB VRAM GPU** (ditambah headroom ekstra di GPU 4 GB) untuk performa lebih stabil dan konsisten di GPU 4 GB dan 6 GB (tanpa rebuild shader penuh).
+- **Perbaikan Visual:** Perbaikan flicker baju karakter & dinding/fasad bangunan pada GPU NVIDIA, serta perbaikan glare interior pada layar `1360x768` (`1366x768`).
 
 <details>
-<summary>Rilis sebelumnya (v6.0.0 – v7.0.4)</summary>
+<summary>Rilis sebelumnya (v6.0.0 – v7.0.5)</summary>
+
+- **v7.0.5:** Slider **Yellow Filter** (`0%–100%`), visual & pencahayaan lebih bersih, peningkatan stabilitas Windows 10/11, dan **Discord Rich Presence** bawaan.
 
 - **v7.0.4:** Preset 1-klik **Original / Natural / Next-Gen** (Native PC), built-in RTX 40 Multi Frame Gen (`3x–6x`), stabilitas VRAM 4 GB / 6 GB lebih solid, overlay F9 baru, dan tampilan launcher lebih rapi.
 
@@ -83,7 +87,7 @@ Latest: [**v7.0.5**](https://github.com/MorizBrasco/amer/releases/tag/v7.0.5) ·
 - **Driver NVIDIA:** disarankan `616.92` atau `617.42` (`621.x` sering crash)
 
 ### Cara Pasang
-1. **Download / Update:** Unduh `AMER-v7.0.5-Win64.zip` di [Releases](https://github.com/MorizBrasco/amer/releases) lalu ekstrak ke SSD, atau terima auto-update di `AmerLauncher.exe`.
+1. **Download / Update:** Unduh `AMER-v7.0.6-Win64.zip` di [Releases](https://github.com/MorizBrasco/amer/releases) lalu ekstrak ke SSD, atau terima auto-update di `AmerLauncher.exe`.
 2. **Jalankan Pertama:** Buka `AmerLauncher.exe`, pilih folder game kamu, lalu ikuti tab **Setup** (termasuk 1-klik **Fix Pagefile** untuk RAM 16 GB).
 3. **Setup Native PC (1×):** Klik **Native** (atau **Setup → Setup Native PC**) sekali untuk menyiapkan engine baru dari folder game kamu.
 4. **Main:** Klik **Compile Shaders** 1×, lalu **PLAY** (atau **PLAY + MODS**). Tekan **F9** untuk overlay FPS dan **F10** untuk menu pengaturan.
