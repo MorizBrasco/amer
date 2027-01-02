@@ -15,6 +15,7 @@ using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.IO.Pipes;
 using System.Linq;
 using System.Net;
 using System.Reflection;
@@ -31,8 +32,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Moriz Brasco / AMER")]
 [assembly: AssemblyProduct("AMER")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Moriz Brasco — GNU GPL-3.0-or-later")]
-[assembly: AssemblyVersion("7.0.4.0")]
-[assembly: AssemblyFileVersion("7.0.4.0")]
+[assembly: AssemblyVersion("7.0.5.0")]
+[assembly: AssemblyFileVersion("7.0.5.0")]
 
 namespace AmerLauncher
 {
@@ -676,6 +677,7 @@ namespace AmerLauncher
             new SettingDef("chromatic_aberration", "Chromatic Aberration", "Color fringing near screen edges.", "Graphics", SWITCH),
             new SettingDef("lens_flares", "Lens Flares", "Bright camera glare and lens flares.", "Graphics", SWITCH),
             new SettingDef("color_filter", "Color Filter", "Optical de-wash and color grading on the 3D scene (default: Next-Gen; HUD untouched).", "Graphics", new[] { "default", "Off", "Natural", "Next-Gen", "Vice", "Noir", "Sunset", "Bleach", "Neon", "Gold" }),
+            new SettingDef("yellow_filter", "Yellow Tint Filter", "Strength of the game's built-in warm yellow-green timecycle tint (default: 60%; 0% = removed at source, 100% = vanilla; zero FPS cost).", "Graphics", new[] { "default", "0%", "5%", "10%", "15%", "20%", "25%", "30%", "35%", "40%", "45%", "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%", "100%" }, "native"),
             new SettingDef("color_filter_strength", "Filter Strength", "Intensity of the active color filter.", "Graphics", new[] { "default", "25%", "50%", "75%", "100%" }),
             new SettingDef("filter_black_level", "Black Level", "Extra smooth black-floor de-wash to deepen shadows without crushing.", "Graphics", new[] { "default", "0%", "25%", "50%", "75%", "100%" }),
             new SettingDef("filter_vibrance", "Vibrance", "Color richness without oversaturating skin tones.", "Graphics", new[] { "default", "-20%", "-10%", "0%", "+10%", "+20%", "+30%", "+40%" }),
@@ -802,6 +804,7 @@ namespace AmerLauncher
         public string AfterLaunch = "minimize";
 
         public bool SkipIntro = true;
+        public bool DiscordRpc = true;
         public bool RayTracing = true;
         public const int CurrentConfigSchemaVersion = 700;
         public const int CurrentPreset4GbVersion = 5;
@@ -950,6 +953,7 @@ namespace AmerLauncher
                         case "stream_budget": c.StreamBudget = v; break;
                         case "after_launch": c.AfterLaunch = v; break;
                         case "skip_intro": c.SkipIntro = b; break;
+                        case "discord_rpc": c.DiscordRpc = b; break;
                         case "ray_tracing": c.RayTracing = b; break;
                         case "vram_mode": c.VramMode = NormalizeVramMode(v); hasVramMode = true; break;
                         case "config_version":
@@ -1048,6 +1052,7 @@ namespace AmerLauncher
             sb.AppendLine("stream_budget = " + StreamBudget);
             sb.AppendLine("after_launch = " + AfterLaunch);
             sb.AppendLine("skip_intro = " + (SkipIntro ? "1" : "0"));
+            sb.AppendLine("discord_rpc = " + (DiscordRpc ? "1" : "0"));
             sb.AppendLine("ray_tracing = " + (RayTracing ? "1" : "0"));
             sb.AppendLine("vram_mode = " + VramMode);
             sb.AppendLine("preset_4gb_version = " + Preset4GbVersion);
@@ -1903,7 +1908,7 @@ namespace AmerLauncher
                 "motion_blur", "motion_blur_limit", "motion_blur_scale", "gamma", "sync_interval",
                 "draw_scale", "sun_shadow_sharpness", "crowd_density", "traffic_density",
                 "depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze",
-                "film_grain", "chromatic_aberration", "lens_flares", "color_filter", "color_filter_strength", "filter_black_level",
+                "film_grain", "chromatic_aberration", "lens_flares", "color_filter", "yellow_filter", "color_filter_strength", "filter_black_level",
                 "filter_vibrance", "filter_contrast", "filter_sharpen", "ray_reconstruction", "rr_preset"
             };
 
@@ -4721,7 +4726,7 @@ namespace AmerLauncher
     // ========================================================================
     class LauncherForm : Form
     {
-        private const string AppVersion = "7.0.4";
+        private const string AppVersion = "7.0.5";
         private readonly string _larpRoot, _configPath;
         private readonly NativeApi.GpuInfo _gpu;
         private readonly Size _nativeRes;
@@ -4767,6 +4772,9 @@ namespace AmerLauncher
         private StreamWriter _logWriter;
         private string _activeLogPath, _activeArchivePath;
         private readonly object _logLock = new object();
+        private readonly DiscordRpcClient _discordRpc = new DiscordRpcClient();
+        private long _playStartUnix = 0;
+        private bool _closeAfterGameExit = false;
 
         // Top Bar & Bottom Status Bar (Clean Dark-Only Minimalist Top-Nav)
         private Panel _topBar, _bottomBar, _contentHost, _brandLogoPanel, _topDivider;
@@ -4786,9 +4794,10 @@ namespace AmerLauncher
         private SegmentedControl _dockEngineSeg, _dockProfileSeg, _dockVramSeg, _dockVisualSeg;
         private ToggleSwitch _dockRrToggle;
         private ModernDropdown _dockRrPreset, _dockTexDetail;
+        private ModernSlider _dockYellowSlider;
         private ProfileStopSlider _dockTuningSlider;
         private Panel _dockDivider, _dockDivider2, _dockQuickDiv, _dockQuickDiv2, _dockQuickDiv3;
-        private Label _lblDockEngine, _lblDockProfile, _lblDockTuning, _lblDockVram, _lblDockRr, _lblDockTex, _lblDockVisual;
+        private Label _lblDockEngine, _lblDockProfile, _lblDockTuning, _lblDockVram, _lblDockRr, _lblDockTex, _lblDockVisual, _lblDockYellow;
         private Label _lblHeroStatus, _lblPreloadStat, _lblFactsBar, _lblReadinessPill;
         private AccentButton _btnPlay, _btnPlayMods, _btnStop, _btnPreload, _btnMissingFix;
         private ModernProgressBar _progPreload;
@@ -4807,6 +4816,12 @@ namespace AmerLauncher
         private static readonly string[] VramValues = new[] { "Off", "4 GB", "6 GB", "8 GB" };
         private static readonly string[] VisualQuickValues = new[] { "Off", "Natural", "Next-Gen" };
         private static readonly string[] VisualQuickLabels = new[] { "Original", "Natural", "Next-Gen" };
+        private static readonly string[] YellowFilterSteps = new[]
+        {
+            "0%", "5%", "10%", "15%", "20%", "25%", "30%", "35%", "40%", "45%",
+            "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%", "100%"
+        };
+        private const int DefaultYellowFilterStep = 12; // 60%
         private static readonly string[] TextureDetailValues = new[] { "default", "full", "1 level down", "2 levels down" };
         private static readonly string[] TextureDetailLabels = new[] { "Default", "Full", "1 Level Down", "2 Levels Down" };
         private static readonly string[] AfValues = new[] { "0", "4", "8", "16", "16_all" };
@@ -4858,7 +4873,7 @@ namespace AmerLauncher
         // General, Display & Upscaling Controls (1-Click Segmented & Clear Dropdowns)
         private SegmentedControl _segEngine, _segProfileGen, _segTuningGen, _segDisplayMode, _segAfterLaunch, _segUpscaler, _segFgGen, _segReflex, _segVramMode, _segForceAf, _segPerfOverlay;
         private ModernDropdown _ddRes, _ddFpsCap, _ddScale, _ddSharpening, _ddStreamBudget, _ddGpuMode, _ddDlssPreset, _ddFgBackend, _ddRrPreset, _ddModHostName, _ddGameLang, _ddMenuFpsCap, _ddHdrPaperWhite, _ddHdrMaxNits;
-        private ToggleSwitch _tgNativeShaderSwap, _tgRt, _tgDlssRr, _tgSkipIntro, _tgHdr, _tgForce60, _tgNoTearing, _tgStretch, _tgTrainer, _tgStrictAlias, _tgUltimateEd, _tgViceCityPack, _tgModsEnabled;
+        private ToggleSwitch _tgNativeShaderSwap, _tgRt, _tgDlssRr, _tgSkipIntro, _tgDiscordRpc, _tgHdr, _tgForce60, _tgNoTearing, _tgStretch, _tgTrainer, _tgStrictAlias, _tgUltimateEd, _tgViceCityPack, _tgModsEnabled;
         private AccentButton _btnExportAmericasM;
         private AccentButton _btnDlDlss, _btnDlFsr, _btnDlXess;
         private Label _lblUpscalerRuntimeState;
@@ -4974,7 +4989,7 @@ namespace AmerLauncher
 
             Shown += (s, e) => { _btnPlay.Focus(); StartNvHeapCheckAsync(); CheckForUpdatesAsync(false); };
             Activated += (s, e) => { if (GetFreeDiskGb(_larpRoot) != _lastCheckedFreeDiskGb) RefreshReadiness(); };
-            FormClosing += (s, e) => { StopHidingPreloadWindow(); StopDiskWatchTimer(); if (_activeKind == "preload" && _activeProc != null) { try { if (!_activeProc.HasExited) StopActiveProcess(); } catch { } } RestoreDisplayIfSwitched(); CloseLogWriter(); };
+            FormClosing += (s, e) => { _discordRpc.Dispose(); StopHidingPreloadWindow(); StopDiskWatchTimer(); if (_activeKind == "preload" && _activeProc != null) { try { if (!_activeProc.HasExited) StopActiveProcess(); } catch { } } RestoreDisplayIfSwitched(); CloseLogWriter(); };
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -5307,6 +5322,8 @@ namespace AmerLauncher
             _loadingUi = true;
             if (_dockEngineSeg != null) _dockEngineSeg.SelectedValue = isNative ? "Native" : "Classic";
             if (_segEngine != null) _segEngine.SelectedValue = isNative ? "Native" : "Classic";
+            if (_lblDockYellow != null) _lblDockYellow.Visible = isNative;
+            if (_dockYellowSlider != null) _dockYellowSlider.Visible = isNative;
             _loadingUi = prev;
             RefreshPlaySettingsSummary();
         }
@@ -5664,6 +5681,25 @@ namespace AmerLauncher
             _dockVisualSeg.SelectedChanged += (s, e) => { if (!_loadingUi) ApplyDockVisualFilter(_dockVisualSeg.SelectedValue); };
             _toolTip.SetToolTip(_dockVisualSeg, "Visual look: Original (vanilla game), Natural (True PC 2.2 de-wash), or Next-Gen (default: deep blacks + vivid clarity, ~0 FPS cost). Full controls in Settings -> Graphics.");
 
+            _lblDockYellow = new Label
+            {
+                Text = "YELLOW \u00B7 60%",
+                AutoSize = true,
+                BackColor = Color.Transparent,
+                Tag = "dock_lbl",
+                Font = UiFont.Semi(7.3f),
+                Visible = IsEffectiveNativePc()
+            };
+            _dockYellowSlider = new ModernSlider(_dpi, 94) { Minimum = 0, Maximum = 20, Pal = _pal, Visible = IsEffectiveNativePc() };
+            _dockYellowSlider.SetValueSilent(DefaultYellowFilterStep);
+            _dockYellowSlider.ValueChanged += (s, e) =>
+            {
+                if (_loadingUi) return;
+                int pct = _dockYellowSlider.Value * 5;
+                ApplyDockYellowFilter(pct.ToString(CultureInfo.InvariantCulture) + "%");
+            };
+            _toolTip.SetToolTip(_dockYellowSlider, "Slide to adjust RAGE9 timecycle yellow-green tint (0% = removed at source, 60% = default, 100% = vanilla; 0% FPS cost, also live in F10 -> Display).");
+
             _btnMissingFix = new AccentButton("Fix Setup") { Size = Z(128, 32), Visible = false };
             _btnMissingFix.Click += (s, e) => HandleMissingFixClick();
 
@@ -5719,6 +5755,7 @@ namespace AmerLauncher
                 _lblDockProfile, _dockProfileSeg, _dockDivider2,
                 _lblDockTuning, _dockTuningSlider,
                 _lblDockVisual, _dockVisualSeg,
+                _lblDockYellow, _dockYellowSlider,
                 _btnMissingFix, _btnPreload, _btnPlayMods, _btnPlay, _btnStop
             });
 
@@ -5788,11 +5825,28 @@ namespace AmerLauncher
                 int r1BtnY = dockTop + (halfH - btnH) / 2;
                 int r2BtnY = dockTop + halfH + (halfH - btnH) / 2;
 
-                // --- COL 1: ENGINE (Row 1) & VISUAL (Row 2) ---
-                _dockEngineSeg.Size = new Size(col1W, ctlH);
+                // --- COL 1: ENGINE + YELLOW TINT SLIDER (Row 1) & VISUAL (Row 2) ---
+                if (_dockYellowSlider.Visible)
+                {
+                    int yelW = (col1W < S(210)) ? S(80) : S(98);
+                    int engYelGap = (col1W < S(210)) ? S(6) : S(8);
+                    int engW = Math.Max(S(96), col1W - yelW - engYelGap);
+                    _dockEngineSeg.Size = new Size(engW, ctlH);
+                    _lblDockEngine.Location = new Point(col1X, r1LblY);
+                    _dockEngineSeg.Location = new Point(col1X, r1CtlY);
+
+                    int yelX = col1X + engW + engYelGap;
+                    _lblDockYellow.Location = new Point(yelX, r1LblY);
+                    _dockYellowSlider.Size = new Size(yelW, S(26));
+                    _dockYellowSlider.Location = new Point(yelX, r1CtlY + (ctlH - _dockYellowSlider.Height) / 2);
+                }
+                else
+                {
+                    _dockEngineSeg.Size = new Size(col1W, ctlH);
+                    _lblDockEngine.Location = new Point(col1X, r1LblY);
+                    _dockEngineSeg.Location = new Point(col1X, r1CtlY);
+                }
                 _dockVisualSeg.Size = new Size(col1W, ctlH);
-                _lblDockEngine.Location = new Point(col1X, r1LblY);
-                _dockEngineSeg.Location = new Point(col1X, r1CtlY);
                 _lblDockVisual.Location = new Point(col1X, r2LblY);
                 _dockVisualSeg.Location = new Point(col1X, r2CtlY);
 
@@ -5849,6 +5903,7 @@ namespace AmerLauncher
                 _dockProfileSeg.Invalidate();
                 _dockTuningSlider.Invalidate();
                 _dockVisualSeg.Invalidate();
+                _dockYellowSlider.Invalidate();
                 _dockVramSeg.Invalidate();
                 _dockRrToggle.Invalidate();
                 _dockRrPreset.Invalidate();
@@ -5880,6 +5935,7 @@ namespace AmerLauncher
             _heroStage.Resize += (s, e) => layoutStage();
             _lblPreloadStat.VisibleChanged += (s, e) => layoutStage();
             _btnMissingFix.VisibleChanged += (s, e) => layoutStage();
+            _dockYellowSlider.VisibleChanged += (s, e) => layoutStage();
             _pagePlay.Controls.Add(_heroStage);
         }
 
@@ -6023,6 +6079,72 @@ namespace AmerLauncher
             RefreshPlaySettingsSummary();
         }
 
+        private static int YellowFilterStepFromIni(string rawVal)
+        {
+            if (string.IsNullOrWhiteSpace(rawVal) || rawVal.Trim().Equals("default", StringComparison.OrdinalIgnoreCase))
+                return DefaultYellowFilterStep;
+            string t = rawVal.Trim();
+            double pct;
+            if (t.EndsWith("%"))
+            {
+                if (!double.TryParse(t.Substring(0, t.Length - 1).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out pct))
+                    return DefaultYellowFilterStep;
+            }
+            else
+            {
+                double v;
+                if (!double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out v))
+                    return DefaultYellowFilterStep;
+                pct = (v <= 1.0 && v >= 0.0) ? (v * 100.0) : v;
+            }
+            int step = (int)Math.Round(Math.Max(0.0, Math.Min(100.0, pct)) / 5.0);
+            return Math.Max(0, Math.Min(20, step));
+        }
+
+        private static string NormalizeYellowFilterValue(string rawVal)
+        {
+            return YellowFilterSteps[YellowFilterStepFromIni(rawVal)];
+        }
+
+        private void SyncDockYellowFilter(string rawVal)
+        {
+            int step = YellowFilterStepFromIni(rawVal);
+            string disp = YellowFilterSteps[step];
+            bool prev = _loadingUi;
+            _loadingUi = true;
+            try
+            {
+                if (_dockYellowSlider != null) _dockYellowSlider.SetValueSilent(step);
+                if (_lblDockYellow != null) _lblDockYellow.Text = "YELLOW \u00B7 " + disp;
+            }
+            finally { _loadingUi = prev; }
+        }
+
+        private void ApplyDockYellowFilter(string rawVal)
+        {
+            int step = YellowFilterStepFromIni(rawVal);
+            string norm = YellowFilterSteps[step];
+            string iniVal = (step == DefaultYellowFilterStep) ? "default" : norm;
+            GameSettingsIni.SetSingleKey(GameSettingsIni.GetPath(_larpRoot), "yellow_filter", iniVal);
+            bool prev = _loadingUi;
+            _loadingUi = true;
+            try
+            {
+                if (_dockYellowSlider != null) _dockYellowSlider.SetValueSilent(step);
+                if (_lblDockYellow != null) _lblDockYellow.Text = "YELLOW \u00B7 " + norm;
+                foreach (SettingRowPanel row in _iniRows)
+                {
+                    if (row.SettingKey.Equals("yellow_filter", StringComparison.OrdinalIgnoreCase))
+                    {
+                        row.SetValue(iniVal);
+                        break;
+                    }
+                }
+            }
+            finally { _loadingUi = prev; }
+            RefreshPlaySettingsSummary();
+        }
+
         private void RefreshPlaySettingsSummary(Dictionary<string, string> iniMapOpt = null)
         {
             if (_playSettingsHud == null || _cfg == null) return;
@@ -6105,6 +6227,15 @@ namespace AmerLauncher
             int visTone = visNorm == "Off" ? 2 : (visNorm == "Next-Gen" ? 1 : 3);
             items.Add(PlaySettingHudItem.Row("Visual", visDisp, "gfx", visTone));
 
+            if (isNative)
+            {
+                string yelIniRaw;
+                ini.TryGetValue("yellow_filter", out yelIniRaw);
+                string yelNorm = NormalizeYellowFilterValue(yelIniRaw);
+                int yelTone = yelNorm == "100%" ? 2 : (yelNorm == "0%" ? 3 : 1);
+                items.Add(PlaySettingHudItem.Row("Yellow Tint", yelNorm, "gfx", yelTone));
+            }
+
             string afVal = (_cfg.ForceAf == "0" || string.IsNullOrEmpty(_cfg.ForceAf)) ? "Off"
                 : (string.Equals(_cfg.ForceAf, "16_all", StringComparison.OrdinalIgnoreCase) ? "16x All" : (_cfg.ForceAf + "x"));
             items.Add(PlaySettingHudItem.Row("Anisotropic", afVal, "gfx", afVal == "Off" ? 2 : 0));
@@ -6121,7 +6252,7 @@ namespace AmerLauncher
                 "resolution", "output_size", "display_mode", "live_vsync", "hdr", "frame_rate",
                 "upscaler", "upscaler_mode", "upscaler_sharpening", "upscaler_sharpener",
                 "frame_generation", "frame_generator", "reflex", "ray_reconstruction", "rr_preset",
-                "texture_detail", "color_filter"
+                "texture_detail", "color_filter", "yellow_filter"
             };
             HashSet<string> shownIniKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int customGfxCount = 0;
@@ -6373,7 +6504,7 @@ namespace AmerLauncher
             if (_gpu.IsNvidia && NeedsExternalMfg()) AddRow(flp, "Multi-Frame Gen Unlocker", "Required for 3x–6x DLSS Frame Gen on RTX 20/30 cards.", mfgBox);
             AddRow(flp, "High-Performance GPU", "Ensure Windows runs the game on your dedicated graphics card.", gpuBox);
             if (_gpu.IsNvidia) AddRow(flp, "Shader Cache Limit", "Raise NVIDIA shader memory limit across Classic & Native PC to prevent crashes.", nvHeapBox);
-            if (_gpu.IsNvidia) AddRow(flp, "NVIDIA Driver", "Recommended: 616.92 or 617.42 (621.x has known crashes & visual artifacts).", nvDrvBox);
+            if (_gpu.IsNvidia) AddRow(flp, "NVIDIA Driver", "Recommended: 616.92 or 617.42 (621.x is unstable and may affect performance or cause bugs).", nvDrvBox);
             AddRow(flp, "Virtual Memory", "Keep enough Windows virtual memory for large city loads.", pagefileBox);
             AddRow(flp, "Free Disk Space", "Recommended free space for shader and streaming cache.", diskBox);
             AddRow(flp, "Import Saves", "Copy save files from another folder (backs up existing saves).", savesBox);
@@ -6618,6 +6749,7 @@ namespace AmerLauncher
             AddRow(flp, "Performance Overlay (F9)", "Show F9 FPS/VRAM overlay automatically on launch.", _segPerfOverlay);
             AddRow(flp, "Game Language", "Override in-game language independently of Windows locale.", _ddGameLang, false, "native");
             AddRow(flp, "Skip Intro", "Boot straight to the title screen.", _tgSkipIntro);
+            AddRow(flp, "Discord Rich Presence", "Show \"Playing Grand Theft Auto VI\" status on Discord while playing.", _tgDiscordRpc);
             AddRow(flp, "After Launch", "Launcher behavior when the game starts.", _segAfterLaunch);
             AddRow(flp, "Temporary 60 Hz", "Switch display to 60 Hz while playing, then restore.", _tgForce60);
             AddRow(flp, "Ultimate Edition", "Unlock Ultimate Edition bonus content.", _tgUltimateEd);
@@ -6780,6 +6912,7 @@ namespace AmerLauncher
             _ddFpsCap = new ModernDropdown(FpsCapValues, FpsCapLabels, _dpi, 160);
             _segAfterLaunch = new SegmentedControl(new[] { "minimize", "close", "keep" }, _dpi);
             _tgSkipIntro = new ToggleSwitch(_dpi);
+            _tgDiscordRpc = new ToggleSwitch(_dpi);
             _tgForce60 = new ToggleSwitch(_dpi);
             _tgUltimateEd = new ToggleSwitch(_dpi);
             _tgViceCityPack = new ToggleSwitch(_dpi);
@@ -6857,6 +6990,19 @@ namespace AmerLauncher
                 _cfg.AfterLaunch = _segAfterLaunch.SelectedValue;
                 _cfg.StreamBudget = _ddStreamBudget.SelectedValue;
                 _cfg.SkipIntro = _tgSkipIntro.Checked;
+                _cfg.DiscordRpc = _tgDiscordRpc.Checked;
+                if (_activeKind == "play" && _activeProc != null && !_activeProc.HasExited)
+                {
+                    if (_cfg.DiscordRpc)
+                    {
+                        if (_playStartUnix <= 0) _playStartUnix = DiscordRpcClient.UtcUnixNow();
+                        _discordRpc.Start(_playStartUnix);
+                    }
+                    else
+                    {
+                        _discordRpc.Stop();
+                    }
+                }
                 _cfg.HdrOutput = _tgHdr.Checked;
                 _cfg.HdrPaperWhite = _ddHdrPaperWhite.SelectedValue;
                 _cfg.HdrMaxNits = _ddHdrMaxNits.SelectedValue;
@@ -6923,6 +7069,7 @@ namespace AmerLauncher
             _segAfterLaunch.SelectedChanged += sync;
             _ddStreamBudget.SelectedChanged += sync;
             _tgSkipIntro.CheckedChanged += sync;
+            _tgDiscordRpc.CheckedChanged += sync;
             _tgHdr.CheckedChanged += sync;
             _ddHdrPaperWhite.SelectedChanged += sync;
             _ddHdrMaxNits.SelectedChanged += sync;
@@ -7818,6 +7965,8 @@ namespace AmerLauncher
                     SyncDockTextureDetail(val);
                 if (def.Key.Equals("color_filter", StringComparison.OrdinalIgnoreCase))
                     SyncDockVisualFilter(val);
+                if (def.Key.Equals("yellow_filter", StringComparison.OrdinalIgnoreCase))
+                    SyncDockYellowFilter(val);
                 if (def.Key.Equals("texture_detail", StringComparison.OrdinalIgnoreCase)
                     || def.Key.Equals("directional_shadow_quality", StringComparison.OrdinalIgnoreCase)
                     || def.Key.Equals("crowd_density", StringComparison.OrdinalIgnoreCase)
@@ -7828,13 +7977,37 @@ namespace AmerLauncher
 
             bool isDensity = def.Key.Equals("crowd_density", StringComparison.OrdinalIgnoreCase)
                 || def.Key.Equals("traffic_density", StringComparison.OrdinalIgnoreCase);
+            bool isYellowFilter = def.Key.Equals("yellow_filter", StringComparison.OrdinalIgnoreCase);
             bool isExplicitDropdown = def.Key.Equals("color_filter", StringComparison.OrdinalIgnoreCase)
                 || def.Key.Equals("hud_placement", StringComparison.OrdinalIgnoreCase)
                 || def.Key.Equals("language", StringComparison.OrdinalIgnoreCase);
-            bool isShortSegmented = !isExplicitDropdown && !isDensity
+            bool isShortSegmented = !isExplicitDropdown && !isDensity && !isYellowFilter
                 && def.Choices != null && def.Choices.Length >= 2 && def.Choices.Length <= 5;
 
-            if (isDensity)
+            if (isYellowFilter)
+            {
+                StepSlider sl = new StepSlider(YellowFilterSteps, _dpi, 252) { Pal = _pal };
+                sl.SetIndexSilent(DefaultYellowFilterStep);
+                sl.SelectedChanged += (s, e) =>
+                {
+                    int idx = sl.SelectedIndex;
+                    string picked = sl.SelectedValue;
+                    string iniVal = (idx == DefaultYellowFilterStep) ? "default" : picked;
+                    row.IsModified = (idx != DefaultYellowFilterStep);
+                    row.Invalidate();
+                    persist(iniVal);
+                };
+                row.GetValue = () => sl.SelectedIndex == DefaultYellowFilterStep ? "default" : sl.SelectedValue;
+                row.SetValue = (v) =>
+                {
+                    int idx = YellowFilterStepFromIni(v);
+                    sl.SetIndexSilent(idx);
+                    row.IsModified = (idx != DefaultYellowFilterStep);
+                    row.Invalidate();
+                };
+                row.AttachControl(sl);
+            }
+            else if (isDensity)
             {
                 ModernDropdown dd = new ModernDropdown(DensitySteps, _dpi, 150) { Pal = _pal };
                 dd.SelectedValue = "100%";
@@ -8451,6 +8624,7 @@ namespace AmerLauncher
                 if (_segAfterLaunch != null) _segAfterLaunch.SelectedValue = _cfg.AfterLaunch;
                 if (_ddStreamBudget != null) _ddStreamBudget.SelectedValue = _cfg.StreamBudget;
                 if (_tgSkipIntro != null) _tgSkipIntro.Checked = _cfg.SkipIntro;
+                if (_tgDiscordRpc != null) _tgDiscordRpc.Checked = _cfg.DiscordRpc;
                 if (_tgHdr != null) _tgHdr.Checked = _cfg.HdrOutput;
                 if (_ddHdrPaperWhite != null) { _ddHdrPaperWhite.SelectedValue = _cfg.HdrPaperWhite; _ddHdrPaperWhite.Enabled = _cfg.HdrOutput; }
                 if (_ddHdrMaxNits != null) { _ddHdrMaxNits.SelectedValue = _cfg.HdrMaxNits; _ddHdrMaxNits.Enabled = _cfg.HdrOutput; }
@@ -8534,6 +8708,8 @@ namespace AmerLauncher
                 SyncDockTextureDetail(map.TryGetValue("texture_detail", out texIniVal) ? texIniVal : "default");
                 string visIniVal;
                 SyncDockVisualFilter(map.TryGetValue("color_filter", out visIniVal) ? visIniVal : "default");
+                string yelIniVal;
+                SyncDockYellowFilter(map.TryGetValue("yellow_filter", out yelIniVal) ? yelIniVal : "default");
 
                 if (syncBackToConfig)
                 {
@@ -8869,7 +9045,7 @@ namespace AmerLauncher
                 else if (_gpu.IsNvidia621Driver) _lblNvDriverVal.Text = _gpu.DriverVersion + " (Unstable)";
                 else _lblNvDriverVal.Text = _gpu.DriverVersion + " (OK)";
                 _toolTip.SetToolTip(_lblNvDriverVal, _gpu.IsNvidia621Driver
-                    ? "NVIDIA 621.x drivers have known crashes and visual artifacts. Rollback to 617.42 or 616.92."
+                    ? "NVIDIA 621.x drivers are unstable and may affect performance and cause bugs. Rollback to 617.42 or 616.92."
                     : "Detected NVIDIA driver version. Recommended: 616.92 or 617.42.");
             }
             if (_lblSavesVal != null)
@@ -9422,7 +9598,7 @@ namespace AmerLauncher
         // Unified Stock / Tuned / Boost contract across Native PC, Classic, and AmericasM export:
         // - Stock (0): 100% unmodified engine (UI_HALF=0, all RT/RTGI/Guard tuners OFF).
         // - Tuned (1): 0% visual downgrade on 6 GB / 8 GB / 12 GB+ (UI_HALF=1 auto-guards <=1080p & <=8 GB;
-        //              4 GB keeps only the 300m BVH anti-OOM clamp via LARP_PONGO_RT_TUNE=1).
+        //              4 GB enables 300m BVH clamp + certified RT_ICB & RTGI 0.80 for stable headroom).
         // - Boost (2): Tuned + all 6 RAGE9 RT/RTGI/Vol/Alpha tuners + Dynamic Scene Guard across all GPUs.
         private static void ApplyUnifiedTuningEnv(Dictionary<string, string> env, int tuningIdx, string effVram, bool includeClassicExtreme)
         {
@@ -9434,8 +9610,8 @@ namespace AmerLauncher
             env["LARP_PONGO_RT_TUNE"] = (isBoost || is4GbTuned) ? "1" : "0";
             env["LARP_TIER_A_TUNE"] = isBoost ? "1" : "0";
             if (includeClassicExtreme) env["LARP_EXTREME_TUNE"] = "0";
-            env["LARP_RT_ICB_TUNE"] = isBoost ? "1" : "0";
-            env["LARP_RTGI_RAY_BUDGET"] = isBoost ? "0.80" : "0";
+            env["LARP_RT_ICB_TUNE"] = (isBoost || is4GbTuned) ? "1" : "0";
+            env["LARP_RTGI_RAY_BUDGET"] = (isBoost || is4GbTuned) ? "0.80" : "0";
             env["LARP_VOL_RAYMARCH_LOW"] = isBoost ? "1" : "0";
             env["LARP_ALPHA_TRANS_LOW"] = isBoost ? "1" : "0";
             env["LARP_DYNAMIC_GUARD"] = isBoost ? "1" : "0";
@@ -9753,7 +9929,8 @@ namespace AmerLauncher
             _activeArchivePath = Path.Combine(logDir, string.Format("play-{0}.log", DateTime.Now.ToString("yyyyMMdd-HHmmss")));
 
             bool useTemp60 = _cfg.Force60Hz && !precompile;
-            if (_cfg.AfterLaunch == "close" && !precompile && !useTemp60)
+            bool useDiscordRpc = _cfg.DiscordRpc && !precompile;
+            if (_cfg.AfterLaunch == "close" && !precompile && !useTemp60 && !useDiscordRpc)
             {
                 ProcessStartInfo dpsi = new ProcessStartInfo { FileName = larpExe, Arguments = argLine, WorkingDirectory = _larpRoot, UseShellExecute = false, CreateNoWindow = true };
                 ScrubAndSetEnv(dpsi, env);
@@ -9761,6 +9938,7 @@ namespace AmerLauncher
                 Application.Exit();
                 return;
             }
+            _closeAfterGameExit = (_cfg.AfterLaunch == "close" && !precompile && !useTemp60 && useDiscordRpc);
 
             _switchedTo60 = false;
             if (useTemp60)
@@ -9785,12 +9963,22 @@ namespace AmerLauncher
                 _activeProc.BeginOutputReadLine();
                 _activeProc.BeginErrorReadLine();
 
+                if (!precompile)
+                {
+                    _playStartUnix = DiscordRpcClient.UtcUnixNow();
+                    if (useDiscordRpc) _discordRpc.Start(_playStartUnix);
+                }
+
                 SetRunningUiState(true, precompile);
                 if (precompile) StartHidingPreloadWindow();
-                if (_cfg.AfterLaunch == "minimize" && !precompile) { WindowState = FormWindowState.Minimized; NativeApi.TrimWorkingSet(); }
+                if (_closeAfterGameExit) { ShowInTaskbar = false; Hide(); NativeApi.TrimWorkingSet(); }
+                else if (_cfg.AfterLaunch == "minimize" && !precompile) { WindowState = FormWindowState.Minimized; NativeApi.TrimWorkingSet(); }
             }
             catch (Exception ex)
             {
+                _closeAfterGameExit = false;
+                _playStartUnix = 0;
+                _discordRpc.Stop();
                 RestoreDisplayIfSwitched(); CloseLogWriter();
                 MessageBox.Show("Failed to launch:\n" + ex.Message, "AMER", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
@@ -9904,8 +10092,13 @@ namespace AmerLauncher
             }
 
             int streamMb;
+            bool is4GbNative = string.Equals(EffectiveVramMode(), "4 GB", StringComparison.OrdinalIgnoreCase);
             if (_cfg.StreamBudget != "Auto" && int.TryParse(_cfg.StreamBudget, out streamMb) && streamMb > 0)
-                env["LARP_STREAM_BUDGET_MB"] = streamMb.ToString(CultureInfo.InvariantCulture);
+            {
+                // Guard 4 GB GPUs against stale 4096 MB configs that would disable the 2,560..2,816 MiB anti-lockup floor.
+                if (!is4GbNative || streamMb < 3584)
+                    env["LARP_STREAM_BUDGET_MB"] = streamMb.ToString(CultureInfo.InvariantCulture);
+            }
 
             if (_cfg.NativeShaderSwap && _gpu.IsNvidia)
             {
@@ -9918,6 +10111,11 @@ namespace AmerLauncher
             }
 
             string effNativeUpscaler = EffectiveNativeUpscaler();
+            // Native PC Frame Generation receives depth & motion vectors from the DLSS upscaler pass.
+            // When FG is active while upscaler is off on NVIDIA with nvngx_dlss.dll, use DLAA (native 100%)
+            // so FG never gets 0 depth/motion inputs without any visual downgrade.
+            bool forceNativeDlaaForFg = (_cfg.FrameGen != "off") && effNativeUpscaler == "off" && _gpu.IsNvidia && HasDlssCore();
+            if (forceNativeDlaaForFg) effNativeUpscaler = "dlss";
             bool useDlssUpscaler = (effNativeUpscaler == "dlss");
             env["LARP_PC_DLSS"] = useDlssUpscaler ? "1" : "0";
             if (useDlssUpscaler && _cfg.DlssPreset != "Default")
@@ -9982,17 +10180,19 @@ namespace AmerLauncher
                 : "120";
             ApplyCommonExtraEnv(env, true);
             ApplyDualSenseEnv(env, true, false);
-            env["LARP_NO_TEARING"] = _cfg.NoTearing ? "1" : "0";
+            // NVIDIA Streamline DLSS-G requires VSync off (SyncInterval = 0) to interpolate frames.
+            bool effNoTearing = _cfg.NoTearing && !useDlssFg;
+            env["LARP_NO_TEARING"] = effNoTearing ? "1" : "0";
 
             // Write Display/Upscaler/FG settings to settings.ini (NOT locking LARP_* env vars)
             // so every option stays freely editable in-game via F10 without "Locked by LARP_*".
             var nativeIniSync = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             nativeIniSync["resolution"] = res;
             nativeIniSync["display_mode"] = string.Equals(_cfg.DisplayMode, "windowed", StringComparison.OrdinalIgnoreCase) ? "windowed" : "borderless";
-            nativeIniSync["live_vsync"] = _cfg.NoTearing ? "1" : "off";
+            nativeIniSync["live_vsync"] = effNoTearing ? "1" : "off";
             nativeIniSync["frame_rate"] = capNative;
             nativeIniSync["upscaler"] = effNativeUpscaler;
-            nativeIniSync["upscaler_mode"] = GameSettingsIni.ScaleToModeName(_cfg.UpscalerScale);
+            nativeIniSync["upscaler_mode"] = forceNativeDlaaForFg ? "native" : GameSettingsIni.ScaleToModeName(_cfg.UpscalerScale);
             nativeIniSync["upscaler_sharpening"] = "default";
             nativeIniSync["ray_reconstruction"] = rrActive ? "on" : "off";
             nativeIniSync["rr_preset"] = "default";
@@ -10037,7 +10237,8 @@ namespace AmerLauncher
             _activeArchivePath = Path.Combine(logDir, string.Format("play-native-{0}.log", DateTime.Now.ToString("yyyyMMdd-HHmmss")));
 
             bool useTemp60 = _cfg.Force60Hz && !precompile;
-            if (_cfg.AfterLaunch == "close" && !precompile && !useTemp60)
+            bool useDiscordRpc = _cfg.DiscordRpc && !precompile;
+            if (_cfg.AfterLaunch == "close" && !precompile && !useTemp60 && !useDiscordRpc)
             {
                 ProcessStartInfo dpsi = new ProcessStartInfo { FileName = nativeExe, Arguments = argLine, WorkingDirectory = nativeDir, UseShellExecute = false, CreateNoWindow = true };
                 ScrubAndSetEnv(dpsi, env);
@@ -10045,6 +10246,7 @@ namespace AmerLauncher
                 Application.Exit();
                 return;
             }
+            _closeAfterGameExit = (_cfg.AfterLaunch == "close" && !precompile && !useTemp60 && useDiscordRpc);
 
             _switchedTo60 = false;
             if (useTemp60)
@@ -10069,12 +10271,22 @@ namespace AmerLauncher
                 _activeProc.BeginOutputReadLine();
                 _activeProc.BeginErrorReadLine();
 
+                if (!precompile)
+                {
+                    _playStartUnix = DiscordRpcClient.UtcUnixNow();
+                    if (useDiscordRpc) _discordRpc.Start(_playStartUnix);
+                }
+
                 SetRunningUiState(true, precompile);
                 if (precompile) StartHidingPreloadWindow();
-                if (_cfg.AfterLaunch == "minimize" && !precompile) { WindowState = FormWindowState.Minimized; NativeApi.TrimWorkingSet(); }
+                if (_closeAfterGameExit) { ShowInTaskbar = false; Hide(); NativeApi.TrimWorkingSet(); }
+                else if (_cfg.AfterLaunch == "minimize" && !precompile) { WindowState = FormWindowState.Minimized; NativeApi.TrimWorkingSet(); }
             }
             catch (Exception ex)
             {
+                _closeAfterGameExit = false;
+                _playStartUnix = 0;
+                _discordRpc.Stop();
                 RestoreDisplayIfSwitched(); CloseLogWriter();
                 MessageBox.Show("Failed to launch Native PC:\n" + ex.Message, "AMER — Native PC", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
@@ -10421,6 +10633,7 @@ namespace AmerLauncher
 
         private void OnProcessExited(object sender, EventArgs e)
         {
+            _discordRpc.Stop();
             int code = -1;
             try { if (_activeProc != null) code = _activeProc.ExitCode; } catch { }
             CloseLogWriter();
@@ -10444,11 +10657,20 @@ namespace AmerLauncher
                         }
                         bool playNext = preloadOk && _playAfterPreload;
                         bool playModsNext = _playModsAfterPreload;
+                        bool closeNow = _closeAfterGameExit && !playNext;
+                        _closeAfterGameExit = false;
+                        _playStartUnix = 0;
                         _playAfterPreload = false; _playModsAfterPreload = false; _preloadFlagPath = null; _activeCacheSubDir = null; _activeExePath = null;
                         Process endedProc = _activeProc;
                         _activeProc = null;
                         try { if (endedProc != null) endedProc.Dispose(); } catch { }
+                        if (closeNow)
+                        {
+                            Application.Exit();
+                            return;
+                        }
                         SetRunningUiState(false, false);
+                        if (!Visible) { ShowInTaskbar = true; Show(); }
                         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
                         LoadIniRows(true);
                         RefreshReadiness();
@@ -10618,7 +10840,7 @@ namespace AmerLauncher
                 _nvDriverWarned = true;
                 DialogResult dr = MessageBox.Show(
                     "NVIDIA Driver " + _gpu.DriverVersion + " detected.\n\n" +
-                    "Driver branch 621.x has known crashes and visual artifacts (such as blocky sky/clouds) in GTA VI.\n" +
+                    "Driver branch 621.x is unstable and may affect performance and cause bugs.\n" +
                     "Recommended NVIDIA driver: 617.42 or 616.92.\n\n" +
                     "Launch anyway?",
                     "AMER — NVIDIA Driver Warning",
@@ -10728,7 +10950,7 @@ namespace AmerLauncher
             {
                 MessageBox.Show(
                     "Detected NVIDIA Driver: " + cur + " (Unstable branch 621.x)\n\n" +
-                    "NVIDIA 621.x drivers have known Device Lost crashes and shader/visual artifacts (such as blocky sky/clouds).\n\n" +
+                    "NVIDIA 621.x drivers are unstable and may affect performance and cause bugs.\n\n" +
                     "Recommended action:\n" +
                     "1. Install NVIDIA driver 617.42 or 616.92 (clean install).\n" +
                     "2. Re-open AMER Launcher and verify the Setup tab shows OK.",
@@ -13454,6 +13676,303 @@ namespace AmerLauncher
                 if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out l)) return l;
             }
             return 0L;
+        }
+    }
+
+    // ========================================================================
+    // Lightweight Discord Rich Presence (Local Named Pipe discord-ipc-0..9)
+    // Zero external DLLs, 0% game FPS/VRAM impact, silently no-ops without Discord
+    // ========================================================================
+    internal sealed class DiscordRpcClient : IDisposable
+    {
+        internal const string ApplicationId = "1588743939924697090";
+        internal const string LargeImageKey = "vi_icon";
+        internal const string LargeImageText = "Grand Theft Auto VI";
+
+        private const int OpHandshake = 0;
+        private const int OpFrame = 1;
+        private const int OpClose = 2;
+        private const int OpPing = 3;
+        private const int OpPong = 4;
+
+        private readonly object _sync = new object();
+        private ManualResetEventSlim _stopEvent;
+        private Thread _worker;
+        private long _startUnix;
+        private bool _disposed;
+
+        internal static long UtcUnixNow()
+        {
+            DateTime epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            return (long)(DateTime.UtcNow - epoch).TotalSeconds;
+        }
+
+        internal static string BuildHandshakePayload()
+        {
+            return "{\"v\":1,\"client_id\":\"" + ApplicationId + "\"}";
+        }
+
+        internal static string BuildSetActivityPayload(int pid, long startUnixSec)
+        {
+            string nonce = Guid.NewGuid().ToString("N");
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"cmd\":\"SET_ACTIVITY\",\"args\":{{\"pid\":{0},\"activity\":{{\"type\":0,\"timestamps\":{{\"start\":{1}}},\"assets\":{{\"large_image\":\"{2}\",\"large_text\":\"{3}\"}}}}}},\"nonce\":\"{4}\"}}",
+                pid, startUnixSec, LargeImageKey, LargeImageText, nonce);
+        }
+
+        internal static string BuildClearActivityPayload(int pid)
+        {
+            string nonce = Guid.NewGuid().ToString("N");
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"cmd\":\"SET_ACTIVITY\",\"args\":{{\"pid\":{0},\"activity\":null}},\"nonce\":\"{1}\"}}",
+                pid, nonce);
+        }
+
+        public void Start(long startUnixSec)
+        {
+            Thread oldWorker = null;
+            ManualResetEventSlim oldStop = null;
+            lock (_sync)
+            {
+                if (_disposed) return;
+                if (_worker != null && _worker.IsAlive && _startUnix == startUnixSec && _stopEvent != null && !_stopEvent.IsSet)
+                    return;
+                oldWorker = _worker;
+                oldStop = _stopEvent;
+                if (oldStop != null) { try { oldStop.Set(); } catch { } }
+                _startUnix = startUnixSec > 0 ? startUnixSec : UtcUnixNow();
+                ManualResetEventSlim stopEvt = new ManualResetEventSlim(false);
+                _stopEvent = stopEvt;
+                long capturedStart = _startUnix;
+                Thread t = new Thread(() => RunLoop(stopEvt, capturedStart))
+                {
+                    IsBackground = true,
+                    Name = "AmerDiscordRpc"
+                };
+                _worker = t;
+                t.Start();
+            }
+            if (oldWorker != null && oldWorker.IsAlive)
+            {
+                try { oldWorker.Join(200); } catch { }
+            }
+            if (oldStop != null && (oldWorker == null || !oldWorker.IsAlive))
+            {
+                try { oldStop.Dispose(); } catch { }
+            }
+        }
+
+        public void Stop()
+        {
+            Thread w = null;
+            ManualResetEventSlim stopEvt = null;
+            lock (_sync)
+            {
+                w = _worker;
+                stopEvt = _stopEvent;
+                _worker = null;
+                _stopEvent = null;
+                if (stopEvt != null) { try { stopEvt.Set(); } catch { } }
+            }
+            if (w != null && w.IsAlive)
+            {
+                try { w.Join(400); } catch { }
+            }
+            if (stopEvt != null && (w == null || !w.IsAlive))
+            {
+                try { stopEvt.Dispose(); } catch { }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_sync)
+            {
+                if (_disposed) return;
+                _disposed = true;
+            }
+            Stop();
+        }
+
+        private static void RunLoop(ManualResetEventSlim stopEvt, long startUnixSec)
+        {
+            int pid = 0;
+            try { pid = Process.GetCurrentProcess().Id; } catch { }
+            while (!stopEvt.IsSet)
+            {
+                NamedPipeClientStream pipe = TryConnectPipe(stopEvt);
+                if (pipe == null)
+                {
+                    WaitOrStop(stopEvt, 15000);
+                    continue;
+                }
+
+                try
+                {
+                    if (!WriteFrame(pipe, OpHandshake, BuildHandshakePayload()))
+                        throw new IOException("Handshake write failed.");
+
+                    int op;
+                    byte[] payload;
+                    if (!ReadFrame(pipe, stopEvt, 4000, out op, out payload) || op == OpClose)
+                        throw new IOException("Handshake reply failed.");
+
+                    if (!WriteFrame(pipe, OpFrame, BuildSetActivityPayload(pid, startUnixSec)))
+                        throw new IOException("SetActivity write failed.");
+
+                    while (!stopEvt.IsSet && pipe.IsConnected)
+                    {
+                        if (!ReadFrame(pipe, stopEvt, Timeout.Infinite, out op, out payload))
+                            break;
+                        if (op == OpPing)
+                        {
+                            WriteFrameRaw(pipe, OpPong, payload ?? new byte[0]);
+                        }
+                        else if (op == OpClose)
+                        {
+                            break;
+                        }
+                    }
+
+                    if (stopEvt.IsSet && pipe.IsConnected)
+                    {
+                        try { WriteFrame(pipe, OpFrame, BuildClearActivityPayload(pid), 150); } catch { }
+                        try { WriteFrame(pipe, OpClose, "{}", 100); } catch { }
+                    }
+                }
+                catch
+                {
+                    // Silent by design: Discord closed/restarted or unavailable
+                }
+                finally
+                {
+                    try { pipe.Dispose(); } catch { }
+                }
+
+                if (!stopEvt.IsSet) WaitOrStop(stopEvt, 15000);
+            }
+        }
+
+        private static NamedPipeClientStream TryConnectPipe(ManualResetEventSlim stopEvt)
+        {
+            for (int i = 0; i < 10 && !stopEvt.IsSet; i++)
+            {
+                NamedPipeClientStream pipe = null;
+                try
+                {
+                    pipe = new NamedPipeClientStream(".", "discord-ipc-" + i, PipeDirection.InOut, PipeOptions.Asynchronous);
+                    pipe.Connect(60);
+                    if (pipe.IsConnected) return pipe;
+                    pipe.Dispose();
+                }
+                catch
+                {
+                    if (pipe != null) { try { pipe.Dispose(); } catch { } }
+                }
+            }
+            return null;
+        }
+
+        private static void WaitOrStop(ManualResetEventSlim stopEvt, int ms)
+        {
+            try { stopEvt.Wait(ms); } catch { }
+        }
+
+        private static bool WriteFrame(NamedPipeClientStream pipe, int opcode, string json, int timeoutMs = 2000)
+        {
+            byte[] data = Encoding.UTF8.GetBytes(json ?? "");
+            return WriteFrameRaw(pipe, opcode, data, timeoutMs);
+        }
+
+        private static bool WriteFrameRaw(NamedPipeClientStream pipe, int opcode, byte[] data, int timeoutMs = 2000)
+        {
+            if (pipe == null || !pipe.IsConnected) return false;
+            byte[] frame = new byte[8 + data.Length];
+            WriteInt32Le(frame, 0, opcode);
+            WriteInt32Le(frame, 4, data.Length);
+            if (data.Length > 0) Buffer.BlockCopy(data, 0, frame, 8, data.Length);
+            IAsyncResult aw = pipe.BeginWrite(frame, 0, frame.Length, null, null);
+            if (!aw.AsyncWaitHandle.WaitOne(timeoutMs)) return false;
+            pipe.EndWrite(aw);
+            return true;
+        }
+
+        private static bool ReadFrame(NamedPipeClientStream pipe, ManualResetEventSlim stopEvt, int headerTimeoutMs, out int opcode, out byte[] payload)
+        {
+            opcode = 0;
+            payload = null;
+
+            byte[] header = new byte[8];
+            if (!ReadExact(pipe, stopEvt, header, 0, 8, headerTimeoutMs))
+                return false;
+
+            opcode = ReadInt32Le(header, 0);
+            int len = ReadInt32Le(header, 4);
+            if (len < 0 || len > 1024 * 1024) return false;
+            if (len == 0)
+            {
+                payload = new byte[0];
+                return true;
+            }
+
+            byte[] body = new byte[len];
+            if (!ReadExact(pipe, stopEvt, body, 0, len, 4000))
+                return false;
+            payload = body;
+            return true;
+        }
+
+        private static bool ReadExact(NamedPipeClientStream pipe, ManualResetEventSlim stopEvt, byte[] buf, int offset, int count, int timeoutMs)
+        {
+            Stopwatch sw = timeoutMs > 0 ? Stopwatch.StartNew() : null;
+            int got = 0;
+            while (got < count)
+            {
+                if (stopEvt.IsSet || !pipe.IsConnected) return false;
+                IAsyncResult ar = pipe.BeginRead(buf, offset + got, count - got, null, null);
+                WaitHandle[] handles = new WaitHandle[] { ar.AsyncWaitHandle, stopEvt.WaitHandle };
+                while (true)
+                {
+                    int sliceMs = 500;
+                    if (sw != null)
+                    {
+                        int rem = timeoutMs - (int)sw.ElapsedMilliseconds;
+                        if (rem <= 0) return false;
+                        if (rem < sliceMs) sliceMs = rem;
+                    }
+                    int idx = WaitHandle.WaitAny(handles, sliceMs);
+                    if (idx == 0)
+                    {
+                        int n = pipe.EndRead(ar);
+                        if (n <= 0) return false;
+                        got += n;
+                        break;
+                    }
+                    if (idx == 1 || !pipe.IsConnected)
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        private static void WriteInt32Le(byte[] buf, int offset, int value)
+        {
+            buf[offset] = (byte)(value & 0xFF);
+            buf[offset + 1] = (byte)((value >> 8) & 0xFF);
+            buf[offset + 2] = (byte)((value >> 16) & 0xFF);
+            buf[offset + 3] = (byte)((value >> 24) & 0xFF);
+        }
+
+        private static int ReadInt32Le(byte[] buf, int offset)
+        {
+            return buf[offset]
+                | (buf[offset + 1] << 8)
+                | (buf[offset + 2] << 16)
+                | (buf[offset + 3] << 24);
         }
     }
 }
