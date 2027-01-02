@@ -113,6 +113,7 @@ pub(super) fn kept(
     queue: &ID3D12CommandQueue,
     folder: Option<&Path>,
     others: Option<Result<usize, String>>,
+    prepare_ready: bool,
 ) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
     let Some(folder) = folder else { return (None, None, Vec::new()) };
     let say = |why: String| tracing::warn!(why, "PC renderer: pipelines are not kept");
@@ -123,7 +124,7 @@ pub(super) fn kept(
     });
     let compiled = compiled.map_err(say).ok();
     if let Some(compiled) = &compiled {
-        let off = driver::its_own(device, compiled.len());
+        let off = driver::its_own(device, compiled.len(), prepare_ready);
         tracing::info!(off, "PC renderer: compiled pipelines are kept in {}; the driver's own cache", folder.display());
     }
     match Drawn::open(folder) {
@@ -157,8 +158,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         fidelity::words::expect();
     }
     fidelity::host::tell(&device, graphics);
-    prepare::before_play(&device, places);
-    let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref(), others);
+    let prepare_ready = prepare::before_play(&device, places);
+    let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref(), others, prepare_ready);
     let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into));
     let (op98_progs, places_progs) = pack.op98_summary();
     let nvapi_ok = if op98_progs > 0 { super::nvapi_rt::op98_qualified(&device) } else { false };
@@ -269,9 +270,22 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-pipelines".into(), Box::new(turns))?;
     }
     {
-        let (r, own) = (r.clone(), prepare::own_list(places));
+        let (r, own, known_lists) = (r.clone(), prepare::own_list(places), known(places));
         let ahead = move || {
-            let wait = r.programs.ahead(&before);
+            let fallback;
+            let preload_slice = if before.is_empty() {
+                fallback = Programs::fallback_compute(&known_lists, 512);
+                if !fallback.is_empty() {
+                    tracing::info!(
+                        "PC renderer: drawn.bin empty; warming {} fallback compute pipelines in background",
+                        fallback.len()
+                    );
+                }
+                fallback.as_slice()
+            } else {
+                before.as_slice()
+            };
+            let wait = r.programs.ahead(preload_slice);
             match driver::wake(&device) {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
                 Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),

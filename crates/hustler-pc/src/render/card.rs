@@ -157,12 +157,13 @@ pub(super) fn look() {
     let now = Instant::now();
     let mem = memory_used();
     super::governor::frame(now, mem);
-    let short = mem.is_some_and(|[used, room]| used + short_margin() > room);
+    let eff = mem.map(super::governor::effective_memory);
+    let short = eff.is_some_and(|[used, room]| used + short_margin() > room);
     if short {
         WAS_SHORT.store(true, Relaxed);
     }
     IS_SHORT.store(short, Relaxed);
-    if let Some([used, room]) = mem {
+    if let Some([used, room]) = eff {
         crate::engine::pressure::tick(used, room);
         crate::system::streamed::tick_with(used, room);
     }

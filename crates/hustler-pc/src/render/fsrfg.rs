@@ -46,6 +46,8 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A
 use windows::core::Interface;
 
 use super::ffx::{self, Header, OK, Resource};
+#[path = "earlier_depth.rs"]
+mod earlier_depth;
 
 /// `FfxApiCreateContextFramegenerationFlags`.
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
@@ -190,6 +192,8 @@ pub(crate) struct Context {
     /// The runtime that made it.
     library: ffx::Library,
     handle: ffx::Context,
+    /// Camera-reprojected previous-frame depth + pixel-exact contact-shadow velocity pass (Darner `earlier_depth.hlsl`).
+    earlier_depth: Option<earlier_depth::Pass>,
     /// The number of the next frame given to it.
     next: AtomicU64,
     /// The version the runtime runs for it, as it names it.
@@ -233,6 +237,8 @@ pub(crate) struct Frame<'a> {
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
     pub render: [u32; 2],
+    /// Active motion-vector dimensions (usually equal to `render`).
+    pub vectors_size: [u32; 2],
     /// As the title gives them to its upscaler: jitter in render pixels,
     /// the motion vectors' scale to pixels, the two plane distances in its
     /// order and the vertical field of view in radians.
@@ -247,6 +253,8 @@ pub(crate) struct Frame<'a> {
     pub up: [f32; 3],
     pub right: [f32; 3],
     pub forward: [f32; 3],
+    /// Clip-to-previous-clip matrix for `earlier_depth` reprojection; `None` on reset or missing camera.
+    pub to_earlier: Option<[[f32; 4]; 4]>,
     /// The colour without the interface (`crate::hudless`), read by the
     /// configuration; none: the input stays empty.
     pub hudless: Option<&'a ID3D12Resource>,
@@ -311,7 +319,25 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
+        let earlier_depth = if library == ffx::Library::Amd && earlier_depth::Pass::requested() {
+            super::card::get().and_then(|card| match earlier_depth::Pass::new(&card.device) {
+                Ok(p) => {
+                    tracing::info!(
+                        provider = %provider,
+                        render = ?render,
+                        "FSR FG earlier-depth reprojection active (fixes vehicle rear disocclusion & contact shadow without MV halos; LARP_FSR_FG_EARLIER_DEPTH=0 disables)"
+                    );
+                    Some(p)
+                }
+                Err(why) => {
+                    tracing::warn!("FSR FG earlier-depth pass unavailable: {why}");
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        Ok(Context { library, handle, earlier_depth, next: AtomicU64::new(0), provider, memory })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
@@ -342,6 +368,27 @@ impl Context {
         if result != OK {
             return Err(format!("configuring returned FidelityFX {result}"));
         }
+        let vectors_scale = f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v });
+        let reprojected = self.earlier_depth.as_ref().and_then(|pass| {
+            // SAFETY: `list` is open; `depth`, `vectors`, and `picture` rest in NON_PIXEL_SHADER_RESOURCE.
+            unsafe {
+                pass.run(
+                    list,
+                    f.depth,
+                    f.vectors,
+                    f.picture,
+                    f.render,
+                    f.vectors_size,
+                    vectors_scale,
+                    f.to_earlier.as_ref(),
+                    f.reset,
+                )
+            }
+        });
+        let (depth_in, vectors_in) = match reprojected.as_ref() {
+            Some([d, v]) => (d, v),
+            None => (f.depth, f.vectors),
+        };
         let prepare = Prepare {
             header: Header::new(match self.library {
                 ffx::Library::Amd => ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2,
@@ -354,18 +401,16 @@ impl Context {
             list: list.as_raw(),
             render: f.render,
             jitter: f.jitter,
-            vectors_scale: f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
+            vectors_scale,
             frame_ms: f.frame_ms,
             reset: f.reset,
             near: f.planes[0],
             far: f.planes[1],
             fov: f.fov,
-            // RAGE9 world space uses 1.0 meters per unit; passing 0.0 breaks
-            // FSR 3.1.x depth disocclusion thresholds between a close stationary
-            // car and fast-moving road behind it.
-            meters: 1.0,
-            depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
-            vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
+            // Match AMD's default (0.0, as in Darner `fsr_generated.rs`).
+            meters: 0.0,
+            depth: ffx::resource(depth_in, ffx::STATE_COMPUTE_READ),
+            vectors: ffx::resource(vectors_in, ffx::STATE_COMPUTE_READ),
             position: f.position,
             up: f.up,
             right: f.right,
@@ -602,5 +647,409 @@ mod tests {
         });
         assert_eq!(res.as_deref(), Ok("ctx-default"));
         assert_eq!(tried, vec![Some(30), None]);
+    }
+
+    #[test]
+    #[ignore = "requires hardware D3D12 GPU + LARP_FSR_PATH pointing to AMD FidelityFX 3.1 DLLs"]
+    fn live_fsr31_driving_scene_ab_on_gpu() {
+        use std::mem::ManuallyDrop;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+
+        fn f32_to_f16(v: f32) -> u16 {
+            let b = v.to_bits();
+            let sign = ((b >> 16) & 0x8000) as u16;
+            let exp = ((b >> 23) & 0xff) as i32;
+            let frac = b & 0x7f_ffff;
+            if exp == 0 {
+                return sign;
+            }
+            let e = exp - 127 + 15;
+            if e <= 0 {
+                return sign;
+            }
+            if e >= 31 {
+                return sign | 0x7c00;
+            }
+            sign | ((e as u16) << 10) | ((frac >> 13) as u16)
+        }
+
+        crate::render::card::make().ok();
+        let card = crate::render::card::get().expect("hardware D3D12 card");
+        let device = &card.device;
+        let queue = &card.graphics;
+        ffx::prepare(ffx::Library::Amd).expect("ffx::prepare(Amd) — set LARP_FSR_PATH");
+
+        let (dw, dh) = (1920u32, 1080u32);
+        let (rw, rh) = (1120u32, 624u32);
+        let pic_pitch = (dw * 4).next_multiple_of(256);
+        let dep_pitch = (rw * 4).next_multiple_of(256);
+        let mv_pitch = (rw * 4).next_multiple_of(256);
+
+        let make_tex = |w: u32, h: u32, fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, init: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let mut r = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    init,
+                    None,
+                    &mut r,
+                )
+            }
+            .unwrap();
+            r.unwrap()
+        };
+        let make_buf = |bytes: u64, ty: D3D12_HEAP_TYPE, st: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let mut r = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    st,
+                    None,
+                    &mut r,
+                )
+            }
+            .unwrap();
+            r.unwrap()
+        };
+
+        // Real 3D perspective driving scene (matches Darner `fsr_generated_tests::Road`):
+        // camera drives forward 2.0 m/frame above a flat striped asphalt road, with a
+        // stationary blue car 5.0 m ahead and a dark underbody contact shadow on the road
+        // carrying fast road MV.
+        const CAM_HIGH: f32 = 1.6;
+        const PLANES: [f32; 2] = [10_000.0, 0.15];
+        const FOV_DEG: f32 = 50.0;
+        const ASPECT: f32 = 16.0 / 9.0;
+        let tan_half = (FOV_DEG.to_radians() / 2.0).tan();
+        let make_view = |z_cam: f32| -> crate::render::framegen::View {
+            let fov = f64::from(FOV_DEG.to_radians());
+            let aspect = f64::from(ASPECT);
+            let near = f64::from(PLANES[1]);
+            let far = f64::from(PLANES[0]);
+            let sx = 1.0 / ((fov / 2.0).tan() * aspect);
+            let sy = 1.0 / (fov / 2.0).tan();
+            let a = near / (far - near);
+            let b = near * far / (far - near);
+            crate::render::framegen::View {
+                to_world: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, f64::from(CAM_HIGH), f64::from(z_cam), 1.0]],
+                from_world: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -f64::from(CAM_HIGH), -f64::from(z_cam), 1.0]],
+                to_clip: [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]],
+                from_clip: [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, -1.0, a / b]],
+                near: PLANES[1],
+                far: PLANES[0],
+                fov: FOV_DEG.to_radians(),
+                aspect: ASPECT,
+            }
+        };
+        let depth_of = |far: f32| -> f32 { (PLANES[1] * PLANES[0] / far - PLANES[1]) / (PLANES[0] - PLANES[1]) };
+        let classify = |u: f32, v: f32| -> (u8, f32) {
+            let right = (u * 2.0 - 1.0) * tan_half * ASPECT;
+            let up = (1.0 - v * 2.0) * tan_half;
+            let car_x = (right * 5.0).abs() < 1.0;
+            let car_y = CAM_HIGH + up * 5.0;
+            if car_x && (0.35..1.25).contains(&car_y) {
+                return (1, 5.0); // stationary blue car
+            }
+            if up > -0.01 {
+                return (0, PLANES[0]); // blue sky
+            }
+            let far = -CAM_HIGH / up;
+            // Contact shadow projected onto the road just below the rear bumper (moves with car!).
+            if car_x && (0.20..0.35).contains(&car_y) {
+                (2, far)
+            } else {
+                (3, far) // static sunlit road
+            }
+        };
+
+        let run_case = |label: &str, use_earlier_depth: bool| {
+            let fl = flags(true, false, false, DXGI_FORMAT_R8G8B8A8_UNORM);
+            let mut ctx = Context::make(ffx::Library::Amd, [dw, dh], DXGI_FORMAT_R8G8B8A8_UNORM, [rw, rh], fl).expect("fsrfg Context::make");
+            if !use_earlier_depth {
+                ctx.earlier_depth = None;
+            }
+            let pic = make_tex(dw, dh, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+            let dep = make_tex(rw, rh, DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_COMMON);
+            let mvt = make_tex(rw, rh, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+            let out_tex = make_tex(dw, dh, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+            let up_pic = make_buf(u64::from(pic_pitch * dh), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let up_dep = make_buf(u64::from(dep_pitch * rh), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let up_mv = make_buf(u64::from(mv_pitch * rh), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let rb_out = make_buf(u64::from(pic_pitch * dh), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            // Depth & MV are identical on every steady-speed frame (2.0 m/frame forward).
+            unsafe {
+                let (mut pd, mut pm) = (std::ptr::null_mut(), std::ptr::null_mut());
+                up_dep.Map(0, None, Some(&mut pd)).unwrap();
+                up_mv.Map(0, None, Some(&mut pm)).unwrap();
+                let ds = std::slice::from_raw_parts_mut(pd.cast::<u8>(), (dep_pitch * rh) as usize);
+                let ms = std::slice::from_raw_parts_mut(pm.cast::<u8>(), (mv_pitch * rh) as usize);
+                for y in 0..rh {
+                    for x in 0..rw {
+                        let u = (x as f32 + 0.5) / rw as f32;
+                        let v = (y as f32 + 0.5) / rh as f32;
+                        let (kind, far) = classify(u, v);
+                        let z = depth_of(far);
+                        // Static road (and road-projected contact shadow!) carry true road MV; car & sky carry 0.
+                        let mv = if kind == 2 || kind == 3 {
+                            let was = far + 2.0;
+                            [(u - 0.5) * (far / was - 1.0) * rw as f32, (v - 0.5) * (far / was - 1.0) * rh as f32]
+                        } else {
+                            [0.0, 0.0]
+                        };
+                        let doff = (y * dep_pitch + x * 4) as usize;
+                        let moff = (y * mv_pitch + x * 4) as usize;
+                        ds[doff..doff + 4].copy_from_slice(&z.to_le_bytes());
+                        ms[moff..moff + 2].copy_from_slice(&f32_to_f16(mv[0]).to_le_bytes());
+                        ms[moff + 2..moff + 4].copy_from_slice(&f32_to_f16(mv[1]).to_le_bytes());
+                    }
+                }
+                up_dep.Unmap(0, None);
+                up_mv.Unmap(0, None);
+            }
+
+            let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+            let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.unwrap();
+            unsafe { list.Close().unwrap() };
+            let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+            let mut fv = 0u64;
+
+            let transition = |r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: unsafe { std::mem::transmute_copy(r) },
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            };
+            let copy_up = |l: &ID3D12GraphicsCommandList, src: &ID3D12Resource, dst: &ID3D12Resource, w: u32, h: u32, pitch: u32, fmt: DXGI_FORMAT| unsafe {
+                let mut s = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: ManuallyDrop::new(Some(src.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: fmt, Width: w, Height: h, Depth: 1, RowPitch: pitch },
+                        },
+                    },
+                };
+                let mut d = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: ManuallyDrop::new(Some(dst.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                l.CopyTextureRegion(&d, 0, 0, 0, &s, None);
+                ManuallyDrop::drop(&mut s.pResource);
+                ManuallyDrop::drop(&mut d.pResource);
+            };
+
+            let mut d3d_errors = 0u32;
+            for frame_idx in 0..5u32 {
+                let travel = frame_idx as f32 * 2.0;
+                unsafe {
+                    let mut pp = std::ptr::null_mut();
+                    up_pic.Map(0, None, Some(&mut pp)).unwrap();
+                    let ps = std::slice::from_raw_parts_mut(pp.cast::<u8>(), (pic_pitch * dh) as usize);
+                    for y in 0..dh {
+                        for x in 0..dw {
+                            let u = (x as f32 + 0.5) / dw as f32;
+                            let v = (y as f32 + 0.5) / dh as f32;
+                            let (kind, far) = classify(u, v);
+                            let rgba = match kind {
+                                1 => [50u8, 55, 220, 255],   // bright blue car body
+                                2 => [18u8, 18, 18, 255],    // dark underbody contact shadow
+                                3 => {
+                                    let stripe = (((far + travel) * 3.0).sin() * 14.0) as i32;
+                                    let g = (132 + stripe).clamp(90, 180) as u8;
+                                    [g, g, g, 255]
+                                }
+                                _ => [100u8, 150, 220, 255], // clear blue sky
+                            };
+                            let off = (y * pic_pitch + x * 4) as usize;
+                            ps[off..off + 4].copy_from_slice(&rgba);
+                        }
+                    }
+                    up_pic.Unmap(0, None);
+
+                    alloc.Reset().unwrap();
+                    list.Reset(&alloc, None).unwrap();
+                    list.ResourceBarrier(&[
+                        transition(&pic, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                        transition(&dep, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                        transition(&mvt, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                    copy_up(&list, &up_pic, &pic, dw, dh, pic_pitch, DXGI_FORMAT_R8G8B8A8_UNORM);
+                    copy_up(&list, &up_dep, &dep, rw, rh, dep_pitch, DXGI_FORMAT_R32_FLOAT);
+                    copy_up(&list, &up_mv, &mvt, rw, rh, mv_pitch, DXGI_FORMAT_R16G16_FLOAT);
+                    list.ResourceBarrier(&[
+                        transition(&pic, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        transition(&dep, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        transition(&mvt, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    ]);
+
+                    let now_view = make_view(-travel);
+                    let prev_view = make_view(-(travel - 2.0));
+                    let f = Frame {
+                        swap_chain: std::ptr::null_mut(),
+                        depth: &dep,
+                        vectors: &mvt,
+                        picture: &pic,
+                        output: &out_tex,
+                        size: [dw, dh],
+                        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        render: [rw, rh],
+                        vectors_size: [rw, rh],
+                        jitter: [0.0, 0.0],
+                        vectors_scale: [1.0, 1.0],
+                        planes: PLANES,
+                        fov: FOV_DEG.to_radians(),
+                        frame_ms: 34.0,
+                        reset: frame_idx == 0,
+                        position: [0.0, CAM_HIGH, -travel],
+                        up: [0.0, 1.0, 0.0],
+                        right: [1.0, 0.0, 0.0],
+                        forward: [0.0, 0.0, -1.0],
+                        to_earlier: (frame_idx > 0).then(|| now_view.to_earlier(&prev_view)),
+                        hudless: None,
+                    };
+                    ctx.generate(&list, &f).expect("fsrfg generate");
+                    list.ResourceBarrier(&[
+                        transition(&pic, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+                        transition(&dep, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+                        transition(&mvt, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+                    ]);
+                    if frame_idx == 4 {
+                        list.ResourceBarrier(&[transition(&out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        let mut s = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: ManuallyDrop::new(Some(out_tex.clone())),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        };
+                        let mut d = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: ManuallyDrop::new(Some(rb_out.clone())),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                    Offset: 0,
+                                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: dw, Height: dh, Depth: 1, RowPitch: pic_pitch },
+                                },
+                            },
+                        };
+                        list.CopyTextureRegion(&d, 0, 0, 0, &s, None);
+                        ManuallyDrop::drop(&mut s.pResource);
+                        ManuallyDrop::drop(&mut d.pResource);
+                    }
+                    if let Ok(iq) = device.cast::<ID3D12InfoQueue>() {
+                        let n = iq.GetNumStoredMessages();
+                        for i in 0..n {
+                            let mut len = 0usize;
+                            let _ = iq.GetMessage(i, None, &mut len);
+                            if len > 0 {
+                                let mut buf = vec![0u8; len];
+                                if iq.GetMessage(i, Some(buf.as_mut_ptr().cast()), &mut len).is_ok() {
+                                    let msg = &*(buf.as_ptr().cast::<D3D12_MESSAGE>());
+                                    let text = std::slice::from_raw_parts(msg.pDescription, msg.DescriptionByteLength);
+                                    if matches!(msg.Severity, D3D12_MESSAGE_SEVERITY_ERROR | D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+                                        d3d_errors += 1;
+                                    }
+                                    println!("D3D12[{label} f{frame_idx}]: {}", String::from_utf8_lossy(text));
+                                }
+                            }
+                        }
+                        iq.ClearStoredMessages();
+                    }
+                    list.Close().unwrap();
+                    let cl: ID3D12CommandList = list.cast().unwrap();
+                    queue.ExecuteCommandLists(&[Some(cl)]);
+                    fv += 1;
+                    queue.Signal(&fence, fv).unwrap();
+                    while fence.GetCompletedValue() < fv {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            }
+
+            unsafe {
+                let mut p_out = std::ptr::null_mut();
+                rb_out.Map(0, None, Some(&mut p_out)).unwrap();
+                let out = std::slice::from_raw_parts(p_out.cast::<u8>(), (pic_pitch * dh) as usize);
+                let px = |x: u32, y: u32| -> [u8; 4] {
+                    let o = (y * pic_pitch + x * 4) as usize;
+                    [out[o], out[o + 1], out[o + 2], out[o + 3]]
+                };
+                // Car ends around y=830, contact shadow ends around y=865; inspect open road below (y=880..1020).
+                let mut blue_ghost_px = 0u32;
+                let mut dark_trail_px = 0u32;
+                let mut min_behind_luma = 255i32;
+                for y in 880..1020 {
+                    for x in 720..1200 {
+                        let c = px(x, y);
+                        let bleed = i32::from(c[2]) - i32::from(c[0]);
+                        let luma = (i32::from(c[0]) + i32::from(c[1]) + i32::from(c[2])) / 3;
+                        min_behind_luma = min_behind_luma.min(luma);
+                        if bleed > 25 {
+                            blue_ghost_px += 1;
+                        }
+                        if luma < 85 {
+                            dark_trail_px += 1;
+                        }
+                    }
+                }
+                let car = px(960, 720);
+                let sky = px(960, 120);
+                rb_out.Unmap(0, None);
+                println!(
+                    "FSR31 [{label}]: vram={} MiB | car={car:?} | sky={sky:?} | behind_car: blue_ghost_px={blue_ghost_px}, dark_trail_px={dark_trail_px}, min_luma={min_behind_luma} | d3d_err={d3d_errors}",
+                    ctx.memory >> 20
+                );
+                assert_eq!(d3d_errors, 0, "[{label}] D3D12 Debug Layer reported {d3d_errors} errors");
+                if use_earlier_depth {
+                    assert!(car[2] > 180 && car[0] < 80, "[{label}] car body corrupted: {car:?}");
+                    assert!(sky[2] > 180 && sky[1] > 120, "[{label}] sky turned dark/black: {sky:?}");
+                    assert_eq!(blue_ghost_px, 0, "[{label}] car blue ghost leaked onto road ({blue_ghost_px} px)");
+                    assert!(dark_trail_px < 1000, "[{label}] contact shadow leaked onto road ({dark_trail_px} px, min_luma={min_behind_luma})");
+                }
+                (blue_ghost_px, dark_trail_px)
+            }
+        };
+
+        let (off_blue, off_dark) = run_case("1: earlier_depth=OFF (baseline)", false);
+        let (on_blue, on_dark) = run_case("2: earlier_depth=ON (Darner)", true);
+        println!("FSR31 A/B SUMMARY: blue_ghost {off_blue} -> {on_blue} | dark_trail {off_dark} -> {on_dark}");
+        assert!(off_blue > 1000 && on_blue == 0, "earlier_depth must eliminate blue rear-bumper ghost ({off_blue} -> {on_blue})");
+        assert!(on_dark * 20 < off_dark, "earlier_depth must cut contact-shadow trail by >95% ({off_dark} -> {on_dark})");
     }
 }

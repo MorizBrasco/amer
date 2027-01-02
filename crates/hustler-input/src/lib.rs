@@ -145,7 +145,7 @@ pub fn imports() -> Vec<(&'static str, &'static str, usize)> {
 extern "system" fn no_library(library: *mut usize) -> i32 {
     const NOT_THERE: i32 = 0x8000_4001_u32 as i32;
     static ONCE: Once = Once::new();
-    ONCE.call_once(|| tracing::error!("input: the engine asked for the console's controller library, which is not here"));
+    ONCE.call_once(|| tracing::debug!("input: the engine probed the console's gameinput.dll #1 stub (handled by native PC input)"));
     if !library.is_null() {
         // SAFETY: the caller's place for the library's object.
         unsafe { library.write(0) };

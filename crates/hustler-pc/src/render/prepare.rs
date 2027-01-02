@@ -279,16 +279,17 @@ pub(super) fn looks() -> bool {
 }
 
 /// Before the game begins: has everything compiled that is missing for this card, its driver and these programs. Whatever comes of it, the game can
-/// begin behind this; what is not kept is compiled when it is first drawn with.
-pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
-    let Some(folder) = folder(places) else { return };
+/// begin behind this; what is not kept is compiled when it is first drawn with. Returns `true` only when prewarm verified complete (`ready` marker
+/// valid or `compile_everything` finished everything), so `driver::its_own` keeps the driver's own cache ON when prewarm was skipped or partial.
+pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> bool {
+    let Some(folder) = folder(places) else { return false };
     // (Why there is no card to name is said where what is kept is opened.)
-    let Ok(head) = compiled::card(device) else { return };
+    let Ok(head) = compiled::card(device) else { return false };
     // (The process that is there for the list is not for playing.)
     if !looks() || collect::only_collects() {
-        return;
+        return false;
     }
-    let Ok(program) = std::env::current_exe() else { return };
+    let Ok(program) = std::env::current_exe() else { return false };
     let ready = Ready::new(&folder, &program, &[&head[..], &fidelity::state(&folder)].concat(), &depends(places));
     let is_nvidia = head.get(..4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) == Some(0x10DE);
     // (Whoever changes from the smaller console to the larger one has a longer list now than when nothing was missing.)
@@ -306,12 +307,12 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
                 }
             };
             let _ = std::thread::Builder::new().name("pc-reads-programs".into()).spawn(read);
-            return;
+            return true;
         }
     }
     if !roomy(&folder) {
         tracing::warn!("PC renderer: whether pipelines are missing is not looked at: there is too little room for them in {}", folder.display());
-        return;
+        return false;
     }
     ready.no_longer();
     let (began, mut speed) = (Instant::now(), Speed::default());
@@ -351,8 +352,10 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     }
     let came = by_another(other, &mut look);
     let (Far { looked, missing, made, work, done }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
+    let mut is_ready = false;
     match came {
         Ok((true, names)) => {
+            is_ready = true;
             tracing::info!("PC renderer: everything is compiled before play: {missing} pipelines, {minutes:.1} minutes");
             if let Err(why) = ready.say(Place::among(&names).as_ref()) {
                 tracing::warn!("PC renderer: {}: {why}; the next start looks again", folder.display());
@@ -376,6 +379,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     }
     // (It goes when the game's own window is there.)
     waiting::begins();
+    is_ready
 }
 
 /// What the names of kept pipelines come from: the programs, and the lists that do not grow while the game runs. (This PC's own is looked at beside
@@ -499,7 +503,7 @@ impl ByGame {
 /// Compiles everything that is missing. This is all such a process does; behind [`super::card`].
 pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
-    let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref(), None);
+    let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref(), None, true);
     let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
     let finished = finished(device, folder(places).as_deref());
     fidelity::host::tell(device, graphics);

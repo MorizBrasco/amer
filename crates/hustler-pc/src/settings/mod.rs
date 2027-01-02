@@ -128,6 +128,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         // (Any size of the table: the largest the engine has in it is taken.)
         Target::OutputSize { .. } => of.choices.iter().find(|c| c.text == word).map(|c| c.value),
         Target::CrowdDensity | Target::TrafficDensity => part(text, 0.0, 1.5),
+        Target::YellowFilter => part(text, 0.0, 1.0),
         // (In hundredths, with or without the sign.)
         Target::SunShadowSharpness => text.trim_end_matches('%').trim().parse::<f64>().ok().map(|n| n / 100.0).filter(|n| (1.0..=20.0).contains(n)),
         Target::UpscalerScale => choice(of, text).flatten().map(|i| of.choices[i].value).or_else(|| part(text, 0.2, 1.0)),
@@ -331,6 +332,7 @@ fn tell(o: &Opt) {
         Target::UpscalerScale => engine::upscaler::wants_part(value.map(|v| v as f32)),
         Target::RayReconstruction => crate::upscaler::wants_rays(value == Some(1.0)),
         Target::ColorFilter => crate::render::grade::set_preset(value.map_or(8, |v| v.round().clamp(0.0, 8.0) as u32)),
+        Target::YellowFilter => engine::color_filter::set(value.map(|v| v as f32)),
         Target::FilterStrength => crate::render::grade::set_strength(value.unwrap_or(1.0)),
         Target::FilterBlackLevel => crate::render::grade::set_black_level(value.unwrap_or(0.0)),
         Target::FilterVibrance => crate::render::grade::set_vibrance(value.unwrap_or(0.0)),

@@ -184,6 +184,9 @@ fn resolve_budget_policy(
         .map(|t| if is_4gb { t.clamp(SOFT_SHARES_FLOOR_4GB, SOFT_SHARES_BASE_4GB) } else { t.max(SOFT_SHARES_FLOOR_4GB) });
 
     // 1. Honor explicit `LARP_STREAM_BUDGET_MB` unless hard clamping was explicitly disabled.
+    // On 4 GB (`< 5 GiB`), an explicit value `>= title_budget` (e.g. legacy `4096 MiB` config)
+    // falls through to automatic 4 GB protection instead of silently unlocking 3,977 MiB.
+    // Users who truly want 3,977 MiB on 4 GB can still opt out explicitly with `LARP_AUTO_STREAM_BUDGET=0`.
     if auto_override != Some(false)
         && let Some(raw_explicit) = explicit_budget.filter(|&b| b > 0)
     {
@@ -194,7 +197,9 @@ fn resolve_budget_policy(
             let max_budget = if is_4gb { hard.saturating_add(RELIEF_HEADROOM_4GB).min(title_budget) } else { title_budget };
             return BudgetPolicy { soft_target: Some(effective_soft), hard_budget: hard, max_budget, elastic_on: true };
         }
-        return BudgetPolicy { soft_target, hard_budget: title_budget, max_budget: title_budget, elastic_on: false };
+        if !is_4gb {
+            return BudgetPolicy { soft_target, hard_budget: title_budget, max_budget: title_budget, elastic_on: false };
+        }
     }
 
     // 2. Automatic hard floor: default ON for 4 GB (`< 5 GiB`), opt-in ONLY for 6 GB (`5..=6.8 GiB`).
@@ -949,12 +954,27 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         let asked = ASKED.get();
         let budget = figures.budget.load(Relaxed);
         let dedicated = crate::render::card_memory();
+        let auto_override = auto_budget_override();
+        let raw_explicit = asked.and_then(|a| a.explicit_budget);
+        if dedicated > 0
+            && dedicated < CARD_4GB_UNDER
+            && auto_override != Some(false)
+            && raw_explicit.is_some_and(|b| b >= budget)
+        {
+            tracing::warn!(
+                "streamed memory: explicit budget {} MiB >= engine pool {} MiB on 4 GB GPU; applying 4 GB auto protection ({}..{} MiB, set LARP_AUTO_STREAM_BUDGET=0 to force native)",
+                raw_explicit.unwrap() >> 20,
+                budget >> 20,
+                AUTO_FLOOR_4GB >> 20,
+                (AUTO_FLOOR_4GB + RELIEF_HEADROOM_4GB).min(budget) >> 20,
+            );
+        }
         let policy = resolve_budget_policy(
             budget,
             asked.and_then(|a| a.target),
-            asked.and_then(|a| a.explicit_budget),
+            raw_explicit,
             dedicated,
-            auto_budget_override(),
+            auto_override,
         );
         if let Some(target) = policy.soft_target {
             let mut title_shares = [0u64; 10];
@@ -1039,6 +1059,13 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
                     kept_limit() >> 20,
                 );
             }
+        } else {
+            tracing::info!(
+                "streamed memory: native pool of {} MiB (hard budget {} MiB, kept cache {} MiB)",
+                budget >> 20,
+                policy.hard_budget >> 20,
+                kept_limit() >> 20,
+            );
         }
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
         POOL.set(Mutex::new(Pool::new(at, bytes, figures, awaited))).is_ok()

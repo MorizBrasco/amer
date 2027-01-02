@@ -447,10 +447,22 @@ fn gate4_4gb_budget_policy_enables_2560_elastic_hard_cap_and_honors_explicit_ove
     assert_eq!(p4_low.hard_budget, MIN_HARD_BUDGET);
     assert_eq!(p4_low.soft_target, Some(SOFT_SHARES_FLOOR_4GB));
 
-    // Explicit `LARP_STREAM_BUDGET_MB=4096` (>= title_budget) keeps native 3,977 MiB without clamping.
+    // Legacy `LARP_STREAM_BUDGET_MB=4096` (>= title_budget) on 4 GB must NOT silently disable 4 GB protection:
+    // it falls through to AUTO_FLOOR_4GB (2,560..2,816 MiB), while explicit `LARP_AUTO_STREAM_BUDGET=0` still opts out.
     let p4_high = resolve_budget_policy(title, Some(4_096 * MB as u64), Some(4_096 * MB as u64), rtx3050_4gb, None);
-    assert_eq!(p4_high.hard_budget, title);
-    assert!(!p4_high.elastic_on);
+    assert_eq!(p4_high.hard_budget, 2_560 * MB as u64);
+    assert_eq!(p4_high.max_budget, 2_816 * MB as u64);
+    assert_eq!(p4_high.soft_target, Some(SOFT_SHARES_BASE_4GB));
+    assert!(p4_high.elastic_on);
+
+    let p4_high_optout = resolve_budget_policy(title, Some(4_096 * MB as u64), Some(4_096 * MB as u64), rtx3050_4gb, Some(false));
+    assert_eq!(p4_high_optout.hard_budget, title);
+    assert!(!p4_high_optout.elastic_on);
+
+    // On 6 GB+, explicit `4096 MiB` still keeps native 3,977 MiB without clamping.
+    let p6_high = resolve_budget_policy(title, Some(4_096 * MB as u64), Some(4_096 * MB as u64), rtx4050_6gb, None);
+    assert_eq!(p6_high.hard_budget, title);
+    assert!(!p6_high.elastic_on);
 
     // 6 GB and 8 GB default remain 100% untouched.
     let p6 = resolve_budget_policy(title, asked, None, rtx4050_6gb, None);

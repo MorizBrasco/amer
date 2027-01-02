@@ -31,8 +31,8 @@ const INTERPOSER: &str = "sl.interposer.dll";
 const PROJECT_ID: &CStr = c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10";
 const ENGINE_VERSION: &CStr = c"1.0";
 const VIEWPORT: u32 = 0;
-/// The state the copies of depth and motion are in at the present: read by any shader but a pixel's.
-pub(crate) const INPUT_STATE: u32 = 0x40;
+/// The state the copies of depth and motion rest in at present (D3D12_RESOURCE_STATE_COMMON = 0, matching ramegen::copies and Bare).
+pub(crate) const INPUT_STATE: u32 = 0;
 
 /// What the player chose last: see [`count`] and [`low_latency`].
 static COUNT: AtomicU32 = AtomicU32::new(0);
@@ -68,8 +68,14 @@ fn wanted() -> bool {
         if super::xefg::on() || super::between::is_selected() {
             return false;
         }
-        if std::env::var("LARP_PC_STREAMLINE").is_ok_and(|v| v.trim() == "1") {
-            return true;
+        if let Ok(v) = std::env::var("LARP_PC_STREAMLINE") {
+            let t = v.trim();
+            if t == "1" {
+                return true;
+            }
+            if t == "0" {
+                return false;
+            }
         }
         crate::settings::initial_fg().is_some_and(|(gen_id, extra)| gen_id == 1 && extra > 0)
     })
@@ -81,11 +87,26 @@ pub(crate) fn there() -> bool {
 }
 
 fn folder() -> PathBuf {
-    if let Some(dir) = std::env::var_os("LARP_PC_STREAMLINE_PATH").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir);
+    for var in ["LARP_PC_STREAMLINE_PATH", "LARP_STREAMLINE_DIR"] {
+        if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            return PathBuf::from(dir);
+        }
     }
-    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("streamline")));
-    beside.unwrap_or_else(|| PathBuf::from("streamline"))
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join("streamline");
+            if beside.join(INTERPOSER).is_file() {
+                return beside;
+            }
+            if let Some(parent_sl) = dir.parent().map(|p| p.join("streamline"))
+                && parent_sl.join(INTERPOSER).is_file()
+            {
+                return parent_sl;
+            }
+            return beside;
+        }
+    }
+    PathBuf::from("streamline")
 }
 
 /// The library's exports.

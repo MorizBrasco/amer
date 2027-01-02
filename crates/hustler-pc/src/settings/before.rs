@@ -59,6 +59,8 @@ pub(super) const RENAMED: &[(&str, &str)] = &[("borderless", "display_mode"), ("
 pub(super) const GONE: &[&str] = &[
     // (Says what `bindings.ini` decides, there and here.)
     "darner_mouse",
+    // (Classic-only toggle; Native PC handles GPU_UPLOAD / NVAPI CVV automatically via `LARP_CVV`.)
+    "nvapi_cvv",
     // (What its menu did at once to many options, each of which stands in the file by itself.)
     "quality_preset",
     "rt_preset",

@@ -911,13 +911,18 @@ fn optical_grade_dewashes_scene_and_leaves_hud_untouched() {
     };
     let nextgen = grade::Params { active: true, preset: 8, strength: 1.0, black_level: 0.0, vibrance: 0.0, contrast: 0.0, sharpen: 0.0, exposure_mul: 1.0 };
     let shot = render(nextgen);
-    // Washed-out shadow (10,11,10) is deepened toward true black without hard-crushing to 0.
+    // Washed-out shadow (10,11,10) is deepened gently without hard-crushing dark paint/shadows.
     let shadow = eight(at(&shot, 4, 4));
-    assert!(shadow[0] <= 7 && shadow[1] <= 7 && shadow[2] <= 7, "shadow should deepen: {shadow:?}");
-    assert!(shadow[0] >= 3 || shadow[1] >= 3 || shadow[2] >= 3, "shadow should not hard-crush: {shadow:?}");
+    assert!(shadow[0] <= 8 && shadow[1] <= 8 && shadow[2] <= 8, "shadow should gently deepen: {shadow:?}");
+    assert!(shadow[0] >= 5 && shadow[1] >= 5 && shadow[2] >= 5, "shadow must stay well above black crush: {shadow:?}");
     // Midtone (128,128,128) must stay bright (never darkened!).
     let mid = eight(at(&shot, 9, 4));
     assert!(mid[0] >= 129 && mid[1] >= 129 && mid[2] >= 129, "Next-Gen midtone must stay bright: {mid:?}");
+    // Next-Gen with sharpen=0 must NOT inject hidden CAS ringing across a 1px edge (x=7 vs x=8).
+    let edge_left = eight(at(&shot, 7, 4));
+    let edge_right = eight(at(&shot, 8, 4));
+    assert!(near(edge_left, shadow, 1), "no hidden CAS dark halo at edge when sharpen=0: edge={edge_left:?} flat={shadow:?}");
+    assert!(near(edge_right, mid, 1), "no hidden CAS bright halo at edge when sharpen=0: edge={edge_right:?} flat={mid:?}");
     // Natural preset (5) also de-washes gently without darkening midtones.
     let natural = grade::Params { preset: 5, ..nextgen };
     let nat_shot = render(natural);

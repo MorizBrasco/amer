@@ -61,12 +61,16 @@ fn decide_own_cache(
     asked: Option<u8>,
     vendor_driver: Option<(u32, u64)>,
     kept_pipelines: usize,
+    prepare_ready: bool,
     mut says: impl FnMut(D3D12_SHADER_CACHE_CONTROL_FLAGS) -> bool,
     wake_ok: impl FnOnce() -> bool,
     place: impl FnOnce() -> Option<Place>,
 ) -> &'static str {
     if asked.is_some_and(|n| n > 0) {
         return "stays on, as asked";
+    }
+    if asked.is_none() && !prepare_ready {
+        return "stays on: prewarm incomplete";
     }
     if asked.is_none() && vendor_driver.is_some_and(|(v, d)| nvidia_lacks_d3dscache(v, d)) {
         return "stays on: this NVIDIA driver uses its own cache";
@@ -105,13 +109,13 @@ fn decide_own_cache(
 ///
 /// `IMPLICIT_D3D_CACHE_FOR_DRIVER` is never touched. It is Windows' file: with that switched off too nothing was ever finished on such a PC, though it was
 /// written down as finished, and every pipeline took 60 ms on average from disk instead of two to four.
-pub(super) fn its_own(device: &ID3D12Device, kept_pipelines: usize) -> &'static str {
+pub(super) fn its_own(device: &ID3D12Device, kept_pipelines: usize, prepare_ready: bool) -> &'static str {
     let says = |flag| {
         // SAFETY: a plain call.
         device.cast::<ID3D12Device9>().and_then(|d| unsafe { d.ShaderCacheControl(D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED, flag) }).is_ok()
     };
     let asked = std::env::var(OWN).ok().and_then(|v| v.trim().parse::<u8>().ok());
-    decide_own_cache(asked, super::card::vendor_and_driver(), kept_pipelines, says, || wake(device).is_ok(), || Place::among(&files()))
+    decide_own_cache(asked, super::card::vendor_and_driver(), kept_pipelines, prepare_ready, says, || wake(device).is_ok(), || Place::among(&files()))
 }
 
 /// Whether Windows' `D3DSCache` holds finished pipeline code for `pipelines` compiled pipelines,
@@ -694,41 +698,53 @@ mod tests {
 
         // 1. NVIDIA 616.92 under Dev Mode: stays on without even attempting DISABLE.
         let mut calls = Vec::new();
-        let res = decide_own_cache(None, Some((NV, v616_92)), 111_447, |f| { calls.push(f); true }, || true, tiny);
+        let res = decide_own_cache(None, Some((NV, v616_92)), 111_447, true, |f| { calls.push(f); true }, || true, tiny);
         assert_eq!(res, "stays on: this NVIDIA driver uses its own cache");
         assert!(calls.is_empty());
 
+        // 1b. Incomplete prewarm (e.g. low disk skipped `prepare::before_play`): keeps driver cache ON without DISABLE.
+        let mut calls = Vec::new();
+        let res = decide_own_cache(None, Some((NV, v617_42)), 79_449, false, |f| { calls.push(f); true }, || panic!("must not wake"), full);
+        assert_eq!(res, "stays on: prewarm incomplete");
+        assert!(calls.is_empty());
+
+        // 1c. Explicit LARP_PC_RENDER_DRIVER_CACHE=0 still overrides even when prewarm is incomplete.
+        let mut calls = Vec::new();
+        let res = decide_own_cache(Some(0), Some((NV, v617_42)), 79_449, false, |f| { calls.push(f); true }, || true, full);
+        assert_eq!(res, "is off");
+        assert_eq!(calls, vec![D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE]);
+
         // 2. Explicit LARP_PC_RENDER_DRIVER_CACHE=0 still overrides even on 616.92.
         let mut calls = Vec::new();
-        let res = decide_own_cache(Some(0), Some((NV, v616_92)), 111_447, |f| { calls.push(f); true }, || true, tiny);
+        let res = decide_own_cache(Some(0), Some((NV, v616_92)), 111_447, true, |f| { calls.push(f); true }, || true, tiny);
         assert_eq!(res, "is off");
         assert_eq!(calls, vec![D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE]);
 
         // 3. Explicit LARP_PC_RENDER_DRIVER_CACHE=1 always stays on.
-        let res = decide_own_cache(Some(1), Some((NV, v617_42)), 111_447, |_| panic!("must not call"), || panic!("must not wake"), full);
+        let res = decide_own_cache(Some(1), Some((NV, v617_42)), 111_447, true, |_| panic!("must not call"), || panic!("must not wake"), full);
         assert_eq!(res, "stays on, as asked");
 
         // 4. Dev Mode OFF (DISABLE refused): stays on identically on all drivers.
-        let res = decide_own_cache(None, Some((NV, v617_42)), 111_447, |_| false, || panic!("must not wake"), full);
+        let res = decide_own_cache(None, Some((NV, v617_42)), 111_447, true, |_| false, || panic!("must not wake"), full);
         assert_eq!(res, "stays on");
 
         // 5. Dev Mode ON + NVIDIA 617.42 + populated D3DSCache: turns driver cache off to save RAM.
         let mut calls = Vec::new();
-        let res = decide_own_cache(None, Some((NV, v617_42)), 111_447, |f| { calls.push(f); true }, || true, full);
+        let res = decide_own_cache(None, Some((NV, v617_42)), 111_447, true, |f| { calls.push(f); true }, || true, full);
         assert_eq!(res, "is off");
         assert_eq!(calls, vec![D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE]);
 
         // 6. Dev Mode ON + any driver (e.g. 576.80 / 617.42 / AMD) with tiny/empty D3DSCache: re-enables driver cache!
         for vd in [Some((NV, v576_80)), Some((NV, v617_42)), Some((AMD, v616_92))] {
             let mut calls = Vec::new();
-            let res = decide_own_cache(None, vd, 111_447, |f| { calls.push(f); true }, || true, tiny);
+            let res = decide_own_cache(None, vd, 111_447, true, |f| { calls.push(f); true }, || true, tiny);
             assert_eq!(res, "stays on: Windows keeps too little for this driver");
             assert_eq!(calls, vec![D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE, D3D12_SHADER_CACHE_CONTROL_FLAG_ENABLE]);
         }
 
         // 7. Dev Mode ON + no D3DSCache at all: re-enables driver cache.
         let mut calls = Vec::new();
-        let res = decide_own_cache(None, Some((NV, v617_42)), 111_447, |f| { calls.push(f); true }, || true, || None);
+        let res = decide_own_cache(None, Some((NV, v617_42)), 111_447, true, |f| { calls.push(f); true }, || true, || None);
         assert_eq!(res, "stays on: Windows keeps nothing for this driver");
         assert_eq!(calls, vec![D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE, D3D12_SHADER_CACHE_CONTROL_FLAG_ENABLE]);
     }

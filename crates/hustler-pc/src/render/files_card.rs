@@ -1460,13 +1460,17 @@ impl Card {
             unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
             Some((info.Budget, info.CurrentUsage))
         });
-        if let Some((room, used)) = budget {
+        let eff = budget.map(|(room, used)| {
+            let [eff_used, eff_room] = super::governor::effective_memory([used, room]);
+            (eff_room, eff_used)
+        });
+        if let Some((room, used)) = eff {
             self.short.store(used + short_bytes() > room, Relaxed);
             lock(&self.fullness).look([used, room]);
             self.left.store(limit::left_for_files([used, room]), Relaxed);
         }
-        self.fetch_back(budget);
-        budget
+        self.fetch_back(eff);
+        eff
     }
 
     fn chunk(&self, bytes: u64) -> Result<Arc<Chunk>, String> {

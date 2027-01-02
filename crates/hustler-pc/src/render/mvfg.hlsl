@@ -255,15 +255,25 @@ float4 out_of(float3 c, float a)
         return float4(pq_decode(c / 255.0), a);
     return float4(saturate(c / 255.0), a / 255.0);
 }
-// is a texel next to this one clearly nearer than zP? (a background sample taken right beside something nearer
-// carries its color: soft edges)
-bool near_edge(bool inA_, int2 q, float zP)
+// is a texel next to this one clearly nearer than zP, or (in Frame A) right beside a stationary foreground
+// silhouette (e.g. a car's tires/bumper resting on the road where depth differs by <10% but motion drops abruptly)?
+bool near_edge(bool inA_, int2 q, float zP, float2 v_ref)
 {
+    const float v_len = length(v_ref);
     for (int k = 0; k < 4; ++k)
     {
-        const int2 n = q + (k == 0 ? int2(1, 0) : k == 1 ? int2(-1, 0) : k == 2 ? int2(0, 1) : int2(0, -1));
+        const int2 d1 = k == 0 ? int2(1, 0) : k == 1 ? int2(-1, 0) : k == 2 ? int2(0, 1) : int2(0, -1);
+        const int2 n = q + d1;
         if (meters(inA_ ? rzA(n) : rzB(n)) < zP * 0.8 - 0.1)
             return true;
+        if (inA_ && v_len > 4.0)
+        {
+            const float2 mn1 = mA(n);
+            const float2 mn2 = mA(q + d1 * 2);
+            if ((length(mn1) < 0.35 * v_len && meters(rzA(n)) < zP * 1.15 + 0.5)
+                || (length(mn2) < 0.35 * v_len && meters(rzA(q + d1 * 2)) < zP * 1.15 + 0.5))
+                return true;
+        }
     }
     return false;
 }
@@ -403,6 +413,7 @@ bool stays(float2 q, float L, float zP)
     float zA = 0.0;
     const bool visB0 = !hole && inB;
     const float zP = meters(v.z);
+    bool fg_hit_A = false;
     if (visA)
     {
         // is the point hidden in A by something nearer, or did A show something much farther there?
@@ -413,34 +424,76 @@ bool stays(float2 q, float L, float zP)
         const float far_k = (flags & F_NOCORE) == 0u ? length(m) / 150.0 : 0.0;
         visA = zA > zP * 0.97 - 0.05 && zA < zP * (1.3 + far_k) + 1.0;
         // a car's bumper and the road under it are almost equally far: compare A's own motion there too
+        // (Darner `lim_m = max(4.0, 0.6 * length(v.xy))` tolerates perspective foreshortening on approaching roads).
+        const float v_len = length(v.xy);
+        const float mA_len = length(mA_land);
         if (visA && visB0)
         {
-            const float lim_m = max(2.0, 0.25 * length(v.xy));
+            const float lim_m = max(4.0, 0.6 * v_len);
             softA = 1.0 - saturate((length(mA_land - v.xy) - lim_m) / (0.5 * lim_m));
+        }
+        // Inside a disocclusion hole behind a stationary foreground vehicle (e.g. rear bumper),
+        // `frameA` is 1080p while `mvA` is render-res (1120x624, 1.71x coarser): check both `ra`
+        // and its 1..2 render-texel neighborhood so bumper paint never leaks as a jagged contour
+        // into the underbody shadow when `ra` snaps 1 texel onto fast road MV.
+        if (hole && !offB && v_len > 2.5)
+        {
+            const float lim_hole = max(2.0, 0.25 * v_len);
+            bool hit = (mA_len < 0.45 * v_len && length(mA_land - v.xy) > lim_hole);
+            if (!hit && (flags & F_NOFRINGE) == 0u)
+                hit = near_edge(true, ra, zP, v.xy);
+            if (hit)
+            {
+                visA = false;
+                fg_hit_A = true;
+            }
         }
     }
     const float dA0 = rzA(int2(float2(p) / scA));
+    const float4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
     bool visB = visB0;
+    // Hole recovery: when qA landed on (or 1..2 render texels beside) a stationary foreground bumper
+    // in a disocclusion hole, recover Frame B if qB lands on matching background road.
+    if (hole && !visB && inB && fg_hit_A)
+    {
+        const int2 rb = clamp(int2(qB / sc), int2(0, 0), int2(rsz) - 1);
+        const float2 mB_land = mB(rb);
+        const float zB = meters(rzB(rb));
+        const float v_len_b = length(v.xy);
+        const float mB_len = length(mB_land);
+        const float lim_b = max(2.5, 0.35 * v_len_b);
+        const float far_kb = (flags & F_NOCORE) == 0u ? length(m) / 110.0 : 0.0;
+        const bool same_dir_b = v_len_b > 4.0
+            && mB_len > 0.65 * v_len_b
+            && mB_len < 1.85 * v_len_b
+            && dot(mB_land, v.xy) > 0.85 * mB_len * v_len_b;
+        if (zB > zP * 0.55 - 0.1 && zB < zP * (1.35 + far_kb) + 1.0 && (length(mB_land - v.xy) < lim_b || same_dir_b))
+            visB = true;
+    }
     // the character's outline as a hairline in the sky on both sides on camera turns: one sample lands right beside
     // the character in its frame and carries the soft edge; the other frame has a clean sample: use that one alone
     if (visA && visB && (flags & F_NOFRINGE) == 0u)
     {
-        const bool eA = near_edge(true, int2(qA / scA), zP);
-        const bool eB = near_edge(false, int2(qB / sc), zP);
+        const bool eA = near_edge(true, int2(qA / scA), zP, v.xy);
+        const bool eB = near_edge(false, int2(qB / sc), zP, v.xy);
         if (eA && !eB)
             visA = false;
         else if (eB && !eA)
             visB = false;
     }
-    // Photometric moving-shadow rejection: when both samples land on the same flat
-    // surface (road/sand) yet frame A's luma deviates strongly outside frame B's
-    // local 3x3 neighborhood span, a moving shadow has slid across static ground;
-    // smoothly attenuate A toward B instead of 50/50 double-shadow ghosting.
+    // Photometric moving-shadow rejection: when both samples land on the same ground
+    // surface (flat or perspective-approaching road/sand) yet frame A's luma deviates
+    // strongly outside frame B's local 3x3 neighborhood span (e.g. a car's dark underbody
+    // shadow carried by fast road MV in frame A onto sunlit road in frame B), smoothly
+    // attenuate A toward B instead of 50/50 double-shadow ghosting.
     if (visA && visB && softA > 0.0 && (flags & F_NOSHADE) == 0u)
     {
         const int2 rb = clamp(int2(qB / sc), int2(0, 0), int2(rsz) - 1);
         const float zB = meters(rzB(rb));
-        if (abs(zA - zB) <= max(0.05 * min(zA, zB), 0.15))
+        const float far_k_sh = (flags & F_NOCORE) == 0u ? length(m) / 150.0 : 0.0;
+        const bool same_flat = abs(zA - zB) <= max(0.05 * min(zA, zB), 0.15);
+        const bool same_persp = zA >= zB * 0.95 - 0.15 && zA <= zB * (1.3 + far_k_sh) + 1.0;
+        if (same_flat || same_persp)
         {
             const int2 qb_i = int2(qB);
             float lmin = luma(cB.rgb);
@@ -453,8 +506,10 @@ bool stays(float2 q, float L, float zP)
                     lmax = max(lmax, lb);
                 }
             const float lA = luma(cA.rgb);
-            const float out_dist = max(lmin - lA, lA - lmax);
-            const float thresh = max(10.0, 0.28 * (lmax - lmin));
+            // For perspective ground (zA > zB), only reject genuinely dark underbody shadows
+            // (lA < 65) dragged from A onto much brighter lit road in B (never open road gradients).
+            const float out_dist = same_flat ? max(lmin - lA, lA - lmax) : (lA < 65.0 ? max(lmin - lA, 0.0) : 0.0);
+            const float thresh = same_flat ? max(10.0, 0.28 * (lmax - lmin)) : max(24.0, 0.35 * (lmax - lmin));
             const float reject = saturate((out_dist - thresh) / 14.0);
             softA *= (1.0 - reject);
         }
@@ -465,17 +520,18 @@ bool stays(float2 q, float L, float zP)
     const float fB = saturate(min(min(qB.x, lim.x - qB.x), min(qB.y, lim.y - qB.y)) / few);
     const float shA = visA ? (1.0 - t) * softA * max(fA, 0.02) : 0.0;
     const float shB = visB ? t * max(fB, 0.02) : 0.0;
-    // neither usable: if only one of the two samples is inside the frame, take that one
+    // neither usable: if qA hit a stationary foreground bumper in a hole, never blend the bumper via wNone;
+    // fall back to exposed Frame B at p. Otherwise take the in-frame sample.
     const float wNone = inA != inB ? (inA ? 1.0 : 0.0) : 1.0 - t;
+    const bool rejected_hole_A = hole && fg_hit_A && (shA + shB) <= 0.0;
     const float wA = (shA + shB) > 0.0 ? shA / (shA + shB) : wNone;
-    float4 o = cA * wA + cB * (1.0 - wA);
-    const float4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
+    float4 o = rejected_hole_A ? b0 : (cA * wA + cB * (1.0 - wA));
     const float3 dd = abs(a0.rgb - b0.rgb);
     const float du = max(dd.r, max(dd.g, dd.b));
     // Shading that stays in place on screen while the ground under it moves (the car's shadow, its contact strip): the
     // title's motion is the ground's, so the warp carries lit road into the shadow and the dark strip down the road.
     // Where only one frame gives the sample, or the two disagree, and the same place is about equally bright in both
-    // real frames, take that place itself.
+    // real frames, take that place itself. (Restores Darner's `min(fA, fB) < 1.0` and `want = !inB` edge anti-seam.)
     if ((flags & F_NOSHADE) == 0u)
     {
         bool want = false;
@@ -488,8 +544,8 @@ bool stays(float2 q, float L, float zP)
                 kdis = max(kdis, saturate((abs(wA - 0.5) * 2.0 - 0.1) / 0.8));
             want = kdis > 0.0;
         }
-        else if (wA <= 0.05 && !hole && inA && inB)
-            want = length(mA_land) * sc.x < 16.0;
+        else if (wA <= 0.05 && (!hole || fg_hit_A) && inA && inB)
+            want = length(mA_land) * sc.x < 16.0 || fg_hit_A;
         else if (wA >= 0.95 && hole && inA)
         {
             want = !inB;
@@ -552,12 +608,24 @@ bool stays(float2 q, float L, float zP)
             // Rear glass / wheel-arch translucent bleed: depth saw the road behind the glass,
             // so road MV warped the car's reflection into a ghost even though the car pixel
             // and its 5-tap local neighborhood stayed stationary between real frames A and B.
-            const float3 A0_g = lp5(frameA, float2(p)), B0_g = lp5(frameB, float2(p));
-            const float3 d0_g = abs(A0_g - B0_g);
-            const float d0_max = max(d0_g.r, max(d0_g.g, d0_g.b));
-            const float k_glass = (1.0 - saturate((d0_max - 6.0) / 8.0)) * saturate((dw_still - 14.0) / 14.0);
-            if (k_glass > 0.0)
-                o = lerp(o, still_col, k_glass);
+            // Guard: only trigger when surrounded on >=2 sides by stationary foreground geometry
+            // (car frame/pillar/fender) so open foreground road markings within 22 m stay crisp.
+            int near_still = 0;
+            for (int k = 0; k < 4; ++k)
+            {
+                const int2 rn = clamp(r + (k == 0 ? int2(10, 0) : k == 1 ? int2(-10, 0) : k == 2 ? int2(0, 10) : int2(0, -10)), int2(0, 0), int2(rsz) - 1);
+                if (length(mB(rn) * sc) < 2.5 && meters(rzB(rn)) < 18.0)
+                    near_still += 1;
+            }
+            if (near_still >= 2)
+            {
+                const float3 A0_g = lp5(frameA, float2(p)), B0_g = lp5(frameB, float2(p));
+                const float3 d0_g = abs(A0_g - B0_g);
+                const float d0_max = max(d0_g.r, max(d0_g.g, d0_g.b));
+                const float k_glass = (1.0 - saturate((d0_max - 6.0) / 8.0)) * saturate((dw_still - 14.0) / 14.0);
+                if (k_glass > 0.0)
+                    o = lerp(o, still_col, k_glass);
+            }
         }
     }
     // text that is not in the title's interface plane (subtitles): the place and at least three of its four neighbors

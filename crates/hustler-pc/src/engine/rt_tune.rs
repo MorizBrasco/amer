@@ -188,6 +188,20 @@ pub(super) unsafe fn install(base: usize) {
     );
 }
 
+/// Sanity bounds for initialized RAGE9 BVH distance floats (never overwrite zero/uninitialized slots,
+/// and never raise presets like `bvh_quality=low` that are already below `want`).
+fn clamp_bvh_distance(cur: f32, want: f32) -> Option<f32> {
+    if cur.is_finite() && cur > want + 0.5 && cur <= 2000.0 {
+        Some(want)
+    } else {
+        None
+    }
+}
+
+fn bvh_struct_initialized(f40: f32, f78: f32) -> bool {
+    f40.is_finite() && (50.0..=2000.0).contains(&f40) && f78.is_finite() && (50.0..=2000.0).contains(&f78)
+}
+
 /// Applies runtime post-settings BVH 300m clamp & Tier-A distance clamps idempotently
 /// once the title's `bvh_mgr` initializes. Single atomic fast-path when disabled or done.
 pub(crate) fn apply_runtime_clamps(trigger: &str) {
@@ -246,6 +260,7 @@ pub(crate) fn apply_runtime_clamps(trigger: &str) {
             bvh_max_ok = true;
         }
 
+        let mut seen_bvh = None;
         let bvh_mgr = ((base + 0x852_7DC8) as *const usize).read_unaligned();
         if bvh_mgr >= 0x10000 {
             let cfg = bvh_mgr + 0x140;
@@ -272,16 +287,38 @@ pub(crate) fn apply_runtime_clamps(trigger: &str) {
                 } else if (f40 - want_f40).abs() < 0.5 && (f78 - want_f78).abs() < 0.5 {
                     bvh_struct_ok = true;
                     true
+                } else if bvh_struct_initialized(f40, f78) {
+                    // Preset like `bvh_quality=low` has lower base distances: clamp strictly downward (`min(cur, want)`).
+                    for (off, orig) in [
+                        (0x40usize, 400.0f32),
+                        (0x74, 64.0),
+                        (0x78, 500.0),
+                        (0xE4, 150.0),
+                        (0x108, 160.0),
+                        (0x114, 100.0),
+                        (0x118, 80.0),
+                        (0x11C, 400.0),
+                    ] {
+                        let ptr = (cfg + off) as *mut f32;
+                        let cur = ptr.read_unaligned();
+                        let want = (orig * bvh_mul).min(want_bvh_max);
+                        if let Some(clamped) = clamp_bvh_distance(cur, want) {
+                            ptr.write_unaligned(clamped);
+                        }
+                    }
+                    bvh_struct_ok = true;
+                    true
                 } else {
                     false
                 }
-            } else if (f40 - 400.0).abs() < 0.5 && (f78 - 500.0).abs() < 0.5 {
+            } else if bvh_struct_initialized(f40, f78) {
                 for off in [0x40usize, 0x78, 0x11C] {
-                    ((cfg + off) as *mut f32).write_unaligned(want_bvh_max);
+                    let ptr = (cfg + off) as *mut f32;
+                    let cur = ptr.read_unaligned();
+                    if let Some(clamped) = clamp_bvh_distance(cur, want_bvh_max) {
+                        ptr.write_unaligned(clamped);
+                    }
                 }
-                bvh_struct_ok = true;
-                true
-            } else if (f40 - want_bvh_max).abs() < 0.5 && (f78 - want_bvh_max).abs() < 0.5 {
                 bvh_struct_ok = true;
                 true
             } else {
@@ -291,10 +328,11 @@ pub(crate) fn apply_runtime_clamps(trigger: &str) {
             if bvh_ready {
                 let f_f4_ptr = (cfg + 0xF4) as *mut f32;
                 let f_f4 = f_f4_ptr.read_unaligned();
-                if f_f4 > want_bvh_max && f_f4 <= 2000.0 {
-                    f_f4_ptr.write_unaligned(want_bvh_max);
+                seen_bvh = Some((f40, f78, f_f4));
+                if let Some(clamped) = clamp_bvh_distance(f_f4, want_bvh_max) {
+                    f_f4_ptr.write_unaligned(clamped);
                     bvh_mirror_f4_ok = true;
-                } else if (f_f4 - want_bvh_max).abs() < 1.0 {
+                } else if f_f4.is_finite() && f_f4 >= 50.0 && f_f4 <= want_bvh_max + 1.0 {
                     bvh_mirror_f4_ok = true;
                 }
 
@@ -313,20 +351,20 @@ pub(crate) fn apply_runtime_clamps(trigger: &str) {
                 }
             }
         }
-    }
-
-    if bvh_mirror_f4_ok || bvh_struct_ok || trigger == "settings_applied" {
-        tracing::info!(
-            trigger,
-            tier = ?tier,
-            small_cull = small_cull_ok,
-            tree_imposter = tree_ok,
-            bvh_max = bvh_max_ok,
-            bvh_struct = bvh_struct_ok,
-            bvh_mirror_f4 = bvh_mirror_f4_ok,
-            bvh_mirror_110 = bvh_mirror_110_ok,
-            "rt_tune: runtime BVH/LOD clamps applied"
-        );
+        if bvh_mirror_f4_ok || bvh_struct_ok || trigger == "settings_applied" {
+            tracing::info!(
+                trigger,
+                tier = ?tier,
+                small_cull = small_cull_ok,
+                tree_imposter = tree_ok,
+                bvh_max = bvh_max_ok,
+                bvh_struct = bvh_struct_ok,
+                bvh_mirror_f4 = bvh_mirror_f4_ok,
+                bvh_mirror_110 = bvh_mirror_110_ok,
+                bvh_seen = ?seen_bvh,
+                "rt_tune: runtime BVH/LOD clamps applied"
+            );
+        }
     }
 }
 
@@ -357,5 +395,20 @@ mod tests {
         assert_eq!(parse_rtgi_ray_budget(Some("0.80")), Some(0.80));
         assert_eq!(parse_rtgi_ray_budget(Some("0.20")), Some(0.50));
         assert_eq!(parse_rtgi_ray_budget(Some("1.0")), None);
+    }
+
+    #[test]
+    fn bvh_distance_clamp_never_raises_low_preset_or_writes_uninitialized() {
+        assert!(!bvh_struct_initialized(0.0, 0.0));
+        assert!(!bvh_struct_initialized(f32::NAN, 500.0));
+        assert!(bvh_struct_initialized(250.0, 350.0));
+        assert!(bvh_struct_initialized(400.0, 500.0));
+
+        assert_eq!(clamp_bvh_distance(400.0, 300.0), Some(300.0));
+        assert_eq!(clamp_bvh_distance(250.0, 300.0), None, "low preset already below 300m must stay untouched");
+        assert_eq!(clamp_bvh_distance(300.0, 300.0), None);
+        assert_eq!(clamp_bvh_distance(0.0, 300.0), None);
+        assert_eq!(clamp_bvh_distance(f32::NAN, 300.0), None);
+        assert_eq!(clamp_bvh_distance(5000.0, 300.0), None);
     }
 }

@@ -20,6 +20,12 @@ const EVERY: Duration = Duration::from_millis(50);
 const RETRY: Duration = Duration::from_secs(30);
 const CALM: Duration = Duration::from_millis(750);
 const FRESH: Duration = Duration::from_millis(500);
+/// Minimum real WDDM/PDH demotion before narrowing the effective local VRAM ceiling.
+/// Keeps healthy 4 GB / 6 GB / 8 GB+ GPUs (`demoted == 0`) 100% untouched.
+const DEMOTE_ENGAGE: u64 = 32 * MIB;
+/// Floor for the effective ceiling so startup/menu snapshots (e.g. `615..1,232 MiB` used with
+/// transient OS demotion) never false-trigger emergency eviction.
+const MIN_EFFECTIVE_ROOM: u64 = 1_536 * MIB;
 
 #[derive(Clone, Copy, Debug)]
 struct Profile {
@@ -180,6 +186,7 @@ static WATCH: OnceLock<Option<Mutex<Watch>>> = OnceLock::new();
 static TARGET: AtomicU64 = AtomicU64::new(u64::MAX);
 static TIGHT: AtomicBool = AtomicBool::new(false);
 static URGENT: AtomicBool = AtomicBool::new(false);
+static DEMOTED: AtomicU64 = AtomicU64::new(0);
 
 /// Polled once per frame at frame end (never from worker threads).
 pub(super) fn frame(now: Instant, memory: Option<[u64; 2]>) {
@@ -204,6 +211,7 @@ pub(super) fn frame(now: Instant, memory: Option<[u64; 2]>) {
     TARGET.store(watch.look.map_or(u64::MAX, Look::target), Relaxed);
     TIGHT.store(watch.rule.tight, Relaxed);
     URGENT.store(watch.rule.urgent, Relaxed);
+    DEMOTED.store(watch.look.map_or(0, |l| l.local.demoted), Relaxed);
 }
 
 #[allow(dead_code)]
@@ -218,6 +226,27 @@ pub(in crate::render) fn tight() -> bool {
 
 pub(super) fn urgent() -> bool {
     URGENT.load(Relaxed)
+}
+
+/// Real local VRAM bytes currently demoted to system RAM by Windows:
+/// prefers WDDM 3.1 (`D3DKMTQueryStatistics`, 50 ms on Win11) and falls back to
+/// PDH GPU Process Memory (`strayed::bytes`, works on Win10 `19045` where WDDM 3.1 is unavailable).
+pub(crate) fn demoted_bytes() -> u64 {
+    DEMOTED.load(Relaxed).max(super::strayed::bytes())
+}
+
+fn effective_memory_with([used, room]: [u64; 2], demoted: u64) -> [u64; 2] {
+    if room == 0 || demoted < DEMOTE_ENGAGE {
+        return [used, room];
+    }
+    let resident_room = used.saturating_sub(demoted).max(MIN_EFFECTIVE_ROOM);
+    [used, room.min(resident_room)]
+}
+
+/// Adjusts DXGI `[used, room]` only when Windows is actively demoting `>= 32 MiB` of our local VRAM.
+/// Returns `[used, room]` unchanged whenever `demoted < 32 MiB` (0% side effect on healthy cards).
+pub(crate) fn effective_memory(memory: [u64; 2]) -> [u64; 2] {
+    effective_memory_with(memory, demoted_bytes())
 }
 
 /// Appends fresh WDDM residency telemetry to the periodic frame memory log without extra syscalls.
@@ -299,5 +328,27 @@ mod tests {
         let resident = look(local(14_589, 0, 15_489));
         assert_eq!(full.ceiling, resident.ceiling);
         assert_eq!((full.ceiling / MIB, full.free), (14_278, 0));
+    }
+
+    #[test]
+    fn effective_memory_preserves_healthy_cards_and_catches_win10_and_win11_demotion() {
+        // Healthy 6 GB & 4 GB (`demoted == 0` or `< 32 MiB`): exact bit-for-bit passthrough.
+        assert_eq!(effective_memory_with([4920 * MIB, 5152 * MIB], 0), [4920 * MIB, 5152 * MIB]);
+        assert_eq!(effective_memory_with([3300 * MIB, 3367 * MIB], 0), [3300 * MIB, 3367 * MIB]);
+        assert_eq!(effective_memory_with([4920 * MIB, 5152 * MIB], 31 * MIB), [4920 * MIB, 5152 * MIB]);
+
+        // Menu / startup snapshot with transient demotion (`615 MiB` used, `190 MiB` demoted):
+        // MIN_EFFECTIVE_ROOM (1,536 MiB) stays above `615 MiB`, so no false emergency pressure at menu.
+        assert_eq!(effective_memory_with([615 * MIB, 5187 * MIB], 190 * MIB), [615 * MIB, 1536 * MIB]);
+        assert_eq!(effective_memory_with([1232 * MIB, 7238 * MIB], 605 * MIB), [1232 * MIB, 1536 * MIB]);
+
+        // Win11 RTX 2060 6 GB (`174419.log`): `4586 / 5187 MiB` DXGI, `1294 MiB` demoted -> eff room `3292 MiB` (< 4586!).
+        assert_eq!(effective_memory_with([4586 * MIB, 5187 * MIB], 1294 * MIB), [4586 * MIB, 3292 * MIB]);
+
+        // Win10 RTX 2060 SUPER 8 GB (`100226.log`): `6209 / 7238 MiB` DXGI, `634 MiB` strayed -> eff room `5575 MiB` (< 6209!).
+        assert_eq!(effective_memory_with([6209 * MIB, 7238 * MIB], 634 * MIB), [6209 * MIB, 5575 * MIB]);
+
+        // Never inflates effective room above DXGI budget even if `used - demoted > room`.
+        assert_eq!(effective_memory_with([6000 * MIB, 5152 * MIB], 100 * MIB), [6000 * MIB, 5152 * MIB]);
     }
 }

@@ -892,4 +892,1138 @@ mod tests {
         assert_eq!(post_pass_uavs(RESOLVE, 0, true), &[UavTarget::Keys, UavTarget::Level(0)]);
         assert_eq!(post_pass_uavs(RESOLVE, 0, false), &[]);
     }
+
+    #[test]
+    #[ignore = "runs full MVFG pipeline on real RTX 4050 D3D12 device"]
+    fn mvfg_disocclusion_behind_stationary_bumper_eliminates_trailing_ghost_on_gpu() {
+        use std::mem::ManuallyDrop;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+
+        fn f32_to_f16(v: f32) -> u16 {
+            let b = v.to_bits();
+            let sign = ((b >> 16) & 0x8000) as u16;
+            let exp = ((b >> 23) & 0xff) as i32;
+            let frac = b & 0x7f_ffff;
+            if exp == 0 {
+                return sign;
+            }
+            let e = exp - 127 + 15;
+            if e <= 0 {
+                return sign;
+            }
+            if e >= 31 {
+                return sign | 0x7c00;
+            }
+            sign | ((e as u16) << 10) | ((frac >> 13) as u16)
+        }
+
+        crate::render::card::make().ok();
+        let card = crate::render::card::get().expect("hardware D3D12 card");
+        let device = &card.device;
+        let queue = &card.graphics;
+        let (w, h) = (256u32, 256u32);
+
+        let make_tex = |fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, init: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let mut r = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    init,
+                    None,
+                    &mut r,
+                )
+            }
+            .unwrap();
+            r.unwrap()
+        };
+        let pitch = (w * 4).next_multiple_of(256);
+        let buf_bytes = u64::from(pitch * h);
+        let make_buf = |ty: D3D12_HEAP_TYPE, st: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let mut r = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: buf_bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    st,
+                    None,
+                    &mut r,
+                )
+            }
+            .unwrap();
+            r.unwrap()
+        };
+
+        let pic = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let dep = make_tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let mvt = make_tex(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let out_tex = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        let up_pic = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let up_dep = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let up_mv = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let rb_out = make_buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        // Synthetic driving scene (worst case for Issue #95):
+        // y=40..136, x=64..192: bright red rear bumper (220,20,20), stationary mv=(0,0), depth=0.030 (z=5.0m)
+        // y=136..144, x=64..192: dark contact shadow (12,12,12), stationary mv=(0,0), depth=0.0298 (z=5.03m)
+        // y=144..256: gray asphalt (128,128,128) rushing down-screen (cur->prev mv=(0,-24)), depth=0.0294 (z=5.10m)
+        // Disocclusion strip y=144..168 behind bumper has hole==true and qA=y-12 landing directly on bumper/shadow!
+        unsafe {
+            let (mut pp, mut pd, mut pm) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            up_pic.Map(0, None, Some(&mut pp)).unwrap();
+            up_dep.Map(0, None, Some(&mut pd)).unwrap();
+            up_mv.Map(0, None, Some(&mut pm)).unwrap();
+            let ps = std::slice::from_raw_parts_mut(pp.cast::<u8>(), buf_bytes as usize);
+            let ds = std::slice::from_raw_parts_mut(pd.cast::<u8>(), buf_bytes as usize);
+            let ms = std::slice::from_raw_parts_mut(pm.cast::<u8>(), buf_bytes as usize);
+            let mv0 = [0u16, 0u16];
+            let mvr = [f32_to_f16(0.0), f32_to_f16(-24.0)];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * pitch + x * 4) as usize;
+                    let in_x = (64..192).contains(&x);
+                    let (rgba, z, mv) = if in_x && (40..136).contains(&y) {
+                        ([220u8, 20, 20, 255], 0.030f32, mv0)
+                    } else if in_x && (136..144).contains(&y) {
+                        ([12u8, 12, 12, 255], 0.0298f32, mv0)
+                    } else if y >= 144 {
+                        ([128u8, 128, 128, 255], 0.0294f32, mvr)
+                    } else {
+                        ([80u8, 140, 210, 255], 0.001f32, mv0)
+                    };
+                    ps[off..off + 4].copy_from_slice(&rgba);
+                    ds[off..off + 4].copy_from_slice(&z.to_le_bytes());
+                    ms[off..off + 2].copy_from_slice(&mv[0].to_le_bytes());
+                    ms[off + 2..off + 4].copy_from_slice(&mv[1].to_le_bytes());
+                }
+            }
+            up_pic.Unmap(0, None);
+            up_dep.Unmap(0, None);
+            up_mv.Unmap(0, None);
+        }
+
+        let ctx = super::Context::make([w, h], DXGI_FORMAT_R8G8B8A8_UNORM, [w, h]).expect("mvfg Context::make");
+        let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let list: ID3D12GraphicsCommandList =
+            unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.unwrap();
+        let copy_tex = |src: &ID3D12Resource, dst: &ID3D12Resource, fmt: DXGI_FORMAT| unsafe {
+            let mut s = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(src.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: fmt, Width: w, Height: h, Depth: 1, RowPitch: pitch },
+                    },
+                },
+            };
+            let mut d = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(dst.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&d, 0, 0, 0, &s, None);
+            ManuallyDrop::drop(&mut s.pResource);
+            ManuallyDrop::drop(&mut d.pResource);
+        };
+        copy_tex(&up_pic, &pic, DXGI_FORMAT_R8G8B8A8_UNORM);
+        copy_tex(&up_dep, &dep, DXGI_FORMAT_R32_FLOAT);
+        copy_tex(&up_mv, &mvt, DXGI_FORMAT_R16G16_FLOAT);
+        unsafe {
+            list.ResourceBarrier(&[
+                super::transition(&pic, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                super::transition(&dep, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                super::transition(&mvt, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ]);
+            let outputs = [out_tex.clone()];
+            let frame0 = super::Frame {
+                depth: &dep,
+                vectors: &mvt,
+                picture: &pic,
+                outputs: &outputs,
+                size: [w, h],
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                render: [w, h],
+                vectors_scale: [1.0, 1.0],
+                planes: [10000.0, 0.15],
+                depth_inverted: true,
+                reset: true,
+            };
+            let _ = ctx.generate(&list, &frame0).expect("mvfg frame 0");
+            let frame1 = super::Frame { reset: false, ..frame0 };
+            let _ = ctx.generate(&list, &frame1).expect("mvfg frame 1");
+            list.ResourceBarrier(&[super::transition(&out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let mut s = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(out_tex.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let mut d = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(rb_out.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: w,
+                            Height: h,
+                            Depth: 1,
+                            RowPitch: pitch,
+                        },
+                    },
+                },
+            };
+            list.CopyTextureRegion(&d, 0, 0, 0, &s, None);
+            ManuallyDrop::drop(&mut s.pResource);
+            ManuallyDrop::drop(&mut d.pResource);
+            list.Close().unwrap();
+            let cl: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cl)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            device.GetDeviceRemovedReason().unwrap();
+
+            let mut p_out = std::ptr::null_mut();
+            rb_out.Map(0, None, Some(&mut p_out)).unwrap();
+            let out = std::slice::from_raw_parts(p_out.cast::<u8>(), buf_bytes as usize);
+            let px = |x: u32, y: u32| -> [u8; 4] {
+                let o = (y * pitch + x * 4) as usize;
+                [out[o], out[o + 1], out[o + 2], out[o + 3]]
+            };
+            let car = px(128, 90);
+            let mut max_red_bleed = 0i32;
+            let mut min_road_luma = 255i32;
+            for y in 148..166 {
+                let c = px(128, y);
+                let red_bleed = i32::from(c[0]) - i32::from(c[1]);
+                let luma = (i32::from(c[0]) + i32::from(c[1]) + i32::from(c[2])) / 3;
+                max_red_bleed = max_red_bleed.max(red_bleed);
+                min_road_luma = min_road_luma.min(luma);
+            }
+            rb_out.Unmap(0, None);
+            println!("MVFG GPU: car={car:?}, disocclusion_strip max_red_bleed={max_red_bleed}, min_road_luma={min_road_luma}");
+            assert!(car[0] > 200 && car[1] < 40, "stationary car body corrupted: {car:?}");
+            assert!(max_red_bleed < 12, "bumper red ghost leaked into road behind car (red_bleed={max_red_bleed})");
+            assert!(min_road_luma > 110, "dark trailing shadow ghost leaked into road behind car (min_luma={min_road_luma})");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires hardware D3D12 GPU"]
+    fn mvfg_road_halo_and_bottom_edge_stay_clean_on_gpu() {
+        use std::mem::ManuallyDrop;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+
+        fn f32_to_f16(v: f32) -> u16 {
+            let b = v.to_bits();
+            let sign = ((b >> 16) & 0x8000) as u16;
+            let exp = ((b >> 23) & 0xff) as i32;
+            let frac = b & 0x7f_ffff;
+            if exp == 0 {
+                return sign;
+            }
+            let e = exp - 127 + 15;
+            if e <= 0 {
+                return sign;
+            }
+            if e >= 31 {
+                return sign | 0x7c00;
+            }
+            sign | ((e as u16) << 10) | ((frac >> 13) as u16)
+        }
+
+        crate::render::card::make().ok();
+        let card = crate::render::card::get().expect("hardware D3D12 card");
+        let device = &card.device;
+        let queue = &card.graphics;
+        let (w, h) = (256u32, 256u32);
+        let pitch = (w * 4).next_multiple_of(256);
+        let buf_bytes = u64::from(pitch * h);
+
+        let make_tex = |fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, init: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let mut r = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    init,
+                    None,
+                    &mut r,
+                )
+            }
+            .unwrap();
+            r.unwrap()
+        };
+        let make_buf = |ty: D3D12_HEAP_TYPE, st: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let mut r = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: buf_bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    st,
+                    None,
+                    &mut r,
+                )
+            }
+            .unwrap();
+            r.unwrap()
+        };
+
+        let pic = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        let dep = make_tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        let mvt = make_tex(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        let out_tex = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let up_pic_a = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let up_pic_b = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let up_dep = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let up_mv = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let rb_out = make_buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        // Moving road: mv=(0,-24) (rushing down 24 px/frame).
+        // Stationary car at x=80..176, y=40..136.
+        // Moving horizontal road stripe: in frame A at y=156..164, in frame B at y=180..188.
+        // At t=0.5, the warped stripe MUST land cleanly at y=168..176 (even right behind car where qA hits car),
+        // NOT double-exposed at y=156 & y=180! And at bottom edge y=240..252 (inB boundary), smooth continuous luma.
+        let fill_pic = |buf: &ID3D12Resource, stripe_y: u32| unsafe {
+            let mut p = std::ptr::null_mut();
+            buf.Map(0, None, Some(&mut p)).unwrap();
+            let s = std::slice::from_raw_parts_mut(p.cast::<u8>(), buf_bytes as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * pitch + x * 4) as usize;
+                    let in_car = (80..176).contains(&x) && (40..136).contains(&y);
+                    let in_shadow = (80..176).contains(&x) && (136..144).contains(&y);
+                    let rgba = if in_car {
+                        [210u8, 25, 25, 255]
+                    } else if in_shadow {
+                        [14u8, 14, 14, 255]
+                    } else if y >= 144 {
+                        // Realistic textured asphalt moving with road (stripe moves +24 px/frame)
+                        let ry = y as i32 - stripe_y as i32;
+                        let grain = (((ry * 11 + x as i32 * 5).rem_euclid(19)) as u8).saturating_sub(9);
+                        if (stripe_y..stripe_y + 10).contains(&y) {
+                            [196u8, 180, 96, 255]
+                        } else {
+                            let g = 120u8.wrapping_add(grain);
+                            [g, g, g, 255]
+                        }
+                    } else {
+                        [90u8, 140, 200, 255]
+                    };
+                    s[off..off + 4].copy_from_slice(&rgba);
+                }
+            }
+            buf.Unmap(0, None);
+        };
+        fill_pic(&up_pic_a, 152);
+        fill_pic(&up_pic_b, 176);
+
+        unsafe {
+            let (mut pd, mut pm) = (std::ptr::null_mut(), std::ptr::null_mut());
+            up_dep.Map(0, None, Some(&mut pd)).unwrap();
+            up_mv.Map(0, None, Some(&mut pm)).unwrap();
+            let ds = std::slice::from_raw_parts_mut(pd.cast::<u8>(), buf_bytes as usize);
+            let ms = std::slice::from_raw_parts_mut(pm.cast::<u8>(), buf_bytes as usize);
+            let mv0 = [0u16, 0u16];
+            let mvr = [f32_to_f16(0.0), f32_to_f16(-24.0)];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * pitch + x * 4) as usize;
+                    let in_car = (80..176).contains(&x) && (40..136).contains(&y);
+                    let (z, mv) = if in_car {
+                        (0.030f32, mv0)
+                    } else if y >= 144 {
+                        (0.0294f32, mvr)
+                    } else {
+                        (0.001f32, mv0)
+                    };
+                    ds[off..off + 4].copy_from_slice(&z.to_le_bytes());
+                    ms[off..off + 2].copy_from_slice(&mv[0].to_le_bytes());
+                    ms[off + 2..off + 4].copy_from_slice(&mv[1].to_le_bytes());
+                }
+            }
+            up_dep.Unmap(0, None);
+            up_mv.Unmap(0, None);
+        }
+
+        let ctx = super::Context::make([w, h], DXGI_FORMAT_R8G8B8A8_UNORM, [w, h]).expect("mvfg Context::make");
+        let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.unwrap();
+        let copy_tex = |src: &ID3D12Resource, dst: &ID3D12Resource, fmt: DXGI_FORMAT| unsafe {
+            let mut s = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(src.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: fmt, Width: w, Height: h, Depth: 1, RowPitch: pitch },
+                    },
+                },
+            };
+            let mut d = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(dst.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&d, 0, 0, 0, &s, None);
+            ManuallyDrop::drop(&mut s.pResource);
+            ManuallyDrop::drop(&mut d.pResource);
+        };
+
+        unsafe {
+            list.ResourceBarrier(&[
+                super::transition(&pic, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                super::transition(&dep, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                super::transition(&mvt, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            copy_tex(&up_pic_a, &pic, DXGI_FORMAT_R8G8B8A8_UNORM);
+            copy_tex(&up_dep, &dep, DXGI_FORMAT_R32_FLOAT);
+            copy_tex(&up_mv, &mvt, DXGI_FORMAT_R16G16_FLOAT);
+            list.ResourceBarrier(&[
+                super::transition(&pic, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                super::transition(&dep, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                super::transition(&mvt, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ]);
+            let outputs = [out_tex.clone()];
+            let frame0 = super::Frame {
+                depth: &dep,
+                vectors: &mvt,
+                picture: &pic,
+                outputs: &outputs,
+                size: [w, h],
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                render: [w, h],
+                vectors_scale: [1.0, 1.0],
+                planes: [10000.0, 0.15],
+                depth_inverted: true,
+                reset: true,
+            };
+            let _ = ctx.generate(&list, &frame0).expect("mvfg frame 0");
+            list.ResourceBarrier(&[super::transition(&pic, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            copy_tex(&up_pic_b, &pic, DXGI_FORMAT_R8G8B8A8_UNORM);
+            list.ResourceBarrier(&[super::transition(&pic, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            let frame1 = super::Frame { reset: false, ..frame0 };
+            let _ = ctx.generate(&list, &frame1).expect("mvfg frame 1");
+            list.ResourceBarrier(&[super::transition(&out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let mut s = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(out_tex.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let mut d = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(rb_out.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: w, Height: h, Depth: 1, RowPitch: pitch },
+                    },
+                },
+            };
+            list.CopyTextureRegion(&d, 0, 0, 0, &s, None);
+            ManuallyDrop::drop(&mut s.pResource);
+            ManuallyDrop::drop(&mut d.pResource);
+            list.Close().unwrap();
+            let cl: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cl)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            device.GetDeviceRemovedReason().unwrap();
+
+            let mut p_out = std::ptr::null_mut();
+            rb_out.Map(0, None, Some(&mut p_out)).unwrap();
+            let out = std::slice::from_raw_parts(p_out.cast::<u8>(), buf_bytes as usize);
+            let px = |x: u32, y: u32| -> [u8; 4] {
+                let o = (y * pitch + x * 4) as usize;
+                [out[o], out[o + 1], out[o + 2], out[o + 3]]
+            };
+            // At y=168 behind car (x=128), warped yellow stripe from frame B (y=176..186 -> t=0.5 at y=164..174)
+            // must stay crisp (>=175), NOT overwritten by static gray asphalt (~120)!
+            let warped_stripe = px(128, 168)[0];
+            // Contact shadow at y=140 must stay dark (<30).
+            let contact_shadow = px(128, 140)[0];
+            // Bottom edge (y=236..254 across inB boundary at y=244) must have no sharp artificial seam jump.
+            let mut max_bottom_step = 0i32;
+            for y in 236..254 {
+                let a = i32::from(px(128, y)[0]);
+                let b = i32::from(px(128, y + 1)[0]);
+                max_bottom_step = max_bottom_step.max((a - b).abs());
+            }
+            rb_out.Unmap(0, None);
+            println!("MVFG HALO/EDGE GPU: warped_stripe={warped_stripe}, contact_shadow={contact_shadow}, max_bottom_step={max_bottom_step}");
+            assert!(warped_stripe >= 175, "crisp warped road stripe behind car was smeared by static halo (got {warped_stripe}, expected ~196)");
+            assert!(contact_shadow <= 30, "stationary contact shadow under car was washed out (got {contact_shadow})");
+            assert!(max_bottom_step <= 22, "sharp horizontal seam detected near bottom frame edge (step={max_bottom_step})");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires hardware D3D12 GPU; run with -- --ignored"]
+    fn mvfg_right_bottom_border_and_white_stripe_underbody_stay_clean_on_gpu() {
+        use std::mem::ManuallyDrop;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+
+        fn f32_to_f16(v: f32) -> u16 {
+            let b = v.to_bits();
+            let sign = ((b >> 16) & 0x8000) as u16;
+            let exp = ((b >> 23) & 0xff) as i32;
+            let frac = b & 0x7f_ffff;
+            if exp == 0 {
+                return sign;
+            }
+            let e = exp - 127 + 15;
+            if e <= 0 {
+                return sign;
+            }
+            if e >= 31 {
+                return sign | 0x7c00;
+            }
+            sign | ((e as u16) << 10) | ((frac >> 13) as u16)
+        }
+
+        crate::render::card::make().ok();
+        let card = crate::render::card::get().expect("hardware D3D12 card");
+        let device = &card.device;
+        let queue = &card.graphics;
+        // Simulate upscaled render->display grid (256x256 -> 256x256) with fast diagonal+downward road motion
+        // so Frame B exits BOTH right edge (x >= 244) and bottom edge (y >= 224), matching driving at ~27 Base FPS.
+        let (w, h) = (256u32, 256u32);
+        let pitch = (w * 4).next_multiple_of(256);
+        let buf_bytes = u64::from(pitch * h);
+
+        let make_tex = |fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, init: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let mut r = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    init,
+                    None,
+                    &mut r,
+                )
+            }
+            .unwrap();
+            r.unwrap()
+        };
+        let make_buf = |ty: D3D12_HEAP_TYPE, st: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let mut r = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: buf_bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    st,
+                    None,
+                    &mut r,
+                )
+            }
+            .unwrap();
+            r.unwrap()
+        };
+
+        let pic = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        let dep = make_tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        let mvt = make_tex(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        let out_tex = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let up_pic_a = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let up_pic_b = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let up_dep = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let up_mv = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let rb_out = make_buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        // Case 1 (Center x=80..150): Stationary black car at y=130..204, pitch-black underbody shadow on road y=204..216,
+        //   bright white road center line at x=112..120, y=216..255. Road MV=(0,-48) -> half-frame=24 px.
+        //   At y=232..240 (!inB because qB.y >= 256), qA lands on the pitch-black underbody shadow (y=208..216)!
+        //   The white center line at x=116, y=232..242 MUST stay bright white (>=190), NOT turn pitch black!
+        // Case 2 (Right edge x=180..255, y=150..255): Smooth sunlit-to-building-shadow gradient moving diagonally
+        //   with MV=(-24,-24) -> half-frame=(-12,-12) so !inB starts at x=244 & y=244.
+        //   NO 90-degree rectangular jump across x=244 or y=244!
+        let fill_pic = |buf: &ID3D12Resource, shift: i32| unsafe {
+            let mut p = std::ptr::null_mut();
+            buf.Map(0, None, Some(&mut p)).unwrap();
+            let s = std::slice::from_raw_parts_mut(p.cast::<u8>(), buf_bytes as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * pitch + x * 4) as usize;
+                    let in_car = (80..150).contains(&x) && (130..204).contains(&y);
+                    let in_underbody = (80..150).contains(&x) && (204..216).contains(&y);
+                    let rgba = if in_car {
+                        [18u8, 18, 22, 255]
+                    } else if in_underbody {
+                        [10u8, 10, 10, 255]
+                    } else if (112..120).contains(&x) && y >= 216 {
+                        [240u8, 240, 240, 255]
+                    } else if x >= 170 && y >= 150 {
+                        // Moving building shadow + lit asphalt on right side (moves +24,+24 per frame)
+                        let wx = x as i32 - shift;
+                        let wy = y as i32 - shift;
+                        let l = if wy < 210 { 85u8 } else { 145u8 };
+                        let g = l.wrapping_add(((wx * 3 + wy * 5).rem_euclid(7)) as u8);
+                        [g, g, g, 255]
+                    } else {
+                        [128u8, 128, 128, 255]
+                    };
+                    s[off..off + 4].copy_from_slice(&rgba);
+                }
+            }
+            buf.Unmap(0, None);
+        };
+        fill_pic(&up_pic_a, 0);
+        fill_pic(&up_pic_b, 24);
+
+        unsafe {
+            let (mut pd, mut pm) = (std::ptr::null_mut(), std::ptr::null_mut());
+            up_dep.Map(0, None, Some(&mut pd)).unwrap();
+            up_mv.Map(0, None, Some(&mut pm)).unwrap();
+            let ds = std::slice::from_raw_parts_mut(pd.cast::<u8>(), buf_bytes as usize);
+            let ms = std::slice::from_raw_parts_mut(pm.cast::<u8>(), buf_bytes as usize);
+            let mv0 = [0u16, 0u16];
+            let mv_center = [f32_to_f16(0.0), f32_to_f16(-48.0)];
+            let mv_right = [f32_to_f16(-24.0), f32_to_f16(-24.0)];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * pitch + x * 4) as usize;
+                    let in_car = (80..150).contains(&x) && (130..204).contains(&y);
+                    // Car depth 0.031 (~4.84m), road depth 0.0294 (~5.10m): <6% depth gap!
+                    let (z, mv) = if in_car {
+                        (0.031f32, mv0)
+                    } else if x >= 170 && y >= 150 {
+                        (0.0294f32, mv_right)
+                    } else if y >= 130 {
+                        (0.0294f32, mv_center)
+                    } else {
+                        (0.001f32, mv0)
+                    };
+                    ds[off..off + 4].copy_from_slice(&z.to_le_bytes());
+                    ms[off..off + 2].copy_from_slice(&mv[0].to_le_bytes());
+                    ms[off + 2..off + 4].copy_from_slice(&mv[1].to_le_bytes());
+                }
+            }
+            up_dep.Unmap(0, None);
+            up_mv.Unmap(0, None);
+        }
+
+        let ctx = super::Context::make([w, h], DXGI_FORMAT_R8G8B8A8_UNORM, [w, h]).expect("mvfg Context::make");
+        let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.unwrap();
+        let copy_tex = |src: &ID3D12Resource, dst: &ID3D12Resource, fmt: DXGI_FORMAT| unsafe {
+            let mut s = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(src.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: fmt, Width: w, Height: h, Depth: 1, RowPitch: pitch },
+                    },
+                },
+            };
+            let mut d = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(dst.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&d, 0, 0, 0, &s, None);
+            ManuallyDrop::drop(&mut s.pResource);
+            ManuallyDrop::drop(&mut d.pResource);
+        };
+
+        unsafe {
+            list.ResourceBarrier(&[
+                super::transition(&pic, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                super::transition(&dep, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                super::transition(&mvt, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            copy_tex(&up_pic_a, &pic, DXGI_FORMAT_R8G8B8A8_UNORM);
+            copy_tex(&up_dep, &dep, DXGI_FORMAT_R32_FLOAT);
+            copy_tex(&up_mv, &mvt, DXGI_FORMAT_R16G16_FLOAT);
+            list.ResourceBarrier(&[
+                super::transition(&pic, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                super::transition(&dep, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                super::transition(&mvt, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ]);
+            let outputs = [out_tex.clone()];
+            let frame0 = super::Frame {
+                depth: &dep,
+                vectors: &mvt,
+                picture: &pic,
+                outputs: &outputs,
+                size: [w, h],
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                render: [w, h],
+                vectors_scale: [1.0, 1.0],
+                planes: [10000.0, 0.15],
+                depth_inverted: true,
+                reset: true,
+            };
+            let _ = ctx.generate(&list, &frame0).expect("mvfg frame 0");
+            list.ResourceBarrier(&[super::transition(&pic, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            copy_tex(&up_pic_b, &pic, DXGI_FORMAT_R8G8B8A8_UNORM);
+            list.ResourceBarrier(&[super::transition(&pic, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            let frame1 = super::Frame { reset: false, ..frame0 };
+            let _ = ctx.generate(&list, &frame1).expect("mvfg frame 1");
+            list.ResourceBarrier(&[super::transition(&out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let mut s = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(out_tex.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let mut d = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(rb_out.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: w, Height: h, Depth: 1, RowPitch: pitch },
+                    },
+                },
+            };
+            list.CopyTextureRegion(&d, 0, 0, 0, &s, None);
+            ManuallyDrop::drop(&mut s.pResource);
+            ManuallyDrop::drop(&mut d.pResource);
+            list.Close().unwrap();
+            let cl: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cl)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            device.GetDeviceRemovedReason().unwrap();
+
+            let mut p_out = std::ptr::null_mut();
+            rb_out.Map(0, None, Some(&mut p_out)).unwrap();
+            let out = std::slice::from_raw_parts(p_out.cast::<u8>(), buf_bytes as usize);
+            let px = |x: u32, y: u32| -> u8 { out[(y * pitch + x * 4) as usize] };
+
+            // 1) White road center line at x=116, y=230..244 (!inB, qA hits pitch-black underbody shadow!)
+            let mut min_white_stripe = 255u8;
+            for y in 230..=244 {
+                min_white_stripe = min_white_stripe.min(px(116, y));
+            }
+            // 2) Clean road behind car at y=228..236 (x=95) must have NO 1-pixel black horizontal line!
+            let mut min_behind_road = 255u8;
+            for y in 226..=240 {
+                min_behind_road = min_behind_road.min(px(95, y));
+            }
+            // 3) Right-edge !inB border at x=240..250, y=200 (inside warped building shadow ~85, NOT static jump to ~145!)
+            let mut max_right_step = 0i32;
+            for x in 236..253 {
+                let d = (i32::from(px(x, 200)) - i32::from(px(x + 1, 200))).abs();
+                max_right_step = max_right_step.max(d);
+            }
+            // 4) Bottom-right corner !inB border at x=220, y=236..253 (warped building shadow crosses y=222 -> smooth below)
+            let mut max_br_step = 0i32;
+            for y in 236..253 {
+                let d = (i32::from(px(220, y)) - i32::from(px(220, y + 1))).abs();
+                max_br_step = max_br_step.max(d);
+            }
+            rb_out.Unmap(0, None);
+            println!(
+                "MVFG BORDER/UNDERBODY GPU: min_white_stripe={min_white_stripe}, min_behind_road={min_behind_road}, max_right_step={max_right_step}, max_br_step={max_br_step}"
+            );
+            assert!(
+                min_white_stripe >= 190,
+                "underbody shadow painted black blotch onto white road stripe during !inB (min={min_white_stripe})"
+            );
+            assert!(
+                min_behind_road >= 100,
+                "1-pixel black bumper line leaked onto road behind car at inB cutoff (min={min_behind_road})"
+            );
+            assert!(
+                max_right_step <= 12,
+                "sharp vertical frame border seam at right screen edge x=244 (step={max_right_step})"
+            );
+            assert!(
+                max_br_step <= 12,
+                "sharp horizontal frame border seam at bottom-right screen edge y=244 (step={max_br_step})"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires hardware D3D12 GPU; run with -- --ignored"]
+    fn mvfg_perspective_road_seam_and_fast_mv_underbody_shadow_stay_clean_on_gpu() {
+        use std::mem::ManuallyDrop;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+
+        fn f32_to_f16(v: f32) -> u16 {
+            let b = v.to_bits();
+            let sign = ((b >> 16) & 0x8000) as u16;
+            let exp = ((b >> 23) & 0xff) as i32;
+            let frac = b & 0x7f_ffff;
+            if exp == 0 {
+                return sign;
+            }
+            let e = exp - 127 + 15;
+            if e <= 0 {
+                return sign;
+            }
+            if e >= 31 {
+                return sign | 0x7c00;
+            }
+            sign | ((e as u16) << 10) | ((frac >> 13) as u16)
+        }
+
+        crate::render::card::make().ok();
+        let card = crate::render::card::get().expect("hardware D3D12 card");
+        let device = &card.device;
+        let queue = &card.graphics;
+        let (w, h) = (256u32, 256u32);
+        let pitch = (w * 4).next_multiple_of(256);
+        let buf_bytes = u64::from(pitch * h);
+
+        let make_tex = |fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, init: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let mut r = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    init,
+                    None,
+                    &mut r,
+                )
+            }
+            .unwrap();
+            r.unwrap()
+        };
+        let make_buf = |ty: D3D12_HEAP_TYPE, st: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let mut r = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: buf_bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    st,
+                    None,
+                    &mut r,
+                )
+            }
+            .unwrap();
+            r.unwrap()
+        };
+
+        let pic = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        let dep = make_tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        let mvt = make_tex(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        let out_tex = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let up_pic_a = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let up_pic_b = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let up_dep = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let up_mv = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let rb_out = make_buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        // Realistic RAGE9 perspective road:
+        // - Depth decreases smoothly toward bottom edge (y=120: z=8m -> y=255: z=2.5m), so MV accelerates
+        //   from -16 px at y=120 to -56 px at y=255 (perspective foreshortening ratio mA/mB ~ 0.55!).
+        // - Frame A & B have slightly different road luma/exposure (140 vs 164) to expose any hard 100% B -> 100% A
+        //   seam at the bottom inB boundary (y ≈ 227)!
+        // - Stationary white car bumper at x=80..176, y=80..150 (mv=(0,0)).
+        // - Dark underbody contact shadow at x=80..176, y=150..162 carries FAST ROAD MV (just like RAGE9!), NOT (0,0)!
+        // - Bright sunlit road + white center stripe at x=124..132, y=162..255.
+        let fill_pic = |buf: &ID3D12Resource, road_base: u8| unsafe {
+            let mut p = std::ptr::null_mut();
+            buf.Map(0, None, Some(&mut p)).unwrap();
+            let s = std::slice::from_raw_parts_mut(p.cast::<u8>(), buf_bytes as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * pitch + x * 4) as usize;
+                    let in_car = (80..176).contains(&x) && (80..150).contains(&y);
+                    let in_shadow = (80..176).contains(&x) && (150..162).contains(&y);
+                    let rgba = if in_car {
+                        [225u8, 225, 225, 255]
+                    } else if in_shadow {
+                        [18u8, 18, 18, 255]
+                    } else if (124..132).contains(&x) && y >= 162 {
+                        [240u8, 240, 240, 255]
+                    } else if y >= 120 {
+                        [road_base, road_base, road_base, 255]
+                    } else {
+                        [100u8, 150, 210, 255]
+                    };
+                    s[off..off + 4].copy_from_slice(&rgba);
+                }
+            }
+            buf.Unmap(0, None);
+        };
+        fill_pic(&up_pic_a, 138);
+        fill_pic(&up_pic_b, 166);
+
+        unsafe {
+            let (mut pd, mut pm) = (std::ptr::null_mut(), std::ptr::null_mut());
+            up_dep.Map(0, None, Some(&mut pd)).unwrap();
+            up_mv.Map(0, None, Some(&mut pm)).unwrap();
+            let ds = std::slice::from_raw_parts_mut(pd.cast::<u8>(), buf_bytes as usize);
+            let ms = std::slice::from_raw_parts_mut(pm.cast::<u8>(), buf_bytes as usize);
+            let mv0 = [0u16, 0u16];
+            for y in 0..h {
+                let t_road = ((y as f32 - 120.0) / 135.0).clamp(0.0, 1.0);
+                // Reversed depth: near=0.15, z goes from 8.0m (y=120) to 2.5m (y=255)
+                let z_road = 0.15 / (8.0 - 5.5 * t_road);
+                // Perspective road motion accelerates smoothly from -16 to -56 px/frame
+                let mv_road_y = -(16.0 + 40.0 * t_road * t_road);
+                let mv_road = [f32_to_f16(0.0), f32_to_f16(mv_road_y)];
+                for x in 0..w {
+                    let off = (y * pitch + x * 4) as usize;
+                    let in_car = (80..176).contains(&x) && (80..150).contains(&y);
+                    // Note: contact shadow y=150..162 intentionally gets `mv_road` (RAGE9 ground-projected shadow)!
+                    let (z, mv) = if in_car {
+                        (0.15 / 5.2, mv0)
+                    } else if y >= 120 {
+                        (z_road, mv_road)
+                    } else {
+                        (0.001, mv0)
+                    };
+                    ds[off..off + 4].copy_from_slice(&z.to_le_bytes());
+                    ms[off..off + 2].copy_from_slice(&mv[0].to_le_bytes());
+                    ms[off + 2..off + 4].copy_from_slice(&mv[1].to_le_bytes());
+                }
+            }
+            up_dep.Unmap(0, None);
+            up_mv.Unmap(0, None);
+        }
+
+        let ctx = super::Context::make([w, h], DXGI_FORMAT_R8G8B8A8_UNORM, [w, h]).expect("mvfg Context::make");
+        let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.unwrap();
+        let copy_tex = |src: &ID3D12Resource, dst: &ID3D12Resource, fmt: DXGI_FORMAT| unsafe {
+            let mut s = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(src.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: fmt, Width: w, Height: h, Depth: 1, RowPitch: pitch },
+                    },
+                },
+            };
+            let mut d = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(dst.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&d, 0, 0, 0, &s, None);
+            ManuallyDrop::drop(&mut s.pResource);
+            ManuallyDrop::drop(&mut d.pResource);
+        };
+
+        unsafe {
+            list.ResourceBarrier(&[
+                super::transition(&pic, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                super::transition(&dep, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                super::transition(&mvt, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            copy_tex(&up_pic_a, &pic, DXGI_FORMAT_R8G8B8A8_UNORM);
+            copy_tex(&up_dep, &dep, DXGI_FORMAT_R32_FLOAT);
+            copy_tex(&up_mv, &mvt, DXGI_FORMAT_R16G16_FLOAT);
+            list.ResourceBarrier(&[
+                super::transition(&pic, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                super::transition(&dep, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                super::transition(&mvt, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ]);
+            let outputs = [out_tex.clone()];
+            let frame0 = super::Frame {
+                depth: &dep,
+                vectors: &mvt,
+                picture: &pic,
+                outputs: &outputs,
+                size: [w, h],
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                render: [w, h],
+                vectors_scale: [1.0, 1.0],
+                planes: [10000.0, 0.15],
+                depth_inverted: true,
+                reset: true,
+            };
+            let _ = ctx.generate(&list, &frame0).expect("mvfg frame 0");
+            list.ResourceBarrier(&[super::transition(&pic, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            copy_tex(&up_pic_b, &pic, DXGI_FORMAT_R8G8B8A8_UNORM);
+            list.ResourceBarrier(&[super::transition(&pic, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            let frame1 = super::Frame { reset: false, ..frame0 };
+            let _ = ctx.generate(&list, &frame1).expect("mvfg frame 1");
+            list.ResourceBarrier(&[super::transition(&out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let mut s = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(out_tex.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let mut d = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(rb_out.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: w, Height: h, Depth: 1, RowPitch: pitch },
+                    },
+                },
+            };
+            list.CopyTextureRegion(&d, 0, 0, 0, &s, None);
+            ManuallyDrop::drop(&mut s.pResource);
+            ManuallyDrop::drop(&mut d.pResource);
+            list.Close().unwrap();
+            let cl: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cl)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            device.GetDeviceRemovedReason().unwrap();
+
+            let mut p_out = std::ptr::null_mut();
+            rb_out.Map(0, None, Some(&mut p_out)).unwrap();
+            let out = std::slice::from_raw_parts(p_out.cast::<u8>(), buf_bytes as usize);
+            let px = |x: u32, y: u32| -> u8 { out[(y * pitch + x * 4) as usize] };
+
+            // 1) Open perspective road across the bottom inB seam (x=210, y=210..248):
+            //    Must fade smoothly with NO sharp 1-pixel step (old code jumped +28 luma in 1 px!).
+            let mut max_persp_step = 0i32;
+            for y in 210..248 {
+                let step = (i32::from(px(210, y)) - i32::from(px(210, y + 1))).abs();
+                max_persp_step = max_persp_step.max(step);
+            }
+            // 2) Sunlit road + white stripe behind car where hole==true && inB==true (y=164..186):
+            //    qA lands on the fast-MV dark underbody shadow (y=150..162) — must NOT drag black blotch down!
+            let mut min_stripe_in_hole = 255u8;
+            let mut min_road_in_hole = 255u8;
+            for y in 164..188 {
+                min_stripe_in_hole = min_stripe_in_hole.min(px(128, y));
+                min_road_in_hole = min_road_in_hole.min(px(100, y));
+            }
+            // 3) Contact shadow right under bumper (y=152..160) must stay dark with NO white horizontal tear!
+            let mut max_shadow_tear = 0u8;
+            for y in 152..160 {
+                max_shadow_tear = max_shadow_tear.max(px(128, y));
+            }
+            rb_out.Unmap(0, None);
+            println!(
+                "MVFG PERSP GPU: max_persp_step={max_persp_step}, min_stripe_in_hole={min_stripe_in_hole}, min_road_in_hole={min_road_in_hole}, max_shadow_tear={max_shadow_tear}"
+            );
+            assert!(
+                max_persp_step <= 4,
+                "sharp horizontal perspective seam across bottom inB boundary (step={max_persp_step})"
+            );
+            assert!(
+                min_stripe_in_hole >= 210,
+                "fast-MV underbody shadow dragged black blotch onto white stripe behind bumper (min={min_stripe_in_hole})"
+            );
+            assert!(
+                min_road_in_hole >= 120,
+                "fast-MV underbody shadow dragged black blotch onto road behind bumper (min={min_road_in_hole})"
+            );
+            assert!(
+                max_shadow_tear <= 45,
+                "bright white horizontal tear cut through contact shadow under bumper (max={max_shadow_tear})"
+            );
+        }
+    }
 }

@@ -94,6 +94,8 @@ pub enum Target {
     PanelSide,
     /// Built-in optical color filter preset (`0` = Off, `5` = Natural, `8` = Next-Gen, `1..4,6..7` = cinematic).
     ColorFilter,
+    /// RAGE9 timecycle warm yellow-green tint share (`0.0..=1.0`, default `1.0` = untouched).
+    YellowFilter,
     /// Blend intensity for the active color filter (`0.25..=1.0`, default `1.0`).
     FilterStrength,
     /// Additional linear black-floor de-wash strength (`0.0..=1.0`, default `0.0`).
@@ -136,6 +138,7 @@ impl Target {
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::PanelSide => Some("right"),
             Target::ColorFilter => Some("Next-Gen"),
+            Target::YellowFilter => Some("60%"),
             Target::FilterStrength => Some("100%"),
             Target::FilterBlackLevel | Target::FilterVibrance | Target::FilterContrast => Some("0%"),
             Target::FilterSharpen => Some("off"),
@@ -171,6 +174,7 @@ impl Target {
             | Target::PanelScale
             | Target::PanelSide
             | Target::ColorFilter
+            | Target::YellowFilter
             | Target::FilterStrength
             | Target::FilterBlackLevel
             | Target::FilterVibrance
@@ -444,6 +448,30 @@ const DENSITY_SCALE: &[Choice] = &[
     c("100%", 1.0),
     c("125%", 1.25),
     c("150%", 1.50),
+];
+
+const YELLOW_FILTER_SCALE: &[Choice] = &[
+    c("0%", 0.00),
+    c("5%", 0.05),
+    c("10%", 0.10),
+    c("15%", 0.15),
+    c("20%", 0.20),
+    c("25%", 0.25),
+    c("30%", 0.30),
+    c("35%", 0.35),
+    c("40%", 0.40),
+    c("45%", 0.45),
+    c("50%", 0.50),
+    c("55%", 0.55),
+    c("60%", 0.60),
+    c("65%", 0.65),
+    c("70%", 0.70),
+    c("75%", 0.75),
+    c("80%", 0.80),
+    c("85%", 0.85),
+    c("90%", 0.90),
+    c("95%", 0.95),
+    c("100%", 1.00),
 ];
 
 const fn field(at: usize, kind: Kind) -> Target {
@@ -831,6 +859,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_COLOR_FILTER"),
+    },
+    Setting {
+        key: "yellow_filter",
+        page: Page::Picture,
+        label: "Yellow filter",
+        about: "How much of the game's warm yellow-green timecycle tint stays (default: 60%; 0%: removed at source, 100%: vanilla).",
+        target: Target::YellowFilter,
+        choices: YELLOW_FILTER_SCALE,
+        when: When::Now,
+        env: Some("LARP_YELLOW_FILTER"),
     },
     Setting {
         key: "color_filter_strength",

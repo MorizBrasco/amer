@@ -169,6 +169,32 @@ impl Programs {
         compute.chain(graphics).take(preload).collect()
     }
 
+    /// Fallback compute-only preload list when `drawn.bin` is empty (first launch after cache reset),
+    /// deduplicated by compute hash and bounded to `cap` pipelines so `pc-ahead` warms critical sync-waited
+    /// compute passes in the background without filling the PSO cache cap.
+    pub(crate) fn fallback_compute_from(all: impl IntoIterator<Item = Pipeline>, cap: usize) -> Vec<Wanted> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for of in all {
+            if let Some(hash) = of.compute
+                && seen.insert(hash)
+            {
+                out.push((of, false));
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn fallback_compute(lists: &[std::path::PathBuf], cap: usize) -> Vec<Wanted> {
+        Self::fallback_compute_from(
+            lists.iter().flat_map(|list| created::pipelines(list).unwrap_or_default()),
+            cap,
+        )
+    }
+
     /// Makes what was drawn with in earlier runs, prioritizing compute pipelines first and leaving room for what is new.
     /// (Behind what a draw waits for.) Returns those that have to wait for one of Fidelity's programs: [`Self::later`].
     pub(crate) fn ahead<'a>(&self, before: &'a [Wanted]) -> Vec<&'a Wanted> {
@@ -433,5 +459,15 @@ mod tests {
         // Respects strict cap when compute count exceeds preload limit.
         let tiny = Programs::select_preload(&before, 1);
         assert_eq!(tiny[0].0.compute, Some(10));
+    }
+
+    #[test]
+    fn fallback_compute_deduplicates_skips_graphics_and_respects_cap() {
+        let comp = |h: u64| Pipeline { compute: Some(h), vertex: None, mesh: None, pixel: None, graphics: None };
+        let gfx = |h: u64| Pipeline { compute: None, vertex: Some(h), mesh: None, pixel: Some(h), graphics: None };
+        let all = vec![gfx(1), comp(10), gfx(2), comp(10), comp(20), comp(30)];
+        let picked = Programs::fallback_compute_from(all, 2);
+        let hashes: Vec<Option<u64>> = picked.iter().map(|(p, quad)| (!quad).then_some(p.compute).flatten()).collect();
+        assert_eq!(hashes, vec![Some(10), Some(20)]);
     }
 }

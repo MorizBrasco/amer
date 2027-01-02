@@ -165,7 +165,7 @@ pub fn surface_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMA
 pub fn resource(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> Resource {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
     use windows::Win32::Graphics::Dxgi::Common::*;
     // SAFETY: a live resource.
@@ -174,9 +174,12 @@ pub fn resource(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, 
     const DEPTH_TARGET: u32 = 1 << 2;
     const STENCIL_TARGET: u32 = 1 << 5;
     const UAV: u32 = 1 << 1;
+    let is_depth = desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
     let mut usage = match desc.Format {
         DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_D32_FLOAT => DEPTH_TARGET,
         DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DEPTH_TARGET | STENCIL_TARGET,
+        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_R24G8_TYPELESS if is_depth => DEPTH_TARGET | STENCIL_TARGET,
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R16_TYPELESS if is_depth => DEPTH_TARGET,
         _ => 0,
     };
     if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {

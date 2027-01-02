@@ -151,8 +151,13 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     let own = program::own().ok_or("this is not the game's own PC program")?;
     BASE.store(base, Relaxed);
     let explicit_budget = game.stream_budget.filter(|&b| b > 0);
+    let card_target = small_card(crate::render::card_memory());
     let asked = streamed::Asked {
-        target: explicit_budget.or_else(|| small_card(crate::render::card_memory())),
+        target: match (explicit_budget, card_target) {
+            (Some(e), Some(c)) => Some(e.min(c)),
+            (Some(e), None) => Some(e),
+            (None, c) => c,
+        },
         explicit_budget,
         awaited: reads::into,
     };

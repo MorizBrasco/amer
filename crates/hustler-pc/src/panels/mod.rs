@@ -270,6 +270,7 @@ fn leaves() -> Vec<Leaf> {
         "frame_rate",
         "vsync",
         "color_filter",
+        "yellow_filter",
         "color_filter_strength",
         "filter_black_level",
         "filter_vibrance",

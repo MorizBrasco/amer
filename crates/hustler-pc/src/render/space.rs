@@ -122,6 +122,8 @@ struct Heap {
     /// Kept: its mapping is where the processor writes.
     _whole: ID3D12Resource,
     cpu: usize,
+    /// True only for cold-spilled system RAM (`D3D12_MEMORY_POOL_L0`) heaps, tracked separately from VRAM `counts.heaps`.
+    l0: bool,
 }
 
 /// A heap by its number.
@@ -133,6 +135,9 @@ struct Tiles {
     /// Segregated pool class (`true` for streamed pool addresses, `false` for static/engine addresses)
     /// so permanent static buffers never pin ephemeral streamed heaps.
     streamed: bool,
+    /// True when this heap resides in system RAM (`D3D12_MEMORY_POOL_L0`) for cold streamed buffer spilling.
+    /// Strictly segregated into `Backing::l0_free` so brand-new allocations never land in `L0`.
+    l0: bool,
     /// True while cold compaction is draining this heap (excluded from `Backing::free`).
     draining: bool,
     /// Bitmask of tiles currently waiting in `Backing::retiring` after being relocated elsewhere.
@@ -146,11 +151,16 @@ struct Tiles {
 
 impl Tiles {
     fn whole(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, streamed: false, draining: false, retiring_mask: 0, granules: Vec::new(), shows: Vec::new() }
+        Tiles { heap: Some(heap), used: 0, streamed: false, l0: false, draining: false, retiring_mask: 0, granules: Vec::new(), shows: Vec::new() }
     }
     fn dealt(heap: Heap, heap_bytes: u64, streamed: bool) -> Tiles {
         let count = (heap_bytes / GRANULE) as usize;
-        Tiles { heap: Some(heap), used: 0, streamed, draining: false, retiring_mask: 0, granules: vec![None; count], shows: vec![Vec::new(); count] }
+        Tiles { heap: Some(heap), used: 0, streamed, l0: false, draining: false, retiring_mask: 0, granules: vec![None; count], shows: vec![Vec::new(); count] }
+    }
+    fn dealt_l0(heap: Heap, heap_bytes: u64) -> Tiles {
+        debug_assert!(heap.l0);
+        let count = (heap_bytes / GRANULE) as usize;
+        Tiles { heap: Some(heap), used: 0, streamed: true, l0: true, draining: false, retiring_mask: 0, granules: vec![None; count], shows: vec![Vec::new(); count] }
     }
     fn there(&self) -> &Heap {
         self.heap.as_ref().expect("a heap something lies in is there")
@@ -339,6 +349,8 @@ struct Backing {
     shown: HashMap<Place, (u32, u32)>,
     /// Tiles with nothing in them: packed fullest-heap-first, segregated by class `[static, streamed]`.
     free: [TilePool; 2],
+    /// Free tiles inside cold-spill system RAM (`L0`) heaps — strictly isolated from VRAM `free[0..2]`.
+    l0_free: TilePool,
     /// Where each granule's memory lies.
     places: HashMap<u64, (u32, u32)>,
     /// How many hold each granule that somebody holds.
@@ -498,6 +510,10 @@ pub(crate) struct Counts {
     pub(crate) heaps: AtomicU64,
     pub(crate) heaps_most: AtomicU64,
     pub(crate) heaps_gone: AtomicU64,
+    /// Bytes in cold-spill system RAM (`L0`) heaps now, peak, and released.
+    pub(crate) l0_heaps: AtomicU64,
+    pub(crate) l0_heaps_most: AtomicU64,
+    pub(crate) l0_heaps_gone: AtomicU64,
     /// Heaps made ahead, and by whoever needed one at once.
     pub(crate) ahead: AtomicU64,
     pub(crate) at_once: AtomicU64,
@@ -732,6 +748,7 @@ impl Space {
                 gone: VecDeque::new(),
                 shown: HashMap::new(),
                 free: [TilePool::new(tiles_per_heap), TilePool::new(tiles_per_heap)],
+                l0_free: TilePool::new(tiles_per_heap),
                 places: HashMap::new(),
                 held: HashMap::new(),
                 meant: HashMap::new(),
@@ -1487,17 +1504,25 @@ impl Space {
                 self.copied_granules.store(b.copied.len(), Release);
                 let in_turns = b.turns.leaves(g);
                 if !in_turns {
-                    let (cls, empty_now, draining) = {
+                    let (cls, is_l0, empty_now, draining) = {
                         let heap = &mut b.heaps[tile.0 as usize];
                         heap.granules[tile.1 as usize] = None;
                         heap.used -= 1;
-                        (usize::from(heap.streamed), heap.used == 0, heap.draining)
+                        (usize::from(heap.streamed), heap.l0, heap.used == 0, heap.draining)
                     };
                     if empty_now {
-                        b.empty.push_back((now, tile.0, Instant::now()));
+                        if is_l0 {
+                            b.empty.push_front((now, tile.0, Instant::now()));
+                        } else {
+                            b.empty.push_back((now, tile.0, Instant::now()));
+                        }
                     }
                     if !draining {
-                        b.free[cls].insert(tile);
+                        if is_l0 {
+                            b.l0_free.insert(tile);
+                        } else {
+                            b.free[cls].insert(tile);
+                        }
                     }
                 }
                 // Its old place in the window still shows the tile until the address is used again: nothing reads there.
@@ -1608,8 +1633,34 @@ impl Space {
     }
 
     fn let_heaps_go(&self, gone: Vec<Heap>) {
-        self.counts.heaps.fetch_sub(self.heap_bytes * gone.len() as u64, Relaxed);
-        self.counts.heaps_gone.fetch_add(gone.len() as u64, Relaxed);
+        let mut vram = 0u64;
+        let mut l0 = 0u64;
+        for h in &gone {
+            if h.l0 {
+                l0 += 1;
+            } else {
+                vram += 1;
+            }
+        }
+        if vram > 0 {
+            self.counts.heaps.fetch_sub(self.heap_bytes * vram, Relaxed);
+            self.counts.heaps_gone.fetch_add(vram, Relaxed);
+        }
+        if l0 > 0 {
+            self.counts.l0_heaps.fetch_sub(self.heap_bytes * l0, Relaxed);
+            self.counts.l0_heaps_gone.fetch_add(l0, Relaxed);
+        }
+    }
+
+    /// Registers a cold-spill `L0` heap exclusively into `b.l0_free` (never `b.free[0..2]`).
+    fn deal_l0(&self, b: &mut Backing, heap: Heap) -> u32 {
+        let n = b.vacant.pop_first().unwrap_or(b.heaps.len() as u32);
+        match b.heaps.get_mut(n as usize) {
+            Some(t) => *t = Tiles::dealt_l0(heap, self.heap_bytes),
+            None => b.heaps.push(Tiles::dealt_l0(heap, self.heap_bytes)),
+        }
+        b.l0_free.deal_heap(n);
+        n
     }
 
     /// The granules of a heap are there for whoever needs some.
@@ -1630,14 +1681,19 @@ impl Space {
         let (mut going, mut spared) = (Vec::new(), Vec::new());
         let worker_on = self.worker.load(Acquire);
         while let Some(&(since, n, at)) = b.empty.front() {
-            let draining = b.heaps.get(n as usize).is_some_and(|t| t.draining);
-            if !draining && since + self.kept_frames > now && !card::is_done_with(at) {
+            let (draining, is_l0) = b.heaps.get(n as usize).map_or((false, false), |t| (t.draining, t.l0));
+            if !draining && !is_l0 && since + self.kept_frames > now && !card::is_done_with(at) {
                 break;
             }
             b.empty.pop_front();
             let idle = |t: &Tiles| t.used == 0 && t.heap.is_some() && !t.shows.is_empty();
             // (Used again since: if it ran empty again, that is written down behind this one.)
             if !idle(&b.heaps[n as usize]) || b.empty.iter().any(|e| e.1 == n) {
+                continue;
+            }
+            if is_l0 {
+                // Empty `L0` spill heaps are never held as VRAM spares and never enter `b.free[0..2]`.
+                going.extend(self.nothing_leads_to(b, n));
                 continue;
             }
             let streamed = b.heaps[n as usize].streamed;
@@ -1666,7 +1722,7 @@ impl Space {
             } else {
                 self.spare_heaps
             };
-            if b.heaps.iter().filter(|t| idle(t) && !t.draining && t.streamed == streamed).count() <= spare_for {
+            if b.heaps.iter().filter(|t| idle(t) && !t.draining && !t.l0 && t.streamed == streamed).count() <= spare_for {
                 spared.push((now, n, Instant::now()));
                 continue;
             }
@@ -1683,8 +1739,13 @@ impl Space {
     fn nothing_leads_to(&self, b: &mut Backing, n: u32) -> Option<Heap> {
         let tiles = &mut b.heaps[n as usize];
         let cls = usize::from(tiles.streamed);
+        let is_l0 = tiles.l0;
         let heap = tiles.heap.take()?;
-        b.free[cls].drop_heap(n);
+        if is_l0 {
+            b.l0_free.drop_heap(n);
+        } else {
+            b.free[cls].drop_heap(n);
+        }
         let mut places: Vec<Place> = Vec::new();
         for (t, shows) in std::mem::take(&mut tiles.shows).into_iter().enumerate() {
             places.extend(shows.into_iter().filter(|p| b.shown.get(p) == Some(&(n, t as u32)) && b.shown.remove(p).is_some()));
@@ -1743,6 +1804,7 @@ impl Space {
                     }
                     // (The fullest partially-used heaps first: sparse and empty heaps behind them drain completely.)
                     let tile = b.free[cls].pop_fullest().ok_or("no tile")?;
+                    debug_assert!(!b.heaps[tile.0 as usize].l0, "new allocations must never land in L0 spill pool");
                     b.heaps[tile.0 as usize].used += 1;
                     b.heaps[tile.0 as usize].granules[tile.1 as usize] = Some(g);
                     b.places.insert(g, tile);
@@ -2018,7 +2080,38 @@ impl Space {
             whole.Map(0, None, Some(&mut cpu)).map_err(err("a heap's mapping"))?;
             let now = self.counts.heaps.fetch_add(bytes, Relaxed) + bytes;
             self.counts.heaps_most.fetch_max(now, Relaxed);
-            Ok(Heap { heap, _whole: whole, cpu: cpu as usize })
+            Ok(Heap { heap, _whole: whole, cpu: cpu as usize, l0: false })
+        }
+    }
+
+    /// Allocates a cold-spill system RAM (`MEMORY_POOL_L0`, `WRITE_BACK`) heap outside VRAM `counts.heaps`.
+    fn heap_l0_spill(&self, bytes: u64) -> Result<Heap, String> {
+        let properties = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: bytes,
+            Properties: properties,
+            Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+        };
+        let (mut heap, mut whole): (Option<ID3D12Heap>, Option<ID3D12Resource>) = (None, None);
+        // SAFETY: plain creations on live device; mapped for the lifetime of `Heap`.
+        unsafe {
+            self.device.CreateHeap(&desc, &mut heap).map_err(err("an L0 spill heap"))?;
+            let heap = heap.ok_or("no L0 spill heap")?;
+            self.device
+                .CreatePlacedResource(&heap, 0, &buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut whole)
+                .map_err(err("an L0 spill heap's buffer"))?;
+            let whole = whole.ok_or("no buffer over the L0 spill heap")?;
+            let mut cpu = std::ptr::null_mut();
+            whole.Map(0, None, Some(&mut cpu)).map_err(err("an L0 spill heap's mapping"))?;
+            let now = self.counts.l0_heaps.fetch_add(bytes, Relaxed) + bytes;
+            self.counts.l0_heaps_most.fetch_max(now, Relaxed);
+            Ok(Heap { heap, _whole: whole, cpu: cpu as usize, l0: true })
         }
     }
 
@@ -2105,7 +2198,7 @@ impl Space {
         let mib = |v: &AtomicU64| v.load(Relaxed) >> 20;
         let (for_good, (dealt, empty, half)) = {
             let b = self.lock();
-            let of = b.heaps.iter().filter(|t| t.heap.is_some() && !t.shows.is_empty());
+            let of = b.heaps.iter().filter(|t| t.heap.is_some() && !t.shows.is_empty() && !t.l0);
             let heaps = of.fold((0, 0, 0), |(n, empty, half), t| {
                 let used = u64::from(t.used) * GRANULE;
                 (n + (self.heap_bytes >> 20), empty + u64::from(used == 0), half + u64::from(used != 0 && used < self.heap_bytes / 2))

@@ -159,6 +159,7 @@ fn code_rules_with(
     CODE.iter()
         .filter(matches)
         .chain(sun)
+        .chain(TILES_OUTSIDE.iter().filter(matches))
         .filter(|r| r.every_host || super::host_uses_wave32())
 }
 
@@ -959,6 +960,234 @@ pub(super) fn water_ray_view(
 const RT_PROCEDURAL_TAG: u64 = 44;
 const RT_COMMITTED_GUARD_TAG: u64 = 46;
 
+// Adapted from SavageCore/EngineHook `enginehook-shader-tuning` (`one-level`, GPL-3.0-or-later).
+// The two fog-composite compute shaders sample three single-mip 2D fog textures
+// (scene depth at fog res, rebuilt fog color and cover) 14 times each (42 total) with
+// implicit LOD (`image_sample`), forcing compute quad-derivative emulation (`sampleGrad` +
+// 3x `quadReadLaneAt` + 2x `fsub`) and 2 prologue wave barriers for zero visual effect
+// because all three textures have only mip level 0.
+const ONE_LEVEL_FOG_SHADERS: &[u64] = &[
+    0x5772_4872_8544_d74b,
+    0xe9f0_44cc_2135_ac16,
+];
+// (root table slot, dword in the table) for the three 1-mip fog views (`t2`/`t3`/`t4, space2`).
+const ONE_LEVEL_FOG_VIEWS: &[(u8, u32)] = &[
+    (1, 2 * 8),
+    (1, 3 * 8),
+    (1, 4 * 8),
+];
+
+pub(super) fn one_level_fog_shader(hash: u64) -> bool {
+    ONE_LEVEL_FOG_SHADERS.contains(&hash)
+}
+
+pub(super) fn one_level_fog_sample(hash: u64, place: Option<(u8, u32)>) -> bool {
+    one_level_fog_shader(hash) && place.is_some_and(|p| ONE_LEVEL_FOG_VIEWS.contains(&p))
+}
+
+fn feed_one_level_fog(f: &mut Feed, hash: u64) -> bool {
+    if !one_level_fog_shader(hash) {
+        return false;
+    }
+    f.u64(15);
+    for &(slot, dword) in ONE_LEVEL_FOG_VIEWS {
+        f.u8(slot);
+        f.u32(dword);
+    }
+    true
+}
+
+// Adapted from SavageCore/EngineHook `enginehook-shader-tuning` (`one-texel`, GPL-3.0-or-later).
+// FinalGather_0_1_1_0 (2dc364df5d3278b8) and FinalGather_1_1_1_0 (940c2635dc1312f4) read the
+// pixel's own depth at `first` (dominator) and then re-read the same depth SRV at the scaled
+// full-res coordinate at `second`. When running at full resolution the two coordinates match,
+// so each lane compares `(x, y) == (x0, y0)` and skips the redundant `textureLoad`.
+const ONE_TEXEL_DEPTH_LOADS: &[(u64, usize, usize)] = &[
+    (0x2dc3_64df_5d32_78b8, 0x00110, 0x002d4),
+    (0x940c_2635_dc13_12f4, 0x00148, 0x002f4),
+];
+
+pub(super) fn one_texel_depth_first(hash: u64, offset: usize) -> bool {
+    ONE_TEXEL_DEPTH_LOADS.iter().any(|&(h, first, _)| h == hash && first == offset)
+}
+
+pub(super) fn one_texel_depth_second(hash: u64, offset: usize) -> bool {
+    ONE_TEXEL_DEPTH_LOADS.iter().any(|&(h, _, second)| h == hash && second == offset)
+}
+
+fn feed_one_texel_depth(f: &mut Feed, hash: u64) -> bool {
+    let Some(&(_, first, second)) = ONE_TEXEL_DEPTH_LOADS.iter().find(|&&(h, _, _)| h == hash) else {
+        return false;
+    };
+    f.u64(16);
+    f.usize(first);
+    f.usize(second);
+    true
+}
+
+// Adapted from SavageCore/EngineHook `enginehook-shader-tuning/src/corrections/`
+// (`lamp-filter`, `tiles-outside`, GPL-3.0-or-later).
+// Note: `tile-edges` (`559d9f0184e15fe3`, RT-HOST RayQuery) is intentionally excluded because
+// NVIDIA `nvgpucomp64.dll` (`617.42`) hits `0xC0000005` during `CreateComputePipelineState` on
+// any modified DXIL of that shader.
+//
+// 1) `lamp-filter` (`b1eb5db361c10621`, `c07823591d4c66c0`): widest local-lamp shadow blur sums
+//    9 lanes (own + 8 neighbours at ±2) without dividing by 9 before `sqrt` & 6-bit packing,
+//    overflowing into the top 2 history bits. Multiply the final 9-tap sum by `1.0 / 9.0`.
+const LAMP_FILTER_NINTH: &[(u64, usize)] = &[
+    (0xb1eb_5db3_61c1_0621, 0x02418),
+    (0xc078_2359_1d4c_66c0, 0x023e0),
+];
+
+pub(super) fn lamp_filter_ninth(hash: u64, offset: usize) -> bool {
+    LAMP_FILTER_NINTH.iter().any(|&(h, at)| h == hash && at == offset)
+}
+
+fn feed_lamp_filter_ninth(f: &mut Feed, hash: u64) -> bool {
+    let Some(&(_, at)) = LAMP_FILTER_NINTH.iter().find(|&&(h, _)| h == hash) else {
+        return false;
+    };
+    f.u64(17);
+    f.usize(at);
+    true
+}
+
+// 2) `tiles-outside`: sun-shadow tile classification masks EXEC on `tile_in_bounds` before
+//    `s_barrier` and thread-0 LDS clear/reduction. If thread 0 falls outside the screen width,
+//    LDS is never cleared or summed for up to 1,023 valid tiles. NOPing the early mask/branch
+//    keeps thread 0 active; out-of-bounds lanes already hold tile word `0` (`bit 0 == 0`) and
+//    contribute zero to all class counts and lists.
+const TILES_OUTSIDE: &[Code] = &[
+    // eae3498e6553afa8: 00134 v_cmpx_eq_u32 exec, -1, v3; 00138 s_cbranch_execz label_1240
+    Code { len: 4864, fnv: 0x42c4_d6d2_d42c_eca5, from: 0x00134, to: 0x0013c, words: &[], every_host: true },
+    // 67353810417f6c19: 00134 v_cmpx_eq_u32 exec, -1, v3; 00138 s_cbranch_execz label_1230
+    Code { len: 4800, fnv: 0xf674_d57a_15df_1e2c, from: 0x00134, to: 0x0013c, words: &[], every_host: true },
+    // b8f3f7979d6bbc50: 00130 v_cmpx_eq_u32 exec, -1, v5; 00134 s_cbranch_execz label_1110
+    Code { len: 4544, fnv: 0xd906_e19b_df67_973c, from: 0x00130, to: 0x00138, words: &[], every_host: true },
+    // 4e9b58cc637d9272: 00130 v_cmpx_eq_u32 exec, -1, v5; 00134 s_cbranch_execz label_1100
+    Code { len: 4544, fnv: 0x4fdb_e2f0_c8d3_ea21, from: 0x00130, to: 0x00138, words: &[], every_host: true },
+];
+
+// Stage 5B visual corrections adapted from SavageCore/EngineHook
+// `enginehook-shader-tuning/src/corrections/` (`skin-tiles`, `untraced-rays`, GPL-3.0-or-later).
+//
+// 3) `skin-tiles` (2 PS + 3 CS): skin subsurface scattering maps UV to the 16x16 shadow-tile
+//    grid by multiplying by `float(ceil(dim / 16))` from CB offsets 20/24 instead of `dim / 16.0`.
+//    At 1080p (`1080 / 16 = 67.5`, `ceil = 68`), the bottom half of the screen shifts downward into
+//    neighbouring shadow tiles. Capture `(view_size.x, view_size.y)` from the entry-block
+//    `s_buffer_load_dwordx4` at offset `0x44` and replace the two `v_cvt_f32_u32` tile-count
+//    conversions with `view_size.{x,y} * (1.0 / 16.0)`.
+//    Tuple: (hash, view_size_load_offset, cvt_x_offset, cvt_y_offset).
+const SKIN_TILES: &[(u64, usize, usize, usize)] = &[
+    (0x3fda_1840_1a28_1695, 0x000dc, 0x0166c, 0x01604), // PS (+ Quad)
+    (0xe070_816c_3b88_9df0, 0x000dc, 0x0166c, 0x01604), // PS (+ Quad)
+    (0xeb05_09de_8210_a2ee, 0x00054, 0x014d8, 0x014fc), // CS
+    (0x7146_7c35_bb72_1a24, 0x00058, 0x014c0, 0x014e4), // CS
+    (0x0606_143b_82b9_8517, 0x00058, 0x014c0, 0x014e4), // CS
+];
+
+pub(super) fn skin_tiles_view_load(hash: u64, offset: usize) -> bool {
+    SKIN_TILES.iter().any(|&(h, load_off, _, _)| h == hash && load_off == offset)
+}
+
+/// Returns `Some(0)` for X tile count, `Some(1)` for Y tile count.
+pub(super) fn skin_tiles_cvt(hash: u64, offset: usize) -> Option<u8> {
+    SKIN_TILES.iter().find_map(|&(h, _, cx, cy)| {
+        if h != hash {
+            None
+        } else if offset == cx {
+            Some(0)
+        } else if offset == cy {
+            Some(1)
+        } else {
+            None
+        }
+    })
+}
+
+fn feed_skin_tiles(f: &mut Feed, hash: u64) -> bool {
+    let Some(&(_, load_off, cx, cy)) = SKIN_TILES.iter().find(|&&(h, _, _, _)| h == hash) else {
+        return false;
+    };
+    f.u64(18);
+    f.usize(load_off);
+    f.usize(cx);
+    f.usize(cy);
+    true
+}
+
+// 4) `untraced-rays` (11 CS): reflection upscales, temporal resolves, and water blur check
+//    `ray != 0xFFFFFFFF` before reading the ray color texel but omit bit 29 (`NOT_TRACED`,
+//    `0x2000_0000`), causing untraced pixels to read stale radiance from earlier frames (white/cyan
+//    streaks on moving objects, glass, and water). Require `(ray & 0x2000_0000) == 0` at each
+//    shader's unguarded `v_cmpx_ne_u32 exec, -1, vRay`.
+const UNTRACED_RAYS: &[(u64, usize)] = &[
+    (0x5bd8_c98d_531f_1ffb, 0x01170),
+    (0xc2e7_9432_ea3a_a5fe, 0x034cc),
+    (0xb1ef_93ea_4cf2_4e66, 0x01328),
+    (0xc6e2_5bcb_f786_246b, 0x0369c),
+    (0xefa0_8e9c_39dd_660b, 0x01394),
+    (0x70b2_05a9_bd63_b9f0, 0x01254),
+    (0xcdaa_46da_629c_a631, 0x00268),
+    (0x1069_ceb5_74bc_92ca, 0x003d4),
+    (0x3499_2f2b_65a7_89a5, 0x00350),
+    (0x441c_0b39_40dd_fa2d, 0x003cc),
+    (0xa1e3_9804_6e06_4c21, 0x00398),
+];
+
+pub(super) fn untraced_ray_check(hash: u64, offset: usize) -> bool {
+    UNTRACED_RAYS.iter().any(|&(h, at)| h == hash && at == offset)
+}
+
+fn feed_untraced_rays(f: &mut Feed, hash: u64) -> bool {
+    let Some(&(_, at)) = UNTRACED_RAYS.iter().find(|&&(h, _)| h == hash) else {
+        return false;
+    };
+    f.u64(24);
+    f.usize(at);
+    true
+}
+
+// Stage 5C visual correction adapted from SavageCore/EngineHook
+// `enginehook-shader-tuning/src/corrections/lamp_tiles.rs` (GPL-3.0-or-later).
+//
+// 5) `lamp-tiles` (5 RT local-lamp shadow CS): when a low-variance tile skips atlas allocation and
+//    stores a single scalar light value for all 64 pixels, the title writes only the writing lane's
+//    pixel light (turning mostly-lit tiles dark/flickering). Replace that fallback arm in the
+//    `+256` tile select with `round(saturate(mean) * (half ? 15.0 : 255.0))`, reusing the tile mean
+//    already computed by the variance test and the entry-block half-bit check.
+//    Tuple: (hash, half_cmp_offset, mean_mul_offset, light_select_offset).
+const LAMP_TILES: &[(u64, usize, usize, usize)] = &[
+    (0x96cc_b14e_f981_fd85, 0x0005c, 0x0cb9c, 0x0cdd4),
+    (0x0e64_f14f_ae06_0d04, 0x0005c, 0x0ac0c, 0x0ae44),
+    (0x002e_93a6_cc2a_a355, 0x00064, 0x09cbc, 0x09f40),
+    (0x07c9_3bfb_77fe_cebb, 0x00064, 0x08a38, 0x08cc0),
+    (0xdbdb_f362_9872_7135, 0x00064, 0x11524, 0x117a4),
+];
+
+pub(super) fn lamp_tiles_half(hash: u64, offset: usize) -> bool {
+    LAMP_TILES.iter().any(|&(h, half, _, _)| h == hash && half == offset)
+}
+
+pub(super) fn lamp_tiles_mean(hash: u64, offset: usize) -> bool {
+    LAMP_TILES.iter().any(|&(h, _, mean, _)| h == hash && mean == offset)
+}
+
+pub(super) fn lamp_tiles_select(hash: u64, offset: usize) -> bool {
+    LAMP_TILES.iter().any(|&(h, _, _, sel)| h == hash && sel == offset)
+}
+
+fn feed_lamp_tiles(f: &mut Feed, hash: u64) -> bool {
+    let Some(&(_, half, mean, sel)) = LAMP_TILES.iter().find(|&&(h, _, _, _)| h == hash) else {
+        return false;
+    };
+    f.u64(25);
+    f.usize(half);
+    f.usize(mean);
+    f.usize(sel);
+    true
+}
+
 fn feed_water_fallback(f: &mut Feed, hash: u64) -> bool {
     if hash != WATER_RESOLVE {
         return false;
@@ -1084,6 +1313,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     any |= feed_water_fallback(&mut f, h);
+    any |= feed_one_level_fog(&mut f, h);
+    any |= feed_one_texel_depth(&mut f, h);
+    any |= feed_lamp_filter_ninth(&mut f, h);
+    any |= feed_skin_tiles(&mut f, h);
+    any |= feed_untraced_rays(&mut f, h);
+    any |= feed_lamp_tiles(&mut f, h);
     // (tag 7)
     let sited = super::sites::feed(h, &mut f);
     if sited {

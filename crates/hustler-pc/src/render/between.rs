@@ -243,7 +243,11 @@ struct DynamicBetween {
     mv: Option<([u32; 2], DXGI_FORMAT, [u32; 2], mvfg::Context)>,
     mv_failed: bool,
     retired: VecDeque<Vec<ID3D12Resource>>,
+    retired_fsr: VecDeque<(u8, fsrfg::Context)>,
+    retired_mv: VecDeque<(u8, mvfg::Context)>,
     last_frame: Option<Instant>,
+    /// Previous frame's validated camera view for FSR `earlier_depth` reprojection.
+    last_view: Option<framegen::View>,
 }
 
 impl DynamicBetween {
@@ -254,7 +258,10 @@ impl DynamicBetween {
             mv: None,
             mv_failed: false,
             retired: VecDeque::new(),
+            retired_fsr: VecDeque::new(),
+            retired_mv: VecDeque::new(),
             last_frame: None,
+            last_view: None,
         }
     }
 
@@ -264,6 +271,23 @@ impl DynamicBetween {
         }
         while self.retired.len() > 6 {
             self.retired.pop_front();
+        }
+    }
+
+    /// Retires replaced FG contexts after 6 frames (past all in-flight command lists) so neither
+    /// GPU UAF nor lingering VRAM retention can occur after a live render-resolution change.
+    fn tick_retired_contexts(&mut self) {
+        for (ttl, _) in &mut self.retired_fsr {
+            *ttl = ttl.saturating_sub(1);
+        }
+        while self.retired_fsr.front().is_some_and(|(ttl, _)| *ttl == 0) {
+            self.retired_fsr.pop_front();
+        }
+        for (ttl, _) in &mut self.retired_mv {
+            *ttl = ttl.saturating_sub(1);
+        }
+        while self.retired_mv.front().is_some_and(|(ttl, _)| *ttl == 0) {
+            self.retired_mv.pop_front();
         }
     }
 
@@ -287,14 +311,16 @@ impl DynamicBetween {
         let render = [said.render[0].max(1), said.render[1].max(1)];
         let vectors_at_output = said.motion_size != said.render;
         let flags = fsrfg::flags(said.depth_inverted, said.motion_jittered, vectors_at_output, newest.format);
+        self.tick_retired_contexts();
         let need_new = self
             .fsr
             .as_ref()
-            .is_none_or(|(sz, fmt, r, fl, _)| *sz != newest.size || *fmt != newest.format || r[0] < render[0] || r[1] < render[1] || *fl != flags);
+            .is_none_or(|(sz, fmt, r, fl, _)| *sz != newest.size || *fmt != newest.format || *r != render || *fl != flags);
         if need_new {
-            self.fsr = None;
-            let max_render = [render[0].max(newest.size[0]), render[1].max(newest.size[1])];
-            match fsrfg::Context::make(ffx::Library::Amd, newest.size, newest.format, max_render, flags) {
+            if let Some((_, _, _, _, old_ctx)) = self.fsr.take() {
+                self.retired_fsr.push_back((6, old_ctx));
+            }
+            match fsrfg::Context::make(ffx::Library::Amd, newest.size, newest.format, render, flags) {
                 Ok(ctx) => {
                     tracing::info!(
                         "FSR FG active: provider={} {}x{} render={}x{} vram={} MiB",
@@ -305,7 +331,7 @@ impl DynamicBetween {
                         render[1],
                         ctx.memory >> 20
                     );
-                    self.fsr = Some((newest.size, newest.format, max_render, flags, ctx));
+                    self.fsr = Some((newest.size, newest.format, render, flags, ctx));
                 }
                 Err(why) => {
                     self.fsr_failed = true;
@@ -315,6 +341,13 @@ impl DynamicBetween {
             }
         }
         let Some((_, _, _, _, ctx)) = self.fsr.as_ref() else { return Ok(false) };
+        let reset = said.reset || !newest.follows;
+        let current_view = inputs.view();
+        let to_earlier = match (reset, current_view, self.last_view) {
+            (false, Some(now), Some(earlier)) => Some(now.to_earlier(&earlier)),
+            _ => None,
+        };
+        self.last_view = current_view;
         let [right, up, forward, position] = inputs.camera_axes();
         let depth = inputs.depth();
         let vectors = inputs.motion();
@@ -329,27 +362,36 @@ impl DynamicBetween {
             size: newest.size,
             format: newest.format,
             render,
+            vectors_size: [said.motion_size[0].max(1), said.motion_size[1].max(1)],
             jitter: said.jitter,
             vectors_scale: said.motion_scale,
             planes: said.planes,
             fov: said.fov,
             frame_ms,
-            reset: said.reset || !newest.follows,
+            reset,
             position,
             up,
             right,
             forward,
-            hudless: None,
+            to_earlier,
+            // Keep `hudless: None` by default: `newest.picture` is already HUD-less (`over` & `panes` are composited
+            // after `between.make()`), and passing the exact same `ID3D12Resource` pointer to both `Configure::hudless`
+            // and `Generate::picture` aliases 1 texture into 2 FFX slots (causing intermittent black sky flicker in FSR 3.1.6).
+            // Opt-in debug toggle via `LARP_FSR_FG_HUDLESS_SELF=1`.
+            hudless: std::env::var("LARP_FSR_FG_HUDLESS_SELF")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+                .then_some(newest.picture),
         };
         // SAFETY: textures rest in COMMON and are returned to COMMON before returning.
-        // Output uses Enhanced Barriers to match `screen.rs::finish` in the same command list.
+        // AMD FidelityFX transitions resources with legacy barriers internally, so bracket all
+        // textures passed to it with legacy transitions from/to COMMON (matches Darner `fsr_generated.rs`).
         let res = unsafe {
             framegen::turn(list, newest.picture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             framegen::turn(list, depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             framegen::turn(list, vectors, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            turn_outputs_enhanced(list, &into[..1], true);
+            framegen::turn(list, output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             let r = ctx.generate(&list_base, &f);
-            turn_outputs_enhanced(list, &into[..1], false);
+            framegen::turn(list, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
             framegen::turn(list, vectors, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
             framegen::turn(list, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
             framegen::turn(list, newest.picture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
@@ -375,14 +417,16 @@ impl DynamicBetween {
         }
         let said = inputs.said;
         let render = [said.render[0].max(1), said.render[1].max(1)];
+        self.tick_retired_contexts();
         let need_new = self
             .mv
             .as_ref()
-            .is_none_or(|(sz, fmt, r, _)| *sz != newest.size || *fmt != newest.format || r[0] < render[0] || r[1] < render[1]);
+            .is_none_or(|(sz, fmt, r, _)| *sz != newest.size || *fmt != newest.format || *r != render);
         if need_new {
-            self.mv = None;
-            let max_render = [render[0].max(newest.size[0]), render[1].max(newest.size[1])];
-            match mvfg::Context::make(newest.size, newest.format, max_render) {
+            if let Some((_, _, _, old_ctx)) = self.mv.take() {
+                self.retired_mv.push_back((6, old_ctx));
+            }
+            match mvfg::Context::make(newest.size, newest.format, render) {
                 Ok(ctx) => {
                     tracing::info!(
                         "MVFG active: {}x{} render={}x{} vram={} MiB",
@@ -392,7 +436,7 @@ impl DynamicBetween {
                         render[1],
                         ctx.memory >> 20
                     );
-                    self.mv = Some((newest.size, newest.format, max_render, ctx));
+                    self.mv = Some((newest.size, newest.format, render, ctx));
                 }
                 Err(why) => {
                     self.mv_failed = true;
@@ -468,8 +512,14 @@ impl Between for DynamicBetween {
         unsafe {
             match id {
                 2 => self.make_fsr(list, newest, into, inputs, frame_ms),
-                4 => self.make_mvfg(list, newest, into, inputs),
-                _ => Ok(false),
+                4 => {
+                    self.last_view = None;
+                    self.make_mvfg(list, newest, into, inputs)
+                }
+                _ => {
+                    self.last_view = None;
+                    Ok(false)
+                }
             }
         }
     }

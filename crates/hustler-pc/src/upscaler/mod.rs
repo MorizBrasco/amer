@@ -57,10 +57,20 @@ pub(crate) fn ready() -> bool {
 
 /// The folder with the models: beside the program (`scripts/get-runtimes.ps1` puts it there), or another.
 pub(crate) fn folder() -> std::io::Result<std::path::PathBuf> {
-    match std::env::var_os("LARP_DLSS_PATH").filter(|p| !p.is_empty()) {
-        Some(path) => Ok(path.into()),
-        None => Ok(std::env::current_exe()?.with_file_name("dlss")),
+    if let Some(path) = std::env::var_os("LARP_DLSS_PATH").filter(|p| !p.is_empty()) {
+        return Ok(path.into());
     }
+    let exe = std::env::current_exe()?;
+    let beside = exe.with_file_name("dlss");
+    if beside.join("nvngx_dlss.dll").is_file() {
+        return Ok(beside);
+    }
+    if let Some(parent_dlss) = exe.parent().and_then(|d| d.parent()).map(|p| p.join("dlss"))
+        && parent_dlss.join("nvngx_dlss.dll").is_file()
+    {
+        return Ok(parent_dlss);
+    }
+    Ok(beside)
 }
 
 /// Finds DLSS, unless that was done; the error says why there is none. The card's device is there. (Asked for again, it is tried again.)

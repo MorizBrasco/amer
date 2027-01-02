@@ -1428,6 +1428,13 @@ struct Lower<'a> {
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
     shifts: HashMap<(usize, Site, u8), V>,
+    /// Cached first depth `textureLoad` `(table_place, x, y, value_f32)` for `by_hash::ONE_TEXEL_DEPTH_LOADS`.
+    cached_depth_load: Option<((u8, u32), V, V, V)>,
+    /// Cached entry-block `(view_size.x_bits, view_size.y_bits)` for `by_hash::SKIN_TILES`.
+    cached_skin_view_size: Option<(V, V)>,
+    /// Cached entry-block `half` predicate (`i1`) and variance-test tile `mean` (`f32`) for `by_hash::LAMP_TILES`.
+    cached_lamp_half: Option<V>,
+    cached_lamp_mean: Option<V>,
     /// 12-20 (twins). The packed dword of the host's per-slot table of
     /// alternate views ([`Self::native_packed`]), by block and title slot.
     packed: HashMap<(usize, V), V>,
@@ -4272,7 +4279,8 @@ impl<'a> Lower<'a> {
             // within one wave, where the console compiler leaves out barriers.
             console_lanes = insts().any(|i| {
                 let n = i.name();
-                implicit_derivatives(n)
+                (!super::by_hash::one_level_fog_shader(super::by_hash::current_hash())
+                    && implicit_derivatives(n))
                     || n.starts_with("ds_swizzle")
                     || n.contains("permute")
                     // (`v_permlane16` / `v_permlanex16` read other lanes of their 32-lane half:
@@ -4613,6 +4621,10 @@ impl<'a> Lower<'a> {
             promoted_table_uavs: BTreeMap::new(),
             raw_uav_shift_base: 0,
             packed_shifts: false,
+            cached_depth_load: None,
+            cached_skin_view_size: None,
+            cached_lamp_half: None,
+            cached_lamp_mean: None,
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -10341,6 +10353,9 @@ impl<'a> Lower<'a> {
                 _ => return Err("a scalar compare"),
             };
             let r = self.s.m.cmp(c, p, a, b);
+            if super::by_hash::lamp_tiles_half(super::by_hash::current_hash(), inst.machine.offset) {
+                self.cached_lamp_half = Some(r);
+            }
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
@@ -10955,11 +10970,16 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let promoted_const = self.promoted_srv_reg(src).is_some() && matches!(addr, V::Const(_));
-            for (k, x) in self
-                .raw_buffer_load_dwords(h, addr, shift, count, promoted_const)
-                .into_iter()
-                .enumerate()
+            let dwords = self.raw_buffer_load_dwords(h, addr, shift, count, promoted_const);
+            if count >= 2
+                && super::by_hash::skin_tiles_view_load(
+                    super::by_hash::current_hash(),
+                    inst.machine.offset,
+                )
             {
+                self.cached_skin_view_size = Some((dwords[0], dwords[1]));
+            }
+            for (k, x) in dwords.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -10991,6 +11011,12 @@ impl<'a> Lower<'a> {
         } else if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
             let mut rows: HashMap<u32, V> = HashMap::new();
+            let mut skin_xy = [None; 2];
+            let cache_skin = count >= 2
+                && super::by_hash::skin_tiles_view_load(
+                    super::by_hash::current_hash(),
+                    inst.machine.offset,
+                );
             for k in 0..count {
                 let x = match constant {
                     Some(base) => {
@@ -11012,13 +11038,25 @@ impl<'a> Lower<'a> {
                         self.constants_dword(h, at, a)
                     }
                 };
+                if cache_skin && (k as usize) < 2 {
+                    skin_xy[k as usize] = Some(x);
+                }
                 self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            if let [Some(vx), Some(vy)] = skin_xy {
+                self.cached_skin_view_size = Some((vx, vy));
             }
             return Ok(());
         } else {
             self.handle(site, src, false, (13, 0x1_0000))?
         };
         let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut skin_xy = [None; 2];
+        let cache_skin = count >= 2
+            && super::by_hash::skin_tiles_view_load(
+                super::by_hash::current_hash(),
+                inst.machine.offset,
+            );
         for k in 0..count {
             let x = match constant {
                 Some(base) => {
@@ -11047,7 +11085,13 @@ impl<'a> Lower<'a> {
                     self.cbuffer_dword(h, a)
                 }
             };
+            if cache_skin && (k as usize) < 2 {
+                skin_xy[k as usize] = Some(x);
+            }
             self.write(inst, Reg::S(code + k as u8), x, None);
+        }
+        if let [Some(vx), Some(vy)] = skin_xy {
+            self.cached_skin_view_size = Some((vx, vy));
         }
         Ok(())
     }
@@ -15129,11 +15173,28 @@ impl<'a> Lower<'a> {
                 }
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 let r = match name {
-                    "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
+                    "v_add_f32" => {
+                        let sum = self.s.m.bin(c, Bin::Add, a, bb);
+                        if super::by_hash::lamp_filter_ninth(super::by_hash::current_hash(), inst.machine.offset) {
+                            let ninth = self.s.m.f32((1.0f32 / 9.0).to_bits());
+                            self.s.m.bin(c, Bin::Mul, sum, ninth)
+                        } else {
+                            sum
+                        }
+                    }
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
                     "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
                     "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
-                    "v_mul_legacy_f32" => self.legacy_mul(inst, a, bb),
+                    "v_mul_legacy_f32" => {
+                        let m = self.legacy_mul(inst, a, bb);
+                        if super::by_hash::lamp_tiles_mean(
+                            super::by_hash::current_hash(),
+                            inst.machine.offset,
+                        ) {
+                            self.cached_lamp_mean = Some(m);
+                        }
+                        m
+                    }
                     _ => {
                         let max = name == "v_max_f32";
                         // With a normal constant the operands cannot both be zero.
@@ -15483,20 +15544,33 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1"
             | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
-                let mut a = s(self, 0)?;
-                if let Some(n) = name.strip_prefix("v_cvt_f32_ubyte") {
-                    let sh = self.s.m.i32(8 * u32::from(n.as_bytes()[0] - b'0'));
-                    let ff = self.s.m.i32(0xff);
-                    a = self.s.m.bin(c, Bin::LShr, a, sh);
-                    a = self.s.m.bin(c, Bin::And, a, ff);
-                }
-                let op = if name == "v_cvt_f32_i32" {
-                    Cast::SiToFp
+                if name == "v_cvt_f32_u32"
+                    && let Some(axis) = super::by_hash::skin_tiles_cvt(
+                        super::by_hash::current_hash(),
+                        inst.machine.offset,
+                    )
+                    && let Some((vx_bits, vy_bits)) = self.cached_skin_view_size
+                {
+                    let dim = self.as_float(if axis == 0 { vx_bits } else { vy_bits });
+                    let sixteenth = self.s.m.f32((1.0f32 / 16.0).to_bits());
+                    let r = self.s.m.bin(c, Bin::Mul, dim, sixteenth);
+                    float(self, r)
                 } else {
-                    Cast::UiToFp
-                };
-                let r = self.s.m.cast(c, op, a, self.s.t.f32);
-                float(self, r)
+                    let mut a = s(self, 0)?;
+                    if let Some(n) = name.strip_prefix("v_cvt_f32_ubyte") {
+                        let sh = self.s.m.i32(8 * u32::from(n.as_bytes()[0] - b'0'));
+                        let ff = self.s.m.i32(0xff);
+                        a = self.s.m.bin(c, Bin::LShr, a, sh);
+                        a = self.s.m.bin(c, Bin::And, a, ff);
+                    }
+                    let op = if name == "v_cvt_f32_i32" {
+                        Cast::SiToFp
+                    } else {
+                        Cast::UiToFp
+                    };
+                    let r = self.s.m.cast(c, op, a, self.s.t.f32);
+                    float(self, r)
+                }
             }
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
                 // Each source is f32, or with op_sel_hi the low (op_sel: high)
@@ -15656,7 +15730,22 @@ impl<'a> Lower<'a> {
                     }
                     None => return Err(UNTRACKED),
                 };
-                let a = self.modified_src_bits(inst, 0)?;
+                let a = if super::by_hash::lamp_tiles_select(
+                    super::by_hash::current_hash(),
+                    inst.machine.offset,
+                ) && let (Some(half), Some(mean)) =
+                    (self.cached_lamp_half, self.cached_lamp_mean)
+                {
+                    let f15 = self.s.m.f32(15.0f32.to_bits());
+                    let f255 = self.s.m.f32(255.0f32.to_bits());
+                    let fhalf = self.s.m.f32(0.5f32.to_bits());
+                    let scale = self.s.m.select(c, half, f15, f255);
+                    let unit = self.unary(7, mean);
+                    let rounded = self.fmad(unit, scale, fhalf);
+                    self.s.m.cast(c, Cast::FpToUi, rounded, self.s.t.i32)
+                } else {
+                    self.modified_src_bits(inst, 0)?
+                };
                 let bb = self.modified_src_bits(inst, 1)?;
                 let r = self.s.m.select(c, cond, bb, a);
                 write_bits(self, r)
@@ -17248,7 +17337,22 @@ impl<'a> Lower<'a> {
                     }
                     _ => return Err("an integer compare"),
                 };
-                self.s.m.cmp(c, p, a, b)
+                let cmp = self.s.m.cmp(c, p, a, b);
+                if ty == "u32"
+                    && op == "ne"
+                    && super::by_hash::untraced_ray_check(
+                        super::by_hash::current_hash(),
+                        inst.machine.offset,
+                    )
+                {
+                    let mask = self.s.m.i32(0x2000_0000);
+                    let zero = self.s.m.i32(0);
+                    let bit = self.s.m.bin(c, Bin::And, b, mask);
+                    let traced = self.s.m.cmp(c, pred::EQ, bit, zero);
+                    self.s.m.bin(c, Bin::And, cmp, traced)
+                } else {
+                    cmp
+                }
             }
             _ => return Err(inst.name()),
         };
@@ -17639,7 +17743,7 @@ impl<'a> Lower<'a> {
         let dmask = if *dmask == 0 { &1 } else { dmask };
         let site = (b, i);
         let guard = self.guard(b, i)?;
-        let c = self.cur;
+        let mut c = self.cur;
         let (kind, coords) = match dim {
             0 => (1, 1),
             1 => (2, 2),
@@ -18210,7 +18314,15 @@ impl<'a> Lower<'a> {
                 // of the coordinates the host's sampler takes (a cube's direction, not the array
                 // layer). A bias scales both gradients by 2^bias: the level they select is the
                 // one the bias moves to, and their ratio (anisotropy) is kept.
-                60 | 61 if self.s.threads.is_some() && self.s.mesh.is_none() => {
+                60 | 61
+                    if self.s.threads.is_some()
+                        && self.s.mesh.is_none()
+                        && !(op == 60
+                            && super::by_hash::one_level_fog_sample(
+                                super::by_hash::current_hash(),
+                                self.table_place(src),
+                            )) =>
+                {
                     self.cross_lane(false)?;
                     let bias = if op == 61 { Some(read_bias(self)?) } else { None };
                     let mut lanes: [Vec<V>; 3] = Default::default();
@@ -18452,19 +18564,70 @@ impl<'a> Lower<'a> {
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 vec![self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args)]
             } else {
-                if kind == 2 && !uav && !*d16
-                    && super::by_hash::water_fallback_load(super::by_hash::current_hash(), inst.machine.offset)
+                let cur_hash = super::by_hash::current_hash();
+                if kind == 2
+                    && !uav
+                    && !*d16
+                    && *dmask == 1
+                    && name == "image_load"
+                    && super::by_hash::one_texel_depth_second(cur_hash, inst.machine.offset)
+                    && let Some((cached_place, x0, y0, cached_val)) = self.cached_depth_load
+                    && self.table_place(src) == Some(cached_place)
                 {
-                    valid_ray = self.water_ray_valid(src, args);
+                    let eq_x = self.s.m.cmp(c, pred::EQ, cs[0], x0);
+                    let eq_y = self.s.m.cmp(c, pred::EQ, cs[1], y0);
+                    let same = self.s.m.bin(c, Bin::And, eq_x, eq_y);
+                    let slow = self.s.m.new_block();
+                    let merge = self.s.m.new_block();
+                    self.s.m.terminate(c, Term::CondBr(same, merge, slow));
+                    let r = self.s.op(
+                        slow,
+                        "textureLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        66,
+                        &args,
+                    );
+                    let loaded = self.s.m.extract(slow, r, 0);
+                    self.s.m.terminate(slow, Term::Br(merge));
+                    let phi = self.s.m.phi(merge, self.s.t.f32);
+                    self.s.m.set_phi(phi, vec![(cached_val, c), (loaded, slow)]);
+                    self.cur = merge;
+                    c = merge;
+                    gathered = Some([phi, fu, fu, fu]);
+                    Vec::new()
+                } else {
+                    if kind == 2
+                        && !uav
+                        && !*d16
+                        && super::by_hash::water_fallback_load(cur_hash, inst.machine.offset)
+                    {
+                        valid_ray = self.water_ray_valid(src, args);
+                    }
+                    let r = self.s.op(
+                        c,
+                        "textureLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        66,
+                        &args,
+                    );
+                    if kind == 2
+                        && !uav
+                        && !*d16
+                        && *dmask == 1
+                        && name == "image_load"
+                        && super::by_hash::one_texel_depth_first(cur_hash, inst.machine.offset)
+                        && let Some(place) = self.table_place(src)
+                    {
+                        let first_val = self.s.m.extract(c, r, 0);
+                        self.cached_depth_load = Some((place, cs[0], cs[1], first_val));
+                        gathered = Some([first_val, fu, fu, fu]);
+                        Vec::new()
+                    } else {
+                        vec![r]
+                    }
                 }
-                vec![self.s.op(
-                    c,
-                    "textureLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    66,
-                    &args,
-                )]
             }
         };
         let Operand::Vector { reg, .. } = *data else {

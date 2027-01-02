@@ -55,6 +55,73 @@ const SKIP_COOLDOWN: Duration = Duration::from_secs(12);
 /// Cooldown applied to a heap whose every tile was cold & eligible (prevents immediate re-check while retiring).
 const DRAIN_COOLDOWN: Duration = Duration::from_secs(5);
 
+/// Cold gating for `L0` (system RAM) buffer spill — much stricter than VRAM-to-VRAM compaction
+/// so only genuinely cold streamed buffers ever move off local VRAM.
+const SPILL_COLD_FRAMES: u64 = 180;
+const SPILL_COLD_AGE: Duration = Duration::from_secs(10);
+/// Hard cap on total `L0` spill pool size (4 GB tight vs 6 GB+ emergency WDDM demotion).
+const MAX_L0_SPILL_4GB: u64 = 320 << 20;
+const MAX_L0_SPILL_EMERGENCY: u64 = 256 << 20;
+/// Headroom below which 4 GB cards engage automatic `L0` spill (keeps >= 256 MiB safety cushion below WDDM cliff).
+const SPILL_HEADROOM_4GB: u64 = 256 << 20;
+/// Minimum OS/WDDM demotion (`governor::demoted_bytes()`) that engages emergency `L0` spill on any card.
+const SPILL_DEMOTE_ENGAGE: u64 = 32 << 20;
+/// Minimum free system RAM required before creating another `L0` spill heap (protects 16 GB laptops).
+const SPILL_MIN_RAM_PROBE: u64 = 32 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpillMode {
+    Off,
+    Auto,
+    ForceOn,
+}
+
+fn parse_spill_mode(raw: Option<&str>) -> SpillMode {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => SpillMode::Off,
+        Some("1" | "on" | "true" | "yes") => SpillMode::ForceOn,
+        _ => SpillMode::Auto,
+    }
+}
+
+fn spill_mode() -> SpillMode {
+    static MODE: OnceLock<SpillMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_spill_mode(std::env::var("LARP_SPACE_SPILL_L0").ok().as_deref());
+        match mode {
+            SpillMode::Off => tracing::info!("PC renderer: space L0 cold buffer spill disabled (LARP_SPACE_SPILL_L0=0)"),
+            SpillMode::ForceOn => tracing::info!("PC renderer: space L0 cold buffer spill forced ON (LARP_SPACE_SPILL_L0=1)"),
+            SpillMode::Auto => {}
+        }
+        mode
+    })
+}
+
+/// Pure trigger decision for automatic `L0` cold buffer spill:
+/// - `Off`: never spills.
+/// - `ForceOn`: spills (when system RAM is sufficient) for A/B testing on any GPU.
+/// - `Auto`: 0% active on healthy 6 GB / 8 GB+ GPUs (`demoted < 32 MiB`); engages ONLY when
+///   Windows is actively demoting `>= 32 MiB` (Win11 WDDM or Win10 PDH `strayed`) OR on a 4 GB card
+///   whose local VRAM headroom drops below `256 MiB`.
+fn should_spill_l0_with(mode: SpillMode, is_4gb: bool, demoted: u64, mem: Option<[u64; 2]>, ram_ok: bool) -> bool {
+    if !ram_ok {
+        return false;
+    }
+    match mode {
+        SpillMode::Off => false,
+        SpillMode::ForceOn => true,
+        SpillMode::Auto => {
+            if demoted >= SPILL_DEMOTE_ENGAGE {
+                return true;
+            }
+            if is_4gb && let Some([used, room]) = mem && room > 0 {
+                return used.saturating_add(SPILL_HEADROOM_4GB) > room;
+            }
+            false
+        }
+    }
+}
+
 /// Kill-switch: `LARP_SPACE_COMPACT=0|off|false|no` disables cold compaction completely.
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -98,6 +165,8 @@ pub(super) struct State {
     pub(super) skipped_gpu: AtomicU64,
     pub(super) skipped_hot: AtomicU64,
     pub(super) failed_copies: AtomicU64,
+    pub(super) l0_spilled_tiles: AtomicU64,
+    pub(super) l0_heaps_drained: AtomicU64,
 }
 
 /// One planned tile relocation before GPU copy.
@@ -154,6 +223,30 @@ impl Policy {
 
     fn production(tight: bool) -> Self {
         Self::for_tier(card::is_4gb(), tight)
+    }
+}
+
+/// Policy knobs for [`Space::spill_l0_one`] (cold streamed VRAM -> system RAM `L0`).
+#[derive(Clone, Copy)]
+pub(super) struct SpillPolicy {
+    pub(super) cold_frames: u64,
+    pub(super) cold_age: Duration,
+    pub(super) max_l0_bytes: u64,
+    pub(super) only_streamed: bool,
+    pub(super) respect_cooldown: bool,
+    pub(super) check_system_ram: bool,
+}
+
+impl SpillPolicy {
+    fn production(is_4gb: bool) -> Self {
+        Self {
+            cold_frames: SPILL_COLD_FRAMES,
+            cold_age: SPILL_COLD_AGE,
+            max_l0_bytes: if is_4gb { MAX_L0_SPILL_4GB } else { MAX_L0_SPILL_EMERGENCY },
+            only_streamed: crate::system::streamed::is_active(),
+            respect_cooldown: true,
+            check_system_ram: true,
+        }
     }
 }
 
@@ -232,6 +325,21 @@ impl Space {
                 }
             }
         }
+        // Layer 3 VRAM defense: gently spill at most 1 cold streamed heap (2 MiB) per 500 ms poll into system RAM (`L0`)
+        // ONLY when 4 GB headroom < 256 MiB or Windows is actively demoting >= 32 MiB (or forced for A/B testing).
+        let mode = spill_mode();
+        if mode != SpillMode::Off {
+            let is_4gb = card::is_4gb();
+            let demoted = crate::render::governor::demoted_bytes();
+            let mem = card::memory_used();
+            let ram_ok = crate::render::limit::ordinary_has(SPILL_MIN_RAM_PROBE);
+            if should_spill_l0_with(mode, is_4gb, demoted, mem, ram_ok) {
+                if let Err(why) = self.spill_l0_one(SpillPolicy::production(is_4gb)) {
+                    self.compact.failed_copies.fetch_add(1, Relaxed);
+                    tracing::warn!(why, "PC renderer: space L0 cold spill failed; skipping round");
+                }
+            }
+        }
     }
 
     /// Attempts to compact at most one sparse cold heap using the 3-phase safe protocol:
@@ -258,7 +366,7 @@ impl Space {
             let mut half_count = 0usize;
             let mut candidates: Vec<(u32, u32, bool)> = Vec::new();
             for (i, t) in b.heaps.iter().enumerate() {
-                if t.heap.is_none() || t.shows.is_empty() || t.draining || t.retiring_mask != 0 {
+                if t.heap.is_none() || t.shows.is_empty() || t.draining || t.retiring_mask != 0 || t.l0 {
                     continue;
                 }
                 if policy.only_streamed && !t.streamed {
@@ -504,24 +612,300 @@ impl Space {
         }
     }
 
-    /// Returns a reserved destination tile to `b.free[cls]` and decrements `dst_heap.used`.
+    /// Safely spills at most one cold `streamed` VRAM heap into system RAM (`MEMORY_POOL_L0`) using the
+    /// exact 3-phase safe protocol (Plan -> CopyBufferRegion unlocked -> Atomic Re-Check & Commit + 4-alias remap).
+    /// Guarantees `l0` heaps stay segregated in `Backing::l0_free` and never mix with VRAM `Backing::free`.
+    pub(super) fn spill_l0_one(&self, policy: SpillPolicy) -> Result<Outcome, String> {
+        let now_frame = self.frame.load(Relaxed);
+        let now_time = Instant::now();
+
+        // Phase 0: Check whether `l0_free` needs a fresh L0 heap BEFORE locking for Phase 1.
+        // We allocate outside `backing` lock to avoid blocking hot `back_locked` callers.
+        let need_l0_heap = {
+            let b = self.lock();
+            let tiles_per_heap = (self.heap_bytes / GRANULE) as usize;
+            let l0_now = self.counts.l0_heaps.load(Relaxed);
+            b.l0_free.len() < tiles_per_heap && l0_now.saturating_add(self.heap_bytes) <= policy.max_l0_bytes
+        };
+        if need_l0_heap {
+            if policy.check_system_ram && !crate::render::limit::ordinary_has(self.heap_bytes) {
+                return Ok(Outcome::Idle);
+            }
+            let heap = self.heap_l0_spill(self.heap_bytes)?;
+            let mut b = self.lock();
+            self.deal_l0(&mut b, heap);
+        }
+
+        // -------------------------------------------------------------------
+        // Phase 1: Plan under `backing` lock (no GPU work while locked).
+        // -------------------------------------------------------------------
+        let plan = {
+            let mut b = self.lock();
+            let mut book = self.compact.book.lock().unwrap_or_else(|e| e.into_inner());
+            book.stamps.retain(|&idx, _| b.heaps.get(idx as usize).is_some_and(|t| t.heap.is_some() && !t.shows.is_empty() && t.used > 0 && !t.l0));
+            book.cooldown.retain(|_, until| *until > now_time);
+
+            let free_l0 = b.l0_free.len();
+            if free_l0 == 0 {
+                return Ok(Outcome::Idle);
+            }
+
+            let mut candidates: Vec<(u32, u32, bool)> = Vec::new();
+            for (i, t) in b.heaps.iter().enumerate() {
+                if t.heap.is_none() || t.shows.is_empty() || t.draining || t.retiring_mask != 0 || t.l0 || t.used == 0 {
+                    continue;
+                }
+                if policy.only_streamed && !t.streamed {
+                    continue;
+                }
+                if (t.used as usize) > free_l0 {
+                    continue;
+                }
+                let idx = i as u32;
+                if policy.respect_cooldown && book.cooldown.get(&idx).is_some_and(|&until| until > now_time) {
+                    continue;
+                }
+                candidates.push((t.used, idx, t.streamed));
+            }
+            if candidates.is_empty() {
+                return Ok(Outcome::Idle);
+            }
+            // Prefer oldest cold stamp first (or fewest tiles on tie) so coldest buffers spill first with minimal copy cost.
+            candidates.sort_unstable_by_key(|&(used, idx, _)| {
+                let age_key = book.stamps.get(&idx).map_or(u64::MAX, |s| s.since_frame);
+                (age_key, used, idx)
+            });
+
+            let mut chosen = None;
+            for (used, src_heap, streamed) in candidates {
+                let cls = usize::from(streamed);
+                let mut active: Vec<(u32, u64, u32)> = Vec::with_capacity(used as usize);
+                let mut has_gpu_write = false;
+                let mut ineligible = false;
+                let mut xor_sum = 0u64;
+                let mut add_sum = 0u64;
+                for (tile_idx, slot) in b.heaps[src_heap as usize].granules.iter().enumerate() {
+                    let Some(g) = *slot else { continue };
+                    if !self.tile_is_safe(&b, g, src_heap, tile_idx as u32) {
+                        if self.by_card_of(g) != 0 {
+                            has_gpu_write = true;
+                        }
+                        ineligible = true;
+                        break;
+                    }
+                    let w = self.written_of(g);
+                    let mix = g.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(w) ^ (u64::from(tile_idx as u32) << 48);
+                    xor_sum ^= mix;
+                    add_sum = add_sum.wrapping_add(mix);
+                    active.push((tile_idx as u32, g, w));
+                }
+
+                if ineligible || active.is_empty() || active.len() != used as usize {
+                    if has_gpu_write {
+                        self.compact.skipped_gpu.fetch_add(1, Relaxed);
+                    }
+                    book.cooldown.insert(src_heap, now_time + SKIP_COOLDOWN);
+                    book.stamps.remove(&src_heap);
+                    continue;
+                }
+
+                let digest = (active.len() as u32, xor_sum, add_sum);
+                if policy.cold_frames > 0 || !policy.cold_age.is_zero() {
+                    let stamp = book.stamps.entry(src_heap).or_insert(ColdStamp {
+                        digest,
+                        since_frame: now_frame,
+                        since_time: now_time,
+                    });
+                    if stamp.digest != digest {
+                        *stamp = ColdStamp { digest, since_frame: now_frame, since_time: now_time };
+                        self.compact.skipped_hot.fetch_add(1, Relaxed);
+                        continue;
+                    }
+                    if now_frame.saturating_sub(stamp.since_frame) < policy.cold_frames
+                        || now_time.saturating_duration_since(stamp.since_time) < policy.cold_age
+                    {
+                        self.compact.skipped_hot.fetch_add(1, Relaxed);
+                        continue;
+                    }
+                }
+
+                // Drain-lock `src_heap` from VRAM `b.free[cls]` and reserve `dst` tiles exclusively from `b.l0_free`.
+                b.free[cls].drop_heap(src_heap);
+                b.heaps[src_heap as usize].draining = true;
+
+                let src_whole = b.heaps[src_heap as usize].there()._whole.clone();
+                let mut planned = Vec::with_capacity(active.len());
+                let mut copy_ops = Vec::with_capacity(active.len());
+                let mut ok = true;
+                for (src_tile, granule, written_before) in active {
+                    let Some((dst_heap, dst_tile)) = b.l0_free.pop_fullest() else {
+                        ok = false;
+                        break;
+                    };
+                    debug_assert!(b.heaps[dst_heap as usize].l0);
+                    debug_assert_ne!(dst_heap, src_heap);
+                    b.heaps[dst_heap as usize].used += 1;
+                    let dst_whole = b.heaps[dst_heap as usize].there()._whole.clone();
+                    copy_ops.push(CopyOp {
+                        dst: dst_whole,
+                        dst_offset: u64::from(dst_tile) * GRANULE,
+                        src: src_whole.clone(),
+                        src_offset: u64::from(src_tile) * GRANULE,
+                        bytes: GRANULE,
+                    });
+                    planned.push(PlannedTile { granule, src_tile, dst_heap, dst_tile, written_before });
+                }
+
+                if !ok {
+                    for p in planned {
+                        self.release_reserved_dst(&mut b, cls, p.dst_heap, p.dst_tile, now_frame);
+                    }
+                    self.restore_src_heap(&mut b, cls, src_heap);
+                    book.cooldown.insert(src_heap, now_time + SKIP_COOLDOWN);
+                    continue;
+                }
+
+                book.cooldown.insert(src_heap, now_time + DRAIN_COOLDOWN);
+                book.stamps.remove(&src_heap);
+                chosen = Some((src_heap, cls, planned, copy_ops));
+                break;
+            }
+            chosen
+        };
+
+        let Some((src_heap, cls, planned, copy_ops)) = plan else {
+            return Ok(Outcome::Skipped);
+        };
+
+        // -------------------------------------------------------------------
+        // Phase 2: GPU Copy VRAM -> L0 on Mapper's Copy Queue (OUTSIDE all locks).
+        // -------------------------------------------------------------------
+        let copy_result = self.mapper.copy_tiles(&self.device, &copy_ops);
+        match copy_result {
+            Ok(v) => self.mapper.wait_value(v),
+            Err(why) => {
+                let mut b = self.lock();
+                let frame = self.frame.load(Relaxed);
+                for p in planned {
+                    self.release_reserved_dst(&mut b, cls, p.dst_heap, p.dst_tile, frame);
+                }
+                self.restore_src_heap(&mut b, cls, src_heap);
+                return Err(why);
+            }
+        }
+        drop(copy_ops);
+
+        // -------------------------------------------------------------------
+        // Phase 3: Atomic Re-Check & Commit under `backing` -> `io_lock.write()`.
+        // -------------------------------------------------------------------
+        let mut b = self.lock();
+        let commit_frame = self.frame.load(Relaxed);
+        let mut runs = Runs::default();
+        let mut moved = 0usize;
+        let mut aborted = 0usize;
+        let mut newly_retiring: Vec<(u32, u32)> = Vec::new();
+
+        {
+            let _io = self.io_lock.write().unwrap_or_else(|e| e.into_inner());
+            for p in &planned {
+                let still_valid = self.tile_is_safe(&b, p.granule, src_heap, p.src_tile)
+                    && self.written_of(p.granule) == p.written_before
+                    && b.heaps[p.dst_heap as usize].heap.is_some();
+                if !still_valid {
+                    aborted += 1;
+                    self.release_reserved_dst(&mut b, cls, p.dst_heap, p.dst_tile, commit_frame);
+                    continue;
+                }
+
+                let dst_tile = (p.dst_heap, p.dst_tile);
+                let g = p.granule;
+                b.places.insert(g, dst_tile);
+                b.heaps[p.dst_heap as usize].granules[p.dst_tile as usize] = Some(g);
+                b.heaps[src_heap as usize].granules[p.src_tile as usize] = None;
+                b.heaps[src_heap as usize].retiring_mask |= 1u64 << p.src_tile;
+                newly_retiring.push((src_heap, p.src_tile));
+
+                // Remap ALL 4 GPU aliases for granule `g`.
+                runs.add(g / PER, 0, (g % PER) as u32, dst_tile);
+                if self.also_before(g) && g >= PER {
+                    let before = g / PER - 1;
+                    runs.add(before, 0, (g - before * PER) as u32, dst_tile);
+                }
+                if let Some(second) = &b.second {
+                    for &n in second.at.get(&g).into_iter().flatten() {
+                        runs.add(second.from / STEP, 0, (second.from % STEP / GRANULE) as u32 + n, dst_tile);
+                    }
+                }
+                for (step, earlier, to) in self.seen_earlier(g) {
+                    runs.add(step, earlier, to, dst_tile);
+                }
+
+                let new_cpu = b.heaps[p.dst_heap as usize].there().cpu + p.dst_tile as usize * GRANULE as usize;
+                self.relocate_granule(g, new_cpu);
+                moved += 1;
+            }
+
+            if !runs.0.is_empty()
+                && let Err(why) = self.map(&mut b, runs.0)
+            {
+                tracing::warn!(why, "PC renderer: space L0 spill tile remap failed");
+            }
+        }
+
+        if !newly_retiring.is_empty() {
+            let remap_sent = self.mapper.sent();
+            for (h, t) in newly_retiring {
+                b.retiring.push_back((commit_frame, remap_sent, h, t));
+            }
+        }
+
+        let still_active = b.heaps[src_heap as usize].granules.iter().any(Option::is_some);
+        if still_active {
+            self.restore_src_heap(&mut b, cls, src_heap);
+            self.compact.book.lock().unwrap_or_else(|e| e.into_inner()).cooldown.insert(src_heap, Instant::now() + SKIP_COOLDOWN);
+        }
+
+        if moved > 0 {
+            self.compact.l0_spilled_tiles.fetch_add(moved as u64, Relaxed);
+        }
+        if aborted > 0 {
+            self.compact.aborted.fetch_add(aborted as u64, Relaxed);
+        }
+        if !still_active && moved > 0 {
+            self.compact.l0_heaps_drained.fetch_add(1, Relaxed);
+            Ok(Outcome::Drained { heap: src_heap, moved, half_before: 0 })
+        } else {
+            Ok(Outcome::Partial { heap: src_heap, moved, aborted })
+        }
+    }
+
+    /// Returns a reserved destination tile to `b.l0_free` (if `l0`) or `b.free[cls]` and decrements `dst_heap.used`.
     fn release_reserved_dst(&self, b: &mut Backing, cls: usize, dst_heap: u32, dst_tile: u32, now: u64) {
-        let (empty_now, draining) = {
+        let (is_l0, empty_now, draining) = {
             let heap = &mut b.heaps[dst_heap as usize];
             heap.used -= 1;
-            (heap.used == 0, heap.draining)
+            (heap.l0, heap.used == 0, heap.draining)
         };
         if empty_now {
-            b.empty.push_back((now, dst_heap, Instant::now()));
+            if is_l0 {
+                b.empty.push_front((now, dst_heap, Instant::now()));
+            } else {
+                b.empty.push_back((now, dst_heap, Instant::now()));
+            }
         }
         if !draining {
-            b.free[cls].insert((dst_heap, dst_tile));
+            if is_l0 {
+                b.l0_free.insert((dst_heap, dst_tile));
+            } else {
+                b.free[cls].insert((dst_heap, dst_tile));
+            }
         }
     }
 
     /// Clears `draining` on `src_heap` and returns only tiles that are neither active nor retiring to `b.free[cls]`.
     fn restore_src_heap(&self, b: &mut Backing, cls: usize, src_heap: u32) {
         let heap = &mut b.heaps[src_heap as usize];
+        debug_assert!(!heap.l0, "L0 heaps are never compacted or spilled as sources");
         heap.draining = false;
         let mut free_mask = 0u64;
         for (idx, slot) in heap.granules.iter().enumerate() {
@@ -543,27 +927,31 @@ impl Space {
             && sent <= done
         {
             b.retiring.pop_front();
-            let (cls, empty_now, draining) = {
+            let (cls, is_l0, empty_now, draining) = {
                 let heap = &mut b.heaps[heap_idx as usize];
                 debug_assert!(heap.retiring_mask & (1u64 << tile) != 0);
                 heap.retiring_mask &= !(1u64 << tile);
                 heap.used -= 1;
-                (usize::from(heap.streamed), heap.used == 0, heap.draining)
+                (usize::from(heap.streamed), heap.l0, heap.used == 0, heap.draining)
             };
             if empty_now {
-                if draining {
+                if draining || is_l0 {
                     b.empty.push_front((now, heap_idx, Instant::now()));
                 } else {
                     b.empty.push_back((now, heap_idx, Instant::now()));
                 }
             }
             if !draining {
-                b.free[cls].insert((heap_idx, tile));
+                if is_l0 {
+                    b.l0_free.insert((heap_idx, tile));
+                } else {
+                    b.free[cls].insert((heap_idx, tile));
+                }
             }
         }
     }
 
-    /// Formats compaction telemetry for [`Space::line`].
+    /// Formats compaction & L0 spill telemetry for [`Space::line`].
     pub(super) fn compact_line(&self) -> String {
         let c = &self.compact;
         let tiles = c.moved_tiles.load(Relaxed);
@@ -571,8 +959,20 @@ impl Space {
         let aborted = c.aborted.load(Relaxed);
         let skip_gpu = c.skipped_gpu.load(Relaxed);
         let skip_hot = c.skipped_hot.load(Relaxed);
+        let l0_tiles = c.l0_spilled_tiles.load(Relaxed);
+        let l0_drained = c.l0_heaps_drained.load(Relaxed);
+        let l0_now = self.counts.l0_heaps.load(Relaxed) >> 20;
+        let l0_peak = self.counts.l0_heaps_most.load(Relaxed) >> 20;
+        let l0_part = if l0_tiles > 0 || l0_now > 0 {
+            format!(
+                "; spill_l0: {l0_tiles} tiles ({} MiB) moved, {l0_drained} VRAM heaps drained, {l0_now} MiB L0 live (peak {l0_peak} MiB)",
+                (l0_tiles * GRANULE) >> 20
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "; compact: {tiles} tiles ({} MiB) moved, {drained} heaps drained, {aborted} aborted, {skip_gpu} gpu-written/{skip_hot} hot skipped",
+            "; compact: {tiles} tiles ({} MiB) moved, {drained} heaps drained, {aborted} aborted, {skip_gpu} gpu-written/{skip_hot} hot skipped{l0_part}",
             (tiles * GRANULE) >> 20
         )
     }
@@ -883,5 +1283,158 @@ mod tests {
         assert_eq!(round_heap_cap(47), 2);
         assert_eq!(round_heap_cap(48), 4);
         assert_eq!(MAX_TILES_PER_ROUND, 32);
+    }
+
+    #[test]
+    fn spill_l0_trigger_stays_idle_on_healthy_6gb_and_engages_on_demote_or_tight_4gb() {
+        const MIB: u64 = 1 << 20;
+        // Healthy 6 GB RTX 4050 (`4920 / 5152 MiB`, `demoted = 0`): MUST stay idle in Auto mode!
+        assert!(!should_spill_l0_with(SpillMode::Auto, false, 0, Some([4920 * MIB, 5152 * MIB]), true));
+        // Healthy 8 GB+ (`6500 / 7238 MiB`, `demoted = 0`): MUST stay idle in Auto mode!
+        assert!(!should_spill_l0_with(SpillMode::Auto, false, 0, Some([6500 * MIB, 7238 * MIB]), true));
+        // Win10 / Win11 demotion (`demoted >= 32 MiB`) on 6 GB or 8 GB: engages immediately!
+        assert!(should_spill_l0_with(SpillMode::Auto, false, 32 * MIB, Some([4586 * MIB, 5187 * MIB]), true));
+        assert!(should_spill_l0_with(SpillMode::Auto, false, 634 * MIB, Some([6209 * MIB, 7238 * MIB]), true));
+        // 4 GB card with plenty of headroom (`2900 / 3367 MiB`, 467 MiB free): stays idle.
+        assert!(!should_spill_l0_with(SpillMode::Auto, true, 0, Some([2900 * MIB, 3367 * MIB]), true));
+        // 4 GB card tight (`3200 / 3367 MiB`, 167 MiB < 256 MiB free): engages automatically.
+        assert!(should_spill_l0_with(SpillMode::Auto, true, 0, Some([3200 * MIB, 3367 * MIB]), true));
+        // Kill-switch & low system RAM guard always stop spilling.
+        assert!(!should_spill_l0_with(SpillMode::Off, true, 512 * MIB, Some([3360 * MIB, 3367 * MIB]), true));
+        assert!(!should_spill_l0_with(SpillMode::Auto, true, 512 * MIB, Some([3360 * MIB, 3367 * MIB]), false));
+        assert!(!should_spill_l0_with(SpillMode::ForceOn, false, 0, None, false));
+        assert!(should_spill_l0_with(SpillMode::ForceOn, false, 0, None, true));
+        assert_eq!(parse_spill_mode(None), SpillMode::Auto);
+        assert_eq!(parse_spill_mode(Some("0")), SpillMode::Off);
+        assert_eq!(parse_spill_mode(Some("off")), SpillMode::Off);
+        assert_eq!(parse_spill_mode(Some("1")), SpillMode::ForceOn);
+    }
+
+    #[test]
+    fn spill_cold_heap_to_l0_reclaims_vram_preserves_all_aliases_and_keeps_pools_isolated() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new_with_heap_bytes(&gpu.device, HEAP_TIGHT).expect("space");
+        let per_heap = (HEAP_TIGHT / GRANULE) as u64; // 32 tiles per 2 MiB heap
+
+        // Allocate 2 full 2 MiB VRAM heaps (64 granules) with over-seam, `< 2 GiB` short, and 12-byte texel aliases.
+        let base = 24 * STEP - 2 * GRANULE;
+        let mut addrs = Vec::new();
+        for i in 0..(2 * per_heap) {
+            let a = base + i * GRANULE;
+            space.hold(a, GRANULE).expect("hold");
+            fill_pattern(&space, a, 5000 + i as u32);
+            addrs.push(a);
+        }
+        let seam_addr = base + GRANULE;
+        space.hold(seam_addr + 32768, GRANULE).expect("over-seam hold");
+        let short_alias = space.short(addrs[0], GRANULE);
+        let twelve_place = space.on_twelve(addrs[per_heap as usize] + 4, GRANULE - 4).expect("on_twelve");
+        space.let_go(seam_addr + 32768, GRANULE);
+        for _ in 0..=FRAMES {
+            space.frame();
+        }
+
+        let vram_before = space.counts.heaps.load(Relaxed);
+        assert_eq!(vram_before, 2 * HEAP_TIGHT);
+        assert_eq!(space.counts.l0_heaps.load(Relaxed), 0);
+
+        let spill_policy = SpillPolicy {
+            cold_frames: 0,
+            cold_age: Duration::ZERO,
+            max_l0_bytes: 2 * HEAP_TIGHT,
+            only_streamed: false,
+            respect_cooldown: false,
+            check_system_ram: false,
+        };
+        // Spill 1 full 2 MiB VRAM heap to L0.
+        let outcome = space.spill_l0_one(spill_policy).expect("spill_l0_one");
+        assert!(matches!(outcome, Outcome::Drained { moved: 32, .. }), "expected full 32-tile L0 spill, got {outcome:?}");
+        assert_eq!(space.counts.l0_heaps.load(Relaxed), HEAP_TIGHT);
+
+        // Settle GPU mappings and advance past FRAMES retire window so the drained VRAM heap returns to OS!
+        space.mapper().settle();
+        for _ in 0..=(FRAMES + 2) {
+            space.frame();
+        }
+        space.mapper().settle();
+        space.frame();
+
+        let vram_after = space.counts.heaps.load(Relaxed);
+        assert_eq!(vram_after, HEAP_TIGHT, "expected VRAM heaps to drop from 4 MiB to 2 MiB after L0 spill");
+        println!("L0 spill test: VRAM {} -> {} MiB | L0={} MiB | {}", vram_before >> 20, vram_after >> 20, space.counts.l0_heaps.load(Relaxed) >> 20, space.compact_line());
+
+        // Verify ALL 64 granules (32 in L0, 32 in VRAM) + short & on_twelve aliases match bit-exact on CPU & GPU!
+        for (i, &a) in addrs.iter().enumerate() {
+            assert_pattern_cpu_and_gpu(&gpu, &space, a, 5000 + i as u32);
+        }
+        if let Some(sa) = short_alias {
+            let (sbuf, soff) = space.place(sa).expect("short place");
+            let sbytes = gpu.read_buffer(sbuf, soff, 64);
+            assert_eq!(u32::from_le_bytes(sbytes[0..4].try_into().unwrap()), 5000u32.wrapping_mul(0x0101_0101));
+        }
+        {
+            let tbytes = gpu.read_buffer(twelve_place.0, twelve_place.1, 64);
+            let expected_dw1 = (5000 + per_heap as u32).wrapping_mul(0x0101_0101) ^ 1u32.wrapping_mul(0x9E37_79B9);
+            assert_eq!(u32::from_le_bytes(tbytes[0..4].try_into().unwrap()), expected_dw1);
+        }
+
+        // Release all granules and confirm L0 heap returns cleanly to OS (0 MiB L0 left) and never leaked into VRAM `free`.
+        for &a in &addrs {
+            space.let_go(a, GRANULE);
+        }
+        for _ in 0..=(FRAMES + 2) {
+            space.frame();
+        }
+        space.mapper().settle();
+        for _ in 0..=(FRAMES + 2) {
+            space.frame();
+        }
+        assert_eq!(space.counts.l0_heaps.load(Relaxed), 0, "empty L0 spill heap must be released back to OS");
+        {
+            let b = space.lock();
+            for h in &b.heaps {
+                if h.l0 {
+                    assert!(h.heap.is_none(), "no live L0 heap should remain");
+                }
+            }
+        }
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "D3D12 Debug Layer complaints: {said:?}");
+    }
+
+    #[test]
+    fn spill_l0_never_touches_gpu_written_heaps_and_enforces_cap() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new_with_heap_bytes(&gpu.device, HEAP_TIGHT).expect("space");
+        let per_heap = (HEAP_TIGHT / GRANULE) as u64;
+        let base = 28 * STEP;
+        for i in 0..(2 * per_heap) {
+            let a = base + i * GRANULE;
+            space.hold(a, GRANULE).expect("hold");
+            fill_pattern(&space, a, 6000 + i as u32);
+        }
+        // Mark heap 0 as GPU-written (`by_card != 0`); heap 1 stays CPU-only cold.
+        space.card_writes(base, 64);
+        for _ in 0..=FRAMES {
+            space.frame();
+        }
+
+        // Cap at 1 heap (2 MiB): heap 0 is skipped (GPU-written), heap 1 spills, second call hits cap (Idle).
+        let cap_policy = SpillPolicy {
+            cold_frames: 0,
+            cold_age: Duration::ZERO,
+            max_l0_bytes: HEAP_TIGHT,
+            only_streamed: false,
+            respect_cooldown: false,
+            check_system_ram: false,
+        };
+        let first = space.spill_l0_one(cap_policy).expect("first spill");
+        assert!(matches!(first, Outcome::Drained { moved: 32, .. }), "heap 1 should spill while heap 0 is skipped: {first:?}");
+        assert!(space.compact.skipped_gpu.load(Relaxed) >= 1);
+        let second = space.spill_l0_one(cap_policy).expect("second spill hits cap");
+        assert_eq!(second, Outcome::Idle, "must stop once max_l0_bytes cap is reached");
+
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "D3D12 Debug Layer complaints: {said:?}");
     }
 }

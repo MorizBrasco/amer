@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original work Copyright (C) Hustler (CoinTosser & contributors) / larp contributors (GNU GPL v3.0).
+// Modifications Copyright (C) 2026 Moriz Brasco (AMER — https://github.com/MorizBrasco/amer).
 //! The game's saves on disk ("Saves" in docs/PC_SYSTEM.md): slots of named parts, each change a new folder that is there whole or not at all.
 //!
 //! `<saves>/<player>/<configuration>/<slot>~<hash of its name>/v<n>/` holds `manifest` (the names), `blobs` (how many) and the parts as `0`,
@@ -314,7 +317,7 @@ pub(super) fn free_on_disk(folder: &Path) -> u64 {
 
 /// Whether the disk of a folder has room for what is kept only to save time. The last of it belongs to the saves, and to Windows.
 pub(crate) fn roomy(folder: &Path) -> bool {
-    const STAYS: u64 = 4 << 30;
+    const STAYS: u64 = 1_536 << 20;
     free_on_disk(folder) >= STAYS
 }
 

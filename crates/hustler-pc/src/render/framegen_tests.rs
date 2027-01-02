@@ -5,17 +5,19 @@
 use std::sync::atomic::Ordering::*;
 use std::time::Duration;
 
-use windows::Win32::UI::WindowsAndMessaging::{WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_VISIBLE};
+use windows::Win32::UI::WindowsAndMessaging::{WS_EX_TOPMOST, WS_VISIBLE};
 
 use super::*;
 use crate::render::{card, framegen, reflex, streamline};
 
 fn seen([width, height]: [u32; 2]) -> Option<usize> {
-    let how = WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+    let how = WS_EX_TOPMOST;
     // SAFETY: as `hidden`.
-    unsafe { CreateWindowExW(how, w!("STATIC"), w!("frame generation test"), WS_POPUP | WS_VISIBLE, 0, 0, width as i32, height as i32, None, None, None, None) }
-        .ok()
-        .map(|w| w.0 as usize)
+    let hwnd = unsafe { CreateWindowExW(how, w!("STATIC"), w!("frame generation test"), WS_POPUP | WS_VISIBLE, 0, 0, width as i32, height as i32, None, None, None, None) }.ok()?;
+    // SAFETY: freshly created window owned by this test thread; Streamline DLSS-G skips interpolation when unfocused.
+    unsafe { let _ = SetForegroundWindow(hwnd); }
+    Some(hwnd.0 as usize)
 }
 
 /// Fills a target that is at home with one colour, in a list that is open.

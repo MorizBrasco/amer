@@ -191,11 +191,16 @@ impl Inputs {
         &self.copies.motion
     }
 
-    /// World-space camera `(right, up, forward, position)` for FSR 3.1/4 FG, or identity axes if unavailable.
-    pub(super) fn camera_axes(&self) -> [[f32; 3]; 4] {
+    /// Camera projection/view of this frame, if valid (used by FSR `earlier_depth` reprojection).
+    pub(super) fn view(&self) -> Option<View> {
         self.camera
             .as_ref()
             .and_then(|c| View::of(c, self.said.planes, self.said.fov, self.said.depth_inverted))
+    }
+
+    /// World-space camera `(right, up, forward, position)` for FSR 3.1/4 FG, or identity axes if unavailable.
+    pub(super) fn camera_axes(&self) -> [[f32; 3]; 4] {
+        self.view()
             .map_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]], |v| v.axes())
     }
 }
@@ -566,18 +571,18 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
 /// A camera as the feature wants it. Vectors are rows and a matrix stands
 /// to their right, as in the title: translation in the fourth row.
 #[derive(Clone, Copy)]
-struct View {
+pub(super) struct View {
     /// Camera space to the world, and back.
-    to_world: M4,
-    from_world: M4,
+    pub(super) to_world: M4,
+    pub(super) from_world: M4,
     /// Camera space to clip space without jitter, and back.
-    to_clip: M4,
-    from_clip: M4,
-    near: f32,
-    far: f32,
+    pub(super) to_clip: M4,
+    pub(super) from_clip: M4,
+    pub(super) near: f32,
+    pub(super) far: f32,
     /// Radians.
-    fov: f32,
-    aspect: f32,
+    pub(super) fov: f32,
+    pub(super) aspect: f32,
 }
 
 impl View {
@@ -646,9 +651,14 @@ impl View {
         mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
     }
 
+    /// This camera's clip space to `other`'s, in single precision for GPU shaders (`earlier_depth.hlsl`).
+    pub(super) fn to_earlier(&self, earlier: &View) -> [[f32; 4]; 4] {
+        single(&self.clip_to_clip_of(earlier))
+    }
+
     /// The camera in the world: its right, up and forward axes and its
     /// position.
-    fn axes(&self) -> [[f32; 3]; 4] {
+    pub(super) fn axes(&self) -> [[f32; 3]; 4] {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
     }

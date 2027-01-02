@@ -384,7 +384,7 @@ impl State {
         let inputs = framegen::take();
         // For XeSS FG (`UI_MODE_BACKBUFFER_HUDLESS`), always render a HUD-less frame (even when `over` is absent,
         // because our FPS/stat `panes` overlay may still be drawn onto the back buffer).
-        let bare = if self.apart.is_none() && framegen::on() && inputs.is_some() && (over.is_some() || xefg::presents()) {
+        let bare = if self.apart.is_none() && framegen::on() && inputs.is_some() && (over.is_some() || xefg::presents() || (streamline::ready() && !panes.is_empty())) {
             framegen::Bare::next(&mut self.bare, &self.device, size, shows).map_err(|why| note(&mut self.whys, why)).ok()
         } else {
             None
@@ -463,7 +463,8 @@ impl State {
             xefg::after_present(&self.queue, framegen::copies_of(inputs), bare);
             done
         } else {
-            framegen::present(number, inputs, bare, size, BUFFERS);
+            let buffers = self.chain.as_ref().map_or(BUFFERS, |c| c.buffers);
+            framegen::present(number, inputs, bare, size, buffers);
             let done = self.present();
             streamline::presented();
             done

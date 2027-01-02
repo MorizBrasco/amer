@@ -11,8 +11,10 @@ use std::sync::atomic::AtomicUsize;
 use larp_game::hooks::{Function, Hooks};
 
 mod addon_records;
+mod batch_list_fill;
 mod batches;
 pub mod budget;
+pub mod color_filter;
 pub mod crowds;
 pub mod effects;
 mod entity_components;
@@ -27,7 +29,9 @@ pub(crate) mod camera;
 pub(crate) mod job_room;
 pub(crate) mod jobs;
 mod kind_lookup;
+mod lamp_maps;
 mod latency;
+mod light_cache;
 mod loading_frame;
 mod model_check;
 pub(crate) mod object_room;
@@ -41,6 +45,7 @@ pub mod rain;
 mod rain_range;
 mod ranges;
 pub(crate) mod reflections;
+mod rope_step;
 pub(crate) mod rt_tune;
 pub(crate) mod sceneguard;
 pub(crate) mod screenfx;
@@ -53,14 +58,17 @@ mod tables;
 mod textures;
 pub mod threads;
 mod title_code;
+mod underwater_glass;
 mod unheld;
 pub(crate) mod upscaler;
 mod vehicle_lod_distances;
 pub mod view_angle;
+mod view_edges;
 mod visible;
 mod water_clock;
 pub(crate) mod water_order;
 mod weather;
+mod wide_clear;
 
 pub use small::leave_out_levels;
 
@@ -155,6 +163,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
         crowds::install(base, hooks)?;
+        color_filter::install(crate::title::BUILD, base);
         rain_range::install(base, hooks)?;
         latency::install(base, hooks)?;
         water_order::install(base)?;
@@ -184,6 +193,16 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     gone_child::install(base);
     pool_full::install(base);
     script_rate::install(base);
+    // EngineHook Stage-1 safe runtime optimizations (`LARP_BATCH_LIST_FILL=0`, `LARP_WIDE_CLEAR=0` opt-out).
+    batch_list_fill::install(base);
+    wide_clear::install(base);
+    // EngineHook Stage-6C safe visual & physics fixes (`LARP_LAMP_MAPS=0`, `LARP_VIEW_EDGES=0`,
+    // `LARP_UNDERWATER_GLASS=0`, `LARP_ROPE_STEP=0`, `LARP_LIGHT_CACHE=0` opt-out).
+    lamp_maps::install(base);
+    view_edges::install(base);
+    underwater_glass::install(base);
+    rope_step::install(base);
+    light_cache::install(base);
     // (These two only if they are asked for: `LARP_WEATHER_FIX=1`, `LARP_RAIN_FIX=1` or the setting.)
     weather::install(base);
     rain::install(base, weather::installed());

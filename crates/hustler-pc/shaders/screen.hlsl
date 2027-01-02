@@ -84,7 +84,9 @@ float3 skin_safe_vibrance(float3 c, float amount) {
     float mn = min(c.r, min(c.g, c.b));
     float sat = saturate(mx - mn);
     float skin = smoothstep(0.02, 0.18, c.r - c.g) * smoothstep(0.01, 0.15, c.g - c.b);
-    float amt = amount * (1.0 - sat * 0.72) * lerp(1.0, 0.52, skin);
+    // Roll off vibrance in deep shadows so low-res RTGI/reflection denoiser chroma noise is never amplified.
+    float shadow_guard = smoothstep(0.04, 0.22, lum);
+    float amt = amount * shadow_guard * (1.0 - sat * 0.72) * lerp(1.0, 0.52, skin);
     return lum + (c - lum) * (1.0 + amt);
 }
 
@@ -158,17 +160,17 @@ float3 apply_preset(float3 c, uint preset) {
         pt = pl + (pt - pl) * 1.04;
         return filmic_scurve(pt, 0.06);
     } else if (preset == 8u) {
-        // Next-Gen (Bright Daylight Optical Upgrade: deep clean blacks, airy shadow/midtone brightness,
-        // HDR-like highlight radiance, clean white-point recovery & skin-safe Vice vibrance).
-        float3 ng = c + float3(0.001, -0.005, 0.0035) * pow(1.0 - lum, 2.8);
-        ng = dewash_toe(ng, 0.028);
-        // Preserve full shadow/midtone brightness and give sunlight/sky soft HDR-like pop (no clipping)
-        float mid_hi = smoothstep(0.10, 0.76, lum);
-        ng += 0.052 * mid_hi * (1.0 - ng * 0.80);
+        // Next-Gen (Bright Daylight Optical Upgrade: gentle anti-crush black floor, clean shaded walls
+        // without RTGI denoiser amplification, soft HDR-like sunlight lift & shadow-safe Vice vibrance).
+        float3 ng = c + float3(0.0005, -0.0022, 0.0017) * pow(1.0 - lum, 3.0);
+        ng = dewash_toe(ng, 0.019);
+        // Lift midtones and highlights smoothly above shaded-wall luma (~0.18+) so RTGI noise stays calm.
+        float mid_hi = smoothstep(0.18, 0.82, lum);
+        ng += 0.042 * mid_hi * (1.0 - ng * 0.82);
         // Clean-white highlight recovery (offsets console's warm-muted white point)
-        ng *= lerp(float3(1.0, 1.0, 1.0), float3(1.006, 1.012, 1.022), hi);
-        // Vivid sky/ocean/foliage/neon with human skin tone protection
-        return skin_safe_vibrance(ng, 0.24);
+        ng *= lerp(float3(1.0, 1.0, 1.0), float3(1.005, 1.010, 1.018), hi);
+        // Vivid sky/ocean/foliage/neon with human skin and dark-shadow noise protection
+        return skin_safe_vibrance(ng, 0.18);
     }
     return c;
 }
@@ -203,8 +205,9 @@ float ign_dither(float2 pos) {
 }
 
 float effective_sharpen() {
-    float preset_sharp = (filter_preset == 8u) ? (0.24 * filter_strength) : 0.0;
-    return min(sharpen + preset_sharp, 0.55);
+    // Respect the user's explicit Sharpen setting: never inject hidden CAS on Next-Gen,
+    // which otherwise sharpens low-res RTGI/reflection denoiser blotches on shaded walls.
+    return min(sharpen, 0.55);
 }
 
 float3 grade_sdr(float3 rgb, float2 pos) {
